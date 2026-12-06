@@ -1,0 +1,25 @@
+{
+  "allowed_policy_hosts": ["policies.synthetic-health.example"],
+  "entries": [
+    {
+      "ccn": "990001",
+      "pdf_sha256": "ed489492e3ac6b2e37e1b7abc706f77e9440584c1676b4abc42bce9912f06ddf",
+      "page_number": 2,
+      "verified_excerpt": "Patients with household income at or below 250% of the Federal Poverty Level qualify for free care.",
+      "fpl_free_care_max_pct": 250,
+      "fpl_discount_max_pct": 400,
+      "verified_by": "synthetic-fixture-reviewer",
+      "verified_at": "2026-12-01"
+    },
+    {
+      "ccn": "990002",
+      "pdf_sha256": "4cab8aeb1e9db67866d50dd23afe4b15affddf6736a4212ed24ed9e96f135333",
+      "page_number": 1,
+      "verified_excerpt": "Free care is available up to 200% of the Federal Poverty Level.",
+      "fpl_free_care_max_pct": 200,
+      "fpl_discount_max_pct": 300,
+      "verified_by": "synthetic-fixture-reviewer",
+      "verified_at": "2026-12-01"
+    }
+  ]
+}
