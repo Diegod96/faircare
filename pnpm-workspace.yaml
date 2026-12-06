@@ -1,0 +1,4 @@
+# Supply-chain guard: only install versions published at least 72h (4320 min) ago.
+minimumReleaseAge: 4320
+onlyBuiltDependencies:
+  - esbuild
