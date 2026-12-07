@@ -1,5 +1,11 @@
 {
-  "allowed_policy_hosts": ["policies.synthetic-health.example"],
+  "allowed_policy_hosts": [
+    "policies.synthetic-health.example",
+    "www.jeffersonhealth.org",
+    "www.chop.edu",
+    "www.mainlinehealth.org",
+    "www.redeemerhealth.org"
+  ],
   "entries": [
     {
       "ccn": "990001",
@@ -20,6 +26,96 @@
       "fpl_discount_max_pct": 300,
       "verified_by": "synthetic-fixture-reviewer",
       "verified_at": "2026-12-01"
+    },
+    {
+      "ccn": "390174",
+      "pdf_sha256": "18bbcad19f7a50f75e641fd67d34d085032563c4ce55c5a5b17db339d6a3b0b9",
+      "page_number": 6,
+      "verified_excerpt": "Patients with family gross income less than or equal to 200% of Federal Poverty Level (\"FPL\") are eligible for 100% financial assistance (free care). Patients with family gross income greater than 200% but less than or equal to 500% of FPL are eligible for partial financial assistance (discounted care).",
+      "fpl_free_care_max_pct": 200,
+      "fpl_discount_max_pct": 500,
+      "verified_by": "faircare-pdf-verification",
+      "verified_at": "2026-12-07"
+    },
+    {
+      "ccn": "390142",
+      "pdf_sha256": "18bbcad19f7a50f75e641fd67d34d085032563c4ce55c5a5b17db339d6a3b0b9",
+      "page_number": 6,
+      "verified_excerpt": "Patients with family gross income less than or equal to 200% of Federal Poverty Level (\"FPL\") are eligible for 100% financial assistance (free care). Patients with family gross income greater than 200% but less than or equal to 500% of FPL are eligible for partial financial assistance (discounted care).",
+      "fpl_free_care_max_pct": 200,
+      "fpl_discount_max_pct": 500,
+      "verified_by": "faircare-pdf-verification",
+      "verified_at": "2026-12-07"
+    },
+    {
+      "ccn": "390115",
+      "pdf_sha256": "18bbcad19f7a50f75e641fd67d34d085032563c4ce55c5a5b17db339d6a3b0b9",
+      "page_number": 6,
+      "verified_excerpt": "Patients with family gross income less than or equal to 200% of Federal Poverty Level (\"FPL\") are eligible for 100% financial assistance (free care). Patients with family gross income greater than 200% but less than or equal to 500% of FPL are eligible for partial financial assistance (discounted care).",
+      "fpl_free_care_max_pct": 200,
+      "fpl_discount_max_pct": 500,
+      "verified_by": "faircare-pdf-verification",
+      "verified_at": "2026-12-07"
+    },
+    {
+      "ccn": "393303",
+      "pdf_sha256": "c6ffd44902cfb61413d0f8d41a7585f9d45708aa121d8095a251898c375d0a9f",
+      "page_number": 4,
+      "verified_excerpt": "If a patient is determined eligible for financial assistance under this Policy, 100% of the patient’s financial responsibility for Medically Necessary Care, after all applicable insurances, liability claims payments and other government assistance, is waived. ... The patient and his/her Household must have a total Household Income of not more than 400% of the Federal Poverty Guidelines (FPG) for the Household size.",
+      "fpl_free_care_max_pct": 400,
+      "fpl_discount_max_pct": null,
+      "verified_by": "faircare-pdf-verification",
+      "verified_at": "2026-12-07"
+    },
+    {
+      "ccn": "390195",
+      "pdf_sha256": "015ee985928196a4a0b4bd167e326b1aeb67a6ee3ba0d7d6277b2ec174c7a34e",
+      "page_number": 2,
+      "verified_excerpt": "Patients who are uninsured for the relevant, medically necessary service, who are ineligible for governmental or other insurance coverage, and who have family incomes not in excess of 300% of the Federal Poverty Level will be eligible to receive “free care”. (See attached Schedule A.) Partial Financial Assistance: Partial Financial Assistance is provided to patients who have family incomes in excess of 300%, but not exceeding 500%, of the Federal Poverty Level.",
+      "fpl_free_care_max_pct": 300,
+      "fpl_discount_max_pct": 500,
+      "verified_by": "faircare-pdf-verification",
+      "verified_at": "2026-12-07"
+    },
+    {
+      "ccn": "390139",
+      "pdf_sha256": "015ee985928196a4a0b4bd167e326b1aeb67a6ee3ba0d7d6277b2ec174c7a34e",
+      "page_number": 2,
+      "verified_excerpt": "Patients who are uninsured for the relevant, medically necessary service, who are ineligible for governmental or other insurance coverage, and who have family incomes not in excess of 300% of the Federal Poverty Level will be eligible to receive “free care”. (See attached Schedule A.) Partial Financial Assistance: Partial Financial Assistance is provided to patients who have family incomes in excess of 300%, but not exceeding 500%, of the Federal Poverty Level.",
+      "fpl_free_care_max_pct": 300,
+      "fpl_discount_max_pct": 500,
+      "verified_by": "faircare-pdf-verification",
+      "verified_at": "2026-12-07"
+    },
+    {
+      "ccn": "390153",
+      "pdf_sha256": "015ee985928196a4a0b4bd167e326b1aeb67a6ee3ba0d7d6277b2ec174c7a34e",
+      "page_number": 2,
+      "verified_excerpt": "Patients who are uninsured for the relevant, medically necessary service, who are ineligible for governmental or other insurance coverage, and who have family incomes not in excess of 300% of the Federal Poverty Level will be eligible to receive “free care”. (See attached Schedule A.) Partial Financial Assistance: Partial Financial Assistance is provided to patients who have family incomes in excess of 300%, but not exceeding 500%, of the Federal Poverty Level.",
+      "fpl_free_care_max_pct": 300,
+      "fpl_discount_max_pct": 500,
+      "verified_by": "faircare-pdf-verification",
+      "verified_at": "2026-12-07"
+    },
+    {
+      "ccn": "390222",
+      "pdf_sha256": "015ee985928196a4a0b4bd167e326b1aeb67a6ee3ba0d7d6277b2ec174c7a34e",
+      "page_number": 2,
+      "verified_excerpt": "Patients who are uninsured for the relevant, medically necessary service, who are ineligible for governmental or other insurance coverage, and who have family incomes not in excess of 300% of the Federal Poverty Level will be eligible to receive “free care”. (See attached Schedule A.) Partial Financial Assistance: Partial Financial Assistance is provided to patients who have family incomes in excess of 300%, but not exceeding 500%, of the Federal Poverty Level.",
+      "fpl_free_care_max_pct": 300,
+      "fpl_discount_max_pct": 500,
+      "verified_by": "faircare-pdf-verification",
+      "verified_at": "2026-12-07"
+    },
+    {
+      "ccn": "390097",
+      "pdf_sha256": "4690263295f75efd5ae0b1a827b34dd800a15182167293899ccab35f07d5bd8e",
+      "page_number": 22,
+      "verified_excerpt": "This chart is the calculator for the eligibility guidelines using a baseline of 250% of the Federal Poverty Level, based on the Federal guidelines published annually.",
+      "fpl_free_care_max_pct": 250,
+      "fpl_discount_max_pct": 400,
+      "verified_by": "faircare-pdf-verification",
+      "verified_at": "2026-12-07"
     }
   ]
 }

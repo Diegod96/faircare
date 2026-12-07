@@ -27,12 +27,13 @@ import {
   type PolicyPdfParseInput,
   type PolicyPdfParser,
 } from "../src/cli/policy-pdf-parser.js";
-import { runComparison } from "../src/server/compare.js";
+import { createFinancialAidResolver, runComparison } from "../src/server/compare.js";
 import { createDb, withConnection } from "../src/server/db.js";
 import { loadManifest } from "../src/server/manifest.js";
 import { runProvenanceQuery } from "../src/server/provenance.js";
-import { PARQUET_TABLE_COLUMNS } from "../src/shared/ingest-schemas.js";
+import { HospitalsConfigSchema, PARQUET_TABLE_COLUMNS } from "../src/shared/ingest-schemas.js";
 import {
+  FinancialAidConfigSchema,
   type FinancialAidExposure,
   FinancialAidPolicySchema,
   parseAllowedPolicyUrl,
@@ -52,6 +53,7 @@ const UNTRUSTED = "https://mirror.untrusted.example";
 const REPO_VERIFIED = fileURLToPath(
   new URL("../config/financial-aid-verified.json", import.meta.url),
 );
+const REPO_HOSPITALS_PHL = fileURLToPath(new URL("../config/hospitals.phl.json", import.meta.url));
 
 const enc = (s: string) => new TextEncoder().encode(s);
 const pdf = (label: string) => enc(`%PDF-1.7\n% synthetic ${label} policy\n%%EOF\n`);
@@ -1075,5 +1077,189 @@ describe("parseCharityCareArgs", () => {
     expect(parseCharityCareArgs(["-h"])).toBeNull();
     expect(() => parseCharityCareArgs(["--source-url", "x"])).toThrow();
     expect(() => parseCharityCareArgs(["positional"])).toThrow();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 9. Repo config/financial-aid-verified.json integrity & allowlist alignment
+// ---------------------------------------------------------------------------
+
+describe("config/financial-aid-verified.json", () => {
+  const SYNTHETIC_CCNS = new Set(["990001", "990002"]);
+  const verifiedConfig = FinancialAidConfigSchema.parse(
+    JSON.parse(readFileSync(REPO_VERIFIED, "utf8")),
+  );
+  const phlConfig = HospitalsConfigSchema.parse(
+    JSON.parse(readFileSync(REPO_HOSPITALS_PHL, "utf8")),
+  );
+  const phlByCcn = new Map(phlConfig.hospitals.map((h) => [h.ccn, h]));
+  const realEntries = verifiedConfig.entries.filter((e) => !SYNTHETIC_CCNS.has(e.ccn));
+
+  it("validates against FinancialAidConfigSchema and preserves the synthetic fixture entries", () => {
+    expect(verifiedConfig.allowed_policy_hosts).toContain(HOST);
+    const byCcn = new Map(verifiedConfig.entries.map((e) => [e.ccn, e]));
+    expect(byCcn.get("990001")).toMatchObject({
+      pdf_sha256: "ed489492e3ac6b2e37e1b7abc706f77e9440584c1676b4abc42bce9912f06ddf",
+      page_number: 2,
+      fpl_free_care_max_pct: 250,
+      fpl_discount_max_pct: 400,
+    });
+    expect(byCcn.get("990002")).toMatchObject({
+      pdf_sha256: "4cab8aeb1e9db67866d50dd23afe4b15affddf6736a4212ed24ed9e96f135333",
+      page_number: 1,
+      fpl_free_care_max_pct: 200,
+      fpl_discount_max_pct: 300,
+    });
+    expect(realEntries.length).toBeGreaterThan(0);
+  });
+
+  it("has clean, deduplicated hosts aligned with config/hospitals.phl.json", () => {
+    const normalizedHosts = verifiedConfig.allowed_policy_hosts.map((h) => h.toLowerCase());
+    expect(new Set(normalizedHosts).size).toBe(normalizedHosts.length);
+    for (const h of verifiedConfig.allowed_policy_hosts) {
+      expect(h).toMatch(/^[a-z0-9.-]+\.[a-z]{2,}$/);
+    }
+
+    const phlHosts = new Set(
+      phlConfig.hospitals.flatMap((h) => h.allowed_policy_hosts.map((host) => host.toLowerCase())),
+    );
+    const usedRealHosts = new Set<string>();
+    const shaByHint = new Map<string, string>();
+
+    for (const entry of realEntries) {
+      const phlHospital = phlByCcn.get(entry.ccn);
+      expect(phlHospital, `CCN ${entry.ccn} must exist in config/hospitals.phl.json`).toBeDefined();
+      expect(
+        phlHospital?.policy_url_hint,
+        `CCN ${entry.ccn} must have a policy_url_hint`,
+      ).toBeTruthy();
+
+      const hint = phlHospital?.policy_url_hint ?? "";
+      const parsedForHospital = parseAllowedPolicyUrl(
+        hint,
+        phlHospital?.allowed_policy_hosts ?? [],
+      );
+      expect(
+        parsedForHospital,
+        `CCN ${entry.ccn} policy_url_hint must be allowed by hospital allowed_policy_hosts`,
+      ).not.toBeNull();
+      const parsedForVerified = parseAllowedPolicyUrl(hint, verifiedConfig.allowed_policy_hosts);
+      expect(
+        parsedForVerified,
+        `CCN ${entry.ccn} policy_url_hint host must be in financial-aid-verified allowed_policy_hosts`,
+      ).not.toBeNull();
+
+      if (parsedForVerified) usedRealHosts.add(parsedForVerified.hostname.toLowerCase());
+
+      // Hospitals pointing at the exact same policy PDF URL must verify the same SHA-256 hash.
+      const prevSha = shaByHint.get(hint);
+      if (prevSha) expect(entry.pdf_sha256).toBe(prevSha);
+      else shaByHint.set(hint, entry.pdf_sha256);
+    }
+
+    // Every non-synthetic host in financial-aid-verified.json must align with hospitals.phl.json
+    // and back at least one verified entry.
+    for (const host of normalizedHosts) {
+      if (host === HOST) continue;
+      expect(phlHosts.has(host), `Host ${host} must exist in config/hospitals.phl.json`).toBe(true);
+      expect(usedRealHosts.has(host), `Host ${host} must back at least one verified entry`).toBe(
+        true,
+      );
+    }
+  });
+
+  it("enforces unique CCNs, lowercase hex SHA-256 hashes, and valid FPL bounds on every entry", () => {
+    const seenCcns = new Set<string>();
+    for (const entry of verifiedConfig.entries) {
+      expect(seenCcns.has(entry.ccn), `Duplicate CCN ${entry.ccn}`).toBe(false);
+      seenCcns.add(entry.ccn);
+
+      expect(entry.pdf_sha256).toMatch(/^[0-9a-f]{64}$/);
+      expect(Number.isInteger(entry.page_number) && entry.page_number >= 1).toBe(true);
+      expect(entry.verified_excerpt.trim()).toBe(entry.verified_excerpt);
+      expect(entry.verified_excerpt.length).toBeGreaterThan(20);
+      expect(entry.verified_at).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+
+      // Every verified entry must carry at least one deterministic FPL threshold.
+      expect(
+        entry.fpl_free_care_max_pct !== null || entry.fpl_discount_max_pct !== null,
+        `CCN ${entry.ccn} must specify at least one FPL threshold`,
+      ).toBe(true);
+
+      if (entry.fpl_free_care_max_pct !== null) {
+        expect(entry.fpl_free_care_max_pct).toBeGreaterThan(0);
+        expect(entry.fpl_free_care_max_pct).toBeLessThanOrEqual(1000);
+      }
+      if (entry.fpl_discount_max_pct !== null) {
+        expect(entry.fpl_discount_max_pct).toBeGreaterThan(0);
+        expect(entry.fpl_discount_max_pct).toBeLessThanOrEqual(1000);
+      }
+      if (entry.fpl_free_care_max_pct !== null && entry.fpl_discount_max_pct !== null) {
+        expect(entry.fpl_free_care_max_pct).toBeLessThanOrEqual(entry.fpl_discount_max_pct);
+      }
+    }
+  });
+
+  it("resolves every real verified entry to status=verified only on exact SHA-256 and page match", () => {
+    const allowedByCcn = new Map(
+      phlConfig.hospitals.map((h) => [h.ccn, h.allowed_policy_hosts] as const),
+    );
+    const matchingRows = realEntries.map((e) => ({
+      ccn: e.ccn,
+      policy_url: phlByCcn.get(e.ccn)?.policy_url_hint ?? "",
+      doc_type: "pdf" as const,
+      pdf_sha256: e.pdf_sha256,
+      page_number: e.page_number,
+      ocr_excerpt: "OCR DRAFT MUST NEVER LEAK",
+      ocr_fpl_free_care_max_pct: 999,
+      ocr_fpl_discount_max_pct: 999,
+      parser_version: LLAMA_CLOUD_PARSER_VERSION,
+    }));
+    const resolveExact = createFinancialAidResolver(
+      { policies: matchingRows, mrfPolicyUrls: [] },
+      verifiedConfig.entries,
+      verifiedConfig.allowed_policy_hosts,
+      allowedByCcn,
+    );
+    for (const e of realEntries) {
+      const out = resolveExact(e.ccn, []);
+      expect(out).toEqual({
+        status: "verified",
+        policy_url: phlByCcn.get(e.ccn)?.policy_url_hint,
+        page_number: e.page_number,
+        verified_excerpt: e.verified_excerpt,
+        fpl_free_care_max_pct: e.fpl_free_care_max_pct,
+        fpl_discount_max_pct: e.fpl_discount_max_pct,
+      });
+    }
+
+    const mismatchedHashRows = matchingRows.map((r) => ({
+      ...r,
+      pdf_sha256: "0".repeat(64),
+    }));
+    const resolveHashMismatch = createFinancialAidResolver(
+      { policies: mismatchedHashRows, mrfPolicyUrls: [] },
+      verifiedConfig.entries,
+      verifiedConfig.allowed_policy_hosts,
+      allowedByCcn,
+    );
+    const mismatchedPageRows = matchingRows.map((r) => ({
+      ...r,
+      page_number: r.page_number + 1,
+    }));
+    const resolvePageMismatch = createFinancialAidResolver(
+      { policies: mismatchedPageRows, mrfPolicyUrls: [] },
+      verifiedConfig.entries,
+      verifiedConfig.allowed_policy_hosts,
+      allowedByCcn,
+    );
+    for (const e of realEntries) {
+      const expectedDraft = {
+        status: "unverified_draft",
+        policy_url: phlByCcn.get(e.ccn)?.policy_url_hint,
+      };
+      expect(resolveHashMismatch(e.ccn, [])).toEqual(expectedDraft);
+      expect(resolvePageMismatch(e.ccn, [])).toEqual(expectedDraft);
+    }
   });
 });
