@@ -41,17 +41,67 @@ export type QualityMeasure = z.infer<typeof QualityMeasureSchema>;
 
 const sha256 = z.string().regex(/^[0-9a-f]{64}$/);
 
-/** Raw row from financial_aid_policies.parquet. OCR fields are drafts and never exposed. */
-export const FinancialAidPolicySchema = z.object({
-  ccn: z.string().min(1),
-  policy_url: z.url(),
-  pdf_sha256: sha256,
-  page_number: z.number().int().positive(),
-  ocr_excerpt: z.string().nullable(),
-  ocr_fpl_free_care_max_pct: z.number().nullable(),
-  ocr_fpl_discount_max_pct: z.number().nullable(),
-});
+/**
+ * Accepts `rawUrl` only as https on the default port, without credentials, on one of
+ * `allowedHosts` (exact, case-insensitive). Returns the parsed URL, or null when disallowed.
+ */
+export function parseAllowedPolicyUrl(rawUrl: string, allowedHosts: readonly string[]): URL | null {
+  let url: URL;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "https:" || url.port !== "" || url.username !== "" || url.password !== "") {
+    return null;
+  }
+  const host = url.hostname.toLowerCase();
+  return allowedHosts.some((h) => h.toLowerCase() === host) ? url : null;
+}
+
+const policyRowBase = { ccn: z.string().min(1), policy_url: z.url() };
+
+/**
+ * Raw row from financial_aid_policies.parquet. OCR fields are drafts and never exposed.
+ * PDF rows (doc_type "pdf", or null/absent in pre-Phase-6B snapshots) carry a page of an exact
+ * PDF; "html_link" rows record a non-PDF policy page as a link only, with every PDF field null.
+ */
+export const FinancialAidPolicySchema = z.union([
+  z.object({
+    ...policyRowBase,
+    doc_type: z.literal("pdf").nullable().optional(),
+    pdf_sha256: sha256,
+    page_number: z.number().int().positive(),
+    ocr_excerpt: z.string().nullable(),
+    ocr_fpl_free_care_max_pct: z.number().nullable(),
+    ocr_fpl_discount_max_pct: z.number().nullable(),
+    parser_version: z.string().nullable().optional(),
+  }),
+  z.object({
+    ...policyRowBase,
+    doc_type: z.literal("html_link"),
+    pdf_sha256: z.null(),
+    page_number: z.null(),
+    ocr_excerpt: z.null(),
+    ocr_fpl_free_care_max_pct: z.null(),
+    ocr_fpl_discount_max_pct: z.null(),
+    parser_version: z.null().optional(),
+  }),
+]);
 export type FinancialAidPolicy = z.infer<typeof FinancialAidPolicySchema>;
+
+/** One financial_aid_policies.parquet row, column for column (PARQUET_TABLE_COLUMNS order). */
+export type FinancialAidPolicyRow = {
+  ccn: string;
+  policy_url: string;
+  pdf_sha256: string | null;
+  page_number: number | null;
+  ocr_excerpt: string | null;
+  ocr_fpl_free_care_max_pct: number | null;
+  ocr_fpl_discount_max_pct: number | null;
+  doc_type: "pdf" | "html_link" | null;
+  parser_version: string | null;
+};
 
 /** Human-verified entry, valid only for the exact (ccn, pdf_sha256, page_number) it was checked against. */
 export const VerifiedFinancialAidEntrySchema = z.strictObject({
