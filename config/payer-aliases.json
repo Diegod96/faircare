@@ -1,0 +1,330 @@
+{
+  "version": "2026-12-06.1",
+  "rules": [
+    {
+      "payer_canonical": "keystone_first",
+      "line_of_business": "medicaid_managed_care",
+      "payer_patterns": ["keystone first", "amerihealth caritas"]
+    },
+    {
+      "payer_canonical": "health_partners_plans",
+      "line_of_business": "medicare_advantage",
+      "payer_patterns": [
+        "jefferson health plans?.*medicare",
+        "health partners.*medicare",
+        "jefferson health plans?.*(dsnp|d-snp|special needs)"
+      ]
+    },
+    {
+      "payer_canonical": "health_partners_plans",
+      "line_of_business": "medicare_advantage",
+      "payer_patterns": ["jefferson health plans?", "health partners"],
+      "plan_patterns": ["medicare", "\\bd-?snp\\b", "special needs"]
+    },
+    {
+      "payer_canonical": "health_partners_plans",
+      "line_of_business": "medicaid_managed_care",
+      "payer_patterns": ["health partners", "jefferson health plans?", "kidzpartners"]
+    },
+    {
+      "payer_canonical": "independence_blue_cross",
+      "line_of_business": "medicare_advantage",
+      "payer_patterns": [
+        "keystone 65",
+        "personal choice 65",
+        "amerihealth 65",
+        "independence medicare advantage",
+        "(independence blue cross|\\bibc\\b|independence).*medicare"
+      ]
+    },
+    {
+      "payer_canonical": "independence_blue_cross",
+      "line_of_business": "medicare_advantage",
+      "payer_patterns": [
+        "independence blue cross",
+        "\\bibc\\b",
+        "keystone health plan east",
+        "\\bkhpe\\b",
+        "personal choice"
+      ],
+      "plan_patterns": ["medicare", "\\b65\\b"]
+    },
+    {
+      "payer_canonical": "independence_blue_cross",
+      "line_of_business": "commercial",
+      "payer_patterns": [
+        "independence blue cross",
+        "\\bibc\\b",
+        "keystone health plan east",
+        "\\bkhpe\\b",
+        "personal choice",
+        "amerihealth(?! caritas)"
+      ],
+      "exclude_plan_patterns": ["medicare", "medicaid", "\\b65\\b", "caritas"]
+    },
+    {
+      "payer_canonical": "aetna",
+      "line_of_business": "medicare_advantage",
+      "payer_patterns": ["aetna.*medicare"]
+    },
+    {
+      "payer_canonical": "aetna",
+      "line_of_business": "medicare_advantage",
+      "payer_patterns": ["aetna"],
+      "plan_patterns": ["medicare", "\\bd-?snp\\b"]
+    },
+    {
+      "payer_canonical": "aetna",
+      "line_of_business": "medicaid_managed_care",
+      "payer_patterns": ["aetna better health", "aetna.*medicaid"]
+    },
+    {
+      "payer_canonical": "aetna",
+      "line_of_business": "medicaid_managed_care",
+      "payer_patterns": ["aetna"],
+      "plan_patterns": ["better health", "medicaid", "\\bchip\\b"]
+    },
+    {
+      "payer_canonical": "aetna",
+      "line_of_business": "commercial",
+      "payer_patterns": ["aetna"],
+      "exclude_plan_patterns": ["medicare", "medicaid", "better health"]
+    },
+    {
+      "payer_canonical": "cigna",
+      "line_of_business": "medicare_advantage",
+      "payer_patterns": ["cigna.*medicare", "healthspring"]
+    },
+    {
+      "payer_canonical": "cigna",
+      "line_of_business": "medicare_advantage",
+      "payer_patterns": ["cigna"],
+      "plan_patterns": ["medicare", "healthspring"]
+    },
+    {
+      "payer_canonical": "cigna",
+      "line_of_business": "commercial",
+      "payer_patterns": ["cigna"],
+      "exclude_plan_patterns": ["medicare", "medicaid", "healthspring"]
+    },
+    {
+      "payer_canonical": "unitedhealthcare",
+      "line_of_business": "medicare_advantage",
+      "payer_patterns": [
+        "(unitedhealthcare|united healthcare|united health|\\buhc\\b|united).*medicare",
+        "aarp.*medicare",
+        "aarp medicareplan",
+        "dual complete"
+      ]
+    },
+    {
+      "payer_canonical": "unitedhealthcare",
+      "line_of_business": "medicare_advantage",
+      "payer_patterns": ["unitedhealthcare", "united healthcare", "united health", "\\buhc\\b"],
+      "plan_patterns": ["medicare", "\\baarp\\b", "dual complete", "\\bd-?snp\\b"]
+    },
+    {
+      "payer_canonical": "unitedhealthcare",
+      "line_of_business": "medicaid_managed_care",
+      "payer_patterns": [
+        "(unitedhealthcare|united healthcare|\\buhc\\b).*community plan",
+        "(unitedhealthcare|united healthcare|\\buhc\\b).*medicaid"
+      ]
+    },
+    {
+      "payer_canonical": "unitedhealthcare",
+      "line_of_business": "medicaid_managed_care",
+      "payer_patterns": ["unitedhealthcare", "united healthcare", "united health", "\\buhc\\b"],
+      "plan_patterns": ["community plan", "medicaid", "\\bchip\\b"]
+    },
+    {
+      "payer_canonical": "unitedhealthcare",
+      "line_of_business": "commercial",
+      "payer_patterns": [
+        "unitedhealthcare",
+        "united healthcare",
+        "united health",
+        "\\buhc\\b",
+        "oxford health",
+        "^oxford\\b",
+        "\\bumr\\b"
+      ],
+      "exclude_plan_patterns": ["medicare", "medicaid", "community plan", "\\baarp\\b"]
+    },
+    {
+      "payer_canonical": "humana",
+      "line_of_business": "medicare_advantage",
+      "payer_patterns": ["humana.*medicare", "humana.*gold plus"]
+    },
+    {
+      "payer_canonical": "humana",
+      "line_of_business": "medicare_advantage",
+      "payer_patterns": ["humana"],
+      "plan_patterns": ["medicare", "gold plus", "\\bd-?snp\\b"]
+    },
+    {
+      "payer_canonical": "humana",
+      "line_of_business": "commercial",
+      "payer_patterns": ["humana"],
+      "exclude_plan_patterns": ["medicare", "medicaid", "gold plus"]
+    },
+    {
+      "payer_canonical": "bcbs",
+      "line_of_business": "medicare_advantage",
+      "payer_patterns": [
+        "(highmark|\\bbcbs\\b|blue cross|blue shield).*medicare",
+        "freedom blue",
+        "security blue",
+        "community blue medicare"
+      ]
+    },
+    {
+      "payer_canonical": "bcbs",
+      "line_of_business": "medicare_advantage",
+      "payer_patterns": ["highmark", "blue cross", "blue shield", "\\bbcbs\\b"],
+      "plan_patterns": ["medicare", "freedom blue", "security blue"]
+    },
+    {
+      "payer_canonical": "bcbs",
+      "line_of_business": "commercial",
+      "payer_patterns": [
+        "highmark",
+        "blue cross",
+        "blue shield",
+        "\\bbcbs\\b",
+        "federal employee program",
+        "\\bfep\\b",
+        "horizon",
+        "anthem",
+        "blue card",
+        "bluecard"
+      ],
+      "exclude_plan_patterns": ["medicare", "medicaid", "freedom blue", "security blue"]
+    },
+    {
+      "payer_canonical": "geisinger",
+      "line_of_business": "medicare_advantage",
+      "payer_patterns": ["geisinger gold", "geisinger.*medicare"]
+    },
+    {
+      "payer_canonical": "geisinger",
+      "line_of_business": "medicare_advantage",
+      "payer_patterns": ["geisinger"],
+      "plan_patterns": ["medicare", "\\bgold\\b"]
+    },
+    {
+      "payer_canonical": "geisinger",
+      "line_of_business": "medicaid_managed_care",
+      "payer_patterns": ["geisinger family", "geisinger.*medicaid"]
+    },
+    {
+      "payer_canonical": "geisinger",
+      "line_of_business": "medicaid_managed_care",
+      "payer_patterns": ["geisinger"],
+      "plan_patterns": ["medicaid", "\\bfamily\\b", "\\bchip\\b"]
+    },
+    {
+      "payer_canonical": "geisinger",
+      "line_of_business": "commercial",
+      "payer_patterns": ["geisinger"],
+      "exclude_plan_patterns": ["medicare", "medicaid", "\\bgold\\b", "\\bfamily\\b"]
+    },
+    {
+      "payer_canonical": "pa_health_and_wellness",
+      "line_of_business": "medicaid_managed_care",
+      "payer_patterns": [
+        "pa health (&|and) wellness",
+        "pennsylvania health (&|and) wellness",
+        "\\bphw\\b",
+        "centene(?!.*(ambetter|wellcare|medicare))"
+      ],
+      "exclude_plan_patterns": ["ambetter", "wellcare", "medicare"]
+    },
+    {
+      "payer_canonical": "upmc",
+      "line_of_business": "medicare_advantage",
+      "payer_patterns": ["upmc.*(medicare|for life)"]
+    },
+    {
+      "payer_canonical": "upmc",
+      "line_of_business": "medicare_advantage",
+      "payer_patterns": ["\\bupmc\\b"],
+      "plan_patterns": ["medicare", "for life", "\\bd-?snp\\b"]
+    },
+    {
+      "payer_canonical": "upmc",
+      "line_of_business": "medicaid_managed_care",
+      "payer_patterns": ["upmc.*(for you|community healthchoices|\\bchc\\b|medicaid)"]
+    },
+    {
+      "payer_canonical": "upmc",
+      "line_of_business": "medicaid_managed_care",
+      "payer_patterns": ["\\bupmc\\b"],
+      "plan_patterns": ["for you", "community healthchoices", "\\bchc\\b", "medicaid", "\\bchip\\b"]
+    },
+    {
+      "payer_canonical": "upmc",
+      "line_of_business": "commercial",
+      "payer_patterns": ["\\bupmc\\b"],
+      "exclude_plan_patterns": [
+        "medicare",
+        "medicaid",
+        "for life",
+        "for you",
+        "healthchoices",
+        "\\bchc\\b"
+      ]
+    },
+    {
+      "payer_canonical": "medicare_ffs",
+      "line_of_business": "medicare_ffs",
+      "payer_patterns": [
+        "^medicare$",
+        "^(cms )?medicare (ffs|fee.for.service|traditional|part [ab]|a ?(&|and|/) ?b)$",
+        "traditional medicare",
+        "original medicare",
+        "medicare part [ab]\\b",
+        "\\bnovitas\\b",
+        "^cms medicare"
+      ],
+      "exclude_plan_patterns": [
+        "advantage",
+        "\\bhmo\\b",
+        "\\bppo\\b",
+        "\\bpffs\\b",
+        "managed",
+        "replacement",
+        "\\bd-?snp\\b"
+      ]
+    },
+    {
+      "payer_canonical": "medicaid_ffs",
+      "line_of_business": "medicaid_ffs",
+      "payer_patterns": [
+        "^medicaid$",
+        "^(pa|pennsylvania) medicaid",
+        "^(pa |pennsylvania )?medical assistance",
+        "^(pa |pennsylvania )?access( card)?$",
+        "\\bpromise\\b"
+      ],
+      "exclude_plan_patterns": ["managed", "\\bmco\\b", "healthchoices", "\\bchc\\b", "\\bhmo\\b"]
+    },
+    {
+      "payer_canonical": "tricare",
+      "line_of_business": "tricare",
+      "payer_patterns": [
+        "tricare",
+        "champus",
+        "champva",
+        "\\bva\\b",
+        "veterans (affairs|administration|health)",
+        "va community care"
+      ]
+    },
+    {
+      "payer_canonical": "self_pay",
+      "line_of_business": "self_pay",
+      "payer_patterns": ["self.?pay", "^cash\\b", "\\bcash price\\b", "uninsured"]
+    }
+  ]
+}
