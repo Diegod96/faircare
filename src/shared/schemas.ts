@@ -399,3 +399,92 @@ export function createBriefSelectionSchema(
     script_prompt_ids: z.array(z.enum(allowedScriptPromptIds)).max(maxPrompts),
   });
 }
+
+// ---- Phase 5: grounded AI (query interpretation + brief ID selection) ----
+
+/** Public AI status: provider/model names and a patient disclosure, never keys or raw env. */
+export const AiStatusSchema = z.strictObject({
+  enabled: z.boolean(),
+  provider: z.string().nullable(),
+  model: z.string().nullable(),
+  is_local: z.boolean(),
+  disclosure: z.string().nullable(),
+});
+export type AiStatus = z.infer<typeof AiStatusSchema>;
+
+export const HealthResultSchema = z.strictObject({
+  ok: z.literal(true),
+  snapshot_id: z.string(),
+  is_synthetic_demo: z.boolean(),
+  ai: AiStatusSchema,
+});
+export type HealthResult = z.infer<typeof HealthResultSchema>;
+
+/** LLM output contract for query interpretation: search terms only, never prices or ratings. */
+export const QueryTermsSchema = z.strictObject({
+  procedure_query: z.string().trim().min(1).max(120),
+  billing_code: z.string().trim().min(1).max(20).nullable(),
+  payer_hint: z.string().trim().min(1).max(80).nullable(),
+  setting: SettingSchema.nullable(),
+  self_pay: z.boolean().nullable(),
+});
+export type QueryTerms = z.infer<typeof QueryTermsSchema>;
+
+export const QueryInterpretRequestSchema = z.strictObject({
+  query: z.string().trim().min(1).max(300),
+  snapshot_id: z.string().min(1).optional(),
+});
+export type QueryInterpretRequest = z.infer<typeof QueryInterpretRequestSchema>;
+
+export const QueryInterpretResponseSchema = z.strictObject({
+  snapshot_id: z.string(),
+  raw_query: z.string(),
+  mode: z.enum(["ai", "fallback_local", "disabled_local"]),
+  requires_confirmation: z.literal(true),
+  provider: z.string().nullable(),
+  model: z.string().nullable(),
+  is_local: z.boolean(),
+  disclosure: z.string().nullable(),
+  fallback_reason: z.string().nullable(),
+  interpreted_terms: QueryTermsSchema.nullable(),
+  candidates: z.strictObject({
+    procedures: CatalogResultSchema.shape.procedures,
+    payer: CatalogResultSchema.shape.payers.element.nullable(),
+    setting: SettingSchema.nullable(),
+    amount_basis: AmountBasisSchema.nullable(),
+  }),
+});
+export type QueryInterpretResponse = z.infer<typeof QueryInterpretResponseSchema>;
+
+export const BriefRequestSchema = z
+  .strictObject({
+    snapshot_id: z.string().min(1),
+    comparison_params: CompareQuerySchema,
+    insurance_mode: InsuranceModeSchema,
+  })
+  .superRefine((r, ctx) => {
+    const inner = r.comparison_params.snapshot_id;
+    if (inner !== undefined && inner !== r.snapshot_id) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["comparison_params", "snapshot_id"],
+        message: "must match snapshot_id",
+      });
+    }
+  });
+export type BriefRequest = z.infer<typeof BriefRequestSchema>;
+export type BriefRequestInput = z.input<typeof BriefRequestSchema>;
+
+export const BriefResponseSchema = z.strictObject({
+  snapshot_id: z.string(),
+  insurance_mode: InsuranceModeSchema,
+  mode: z.enum(["ai", "deterministic_fallback", "deterministic_baseline"]),
+  attempts: z.number().int().min(0).max(2),
+  provider: z.string().nullable(),
+  model: z.string().nullable(),
+  is_local: z.boolean(),
+  disclosure: z.string().nullable(),
+  claims: z.array(BriefClaimSchema),
+  script_prompts: z.array(ApprovedScriptPromptSchema),
+});
+export type BriefResponse = z.infer<typeof BriefResponseSchema>;

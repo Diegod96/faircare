@@ -41,6 +41,7 @@ describe("HTTP API", () => {
       ok: true,
       snapshot_id: "synthetic-worked-v1",
       is_synthetic_demo: true,
+      ai: expect.objectContaining({ enabled: expect.any(Boolean) }),
     });
   });
 

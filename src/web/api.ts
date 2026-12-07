@@ -1,8 +1,14 @@
 import type {
+  BriefRequestInput,
+  BriefResponse,
   CatalogResult,
   CompareQueryInput,
   ComparisonResult,
+  HealthResult,
+  InsuranceMode,
   ProvenanceResult,
+  QueryInterpretRequest,
+  QueryInterpretResponse,
 } from "../shared/schemas.js";
 
 /** Every comparison context dimension, spelled out (no defaults) so keys and URLs are total. */
@@ -54,9 +60,14 @@ function statusMessage(status: number): string {
 async function getJson<T>(
   url: string,
   signal?: AbortSignal,
+  init: RequestInit = {},
 ): Promise<{ data: T; elapsedMs: number }> {
   const started = performance.now();
-  const res = await fetch(url, { signal, headers: { accept: "application/json" } });
+  const res = await fetch(url, {
+    ...init,
+    signal,
+    headers: { accept: "application/json", ...init.headers },
+  });
   if (!res.ok) throw new ApiError(res.status, statusMessage(res.status));
   const data = (await res.json()) as T;
   return { data, elapsedMs: Math.round(performance.now() - started) };
@@ -139,3 +150,27 @@ export function fetchProvenance(query: ProvenanceParams, signal?: AbortSignal) {
   );
   return getJson<ProvenanceResult>(`/api/provenance?${toQuery(entries)}`, signal);
 }
+
+const postJson = <T>(url: string, body: unknown, signal?: AbortSignal) =>
+  getJson<T>(url, signal, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+
+/** Server status, including the public AI provider disclosure (never keys). */
+export const fetchHealth = (signal?: AbortSignal) => getJson<HealthResult>("/api/health", signal);
+
+/** Suggested filters for a plain-language search; the caller must confirm before applying them. */
+export const interpretQueryApi = (payload: QueryInterpretRequest, signal?: AbortSignal) =>
+  postJson<QueryInterpretResponse>("/api/query/interpret", payload, signal);
+
+export const fetchBrief = (payload: BriefRequestInput, signal?: AbortSignal) =>
+  postJson<BriefResponse>("/api/brief", payload, signal);
+
+/** Brief cache key: the full comparison context, the pinned snapshot, and the insurance mode. */
+export const briefQueryKey = (
+  params: CompareParams,
+  snapshotId: string | null,
+  insuranceMode: InsuranceMode,
+) => ["brief", insuranceMode, ...compareQueryKey(params, snapshotId).slice(1)] as const;

@@ -1,11 +1,14 @@
-import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
+import { keepPreviousData, skipToken, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import type { ComparisonResult, HospitalResult } from "../shared/schemas.js";
 import {
+  briefQueryKey,
   type CompareParams,
   compareQueryKey,
+  type fetchBrief,
   fetchCatalog,
   fetchComparison,
+  fetchHealth,
   friendlyError,
   SNAPSHOT_UPDATED_MESSAGE,
 } from "./api.js";
@@ -23,6 +26,7 @@ import {
   formatPayer,
   formatRelaxableField,
   formatUsd,
+  insuranceModeFor,
   type Procedure,
   pickInitialProcedure,
   syncParamsForProcedure,
@@ -223,6 +227,7 @@ export function ComparisonView(props: {
   onCloseSource?: () => void;
   onReset?: () => void;
   onTryRelaxed?: () => void;
+  onRefreshSnapshot?: () => void;
   mapInitialStatus?: MapStatus;
 }) {
   const { comparison: c, query } = props;
@@ -281,7 +286,7 @@ export function ComparisonView(props: {
           </section>
         </>
       )}
-      <BriefAndScripts comparison={c} query={query} />
+      <BriefAndScripts comparison={c} query={query} onRefreshSnapshot={props.onRefreshSnapshot} />
     </div>
   );
 }
@@ -318,6 +323,10 @@ export function App() {
     return () => clearTimeout(t);
   }, [searchInput]);
 
+  const health = useQuery({
+    queryKey: ["health"],
+    queryFn: ({ signal }) => fetchHealth(signal),
+  });
   const base = useQuery({
     queryKey: ["catalog", "", false],
     queryFn: ({ signal }) => fetchCatalog({ q: "", cms70_only: false }, signal),
@@ -349,6 +358,17 @@ export function App() {
       (compare.isFetching &&
         compareQueryKey(displayed.query).join() !== compareQueryKey(params).join()));
   const refresh = () => queryClient.resetQueries();
+  // Read-only view of the brief BriefAndScripts fetches, for the diagnostics drawer.
+  const briefDiag = useQuery<Awaited<ReturnType<typeof fetchBrief>>>({
+    queryKey: displayed
+      ? briefQueryKey(
+          displayed.query,
+          displayed.data.snapshot_id,
+          insuranceModeFor(displayed.query),
+        )
+      : ["brief", "idle"],
+    queryFn: skipToken,
+  });
   const update = (next: CompareParams) => {
     setUserParams(next);
     setSourceFor(null);
@@ -399,6 +419,12 @@ export function App() {
             }}
             params={params}
             onChange={update}
+            ai={health.data?.data.ai}
+            onApplyInterpreted={(p, next) => {
+              if (p) setUserProc(p);
+              update(next);
+            }}
+            onRefreshSnapshot={refresh}
           />
         )}
         {catalog && !params && (
@@ -447,6 +473,7 @@ export function App() {
               onTryRelaxed={() =>
                 update({ ...displayed.query, tier: "relaxed", relaxed_dimensions: ["methodology"] })
               }
+              onRefreshSnapshot={refresh}
             />
           </div>
         )}
@@ -457,6 +484,8 @@ export function App() {
             catalogMs: base.data?.elapsedMs ?? null,
             compareMs: displayed?.elapsedMs ?? null,
           }}
+          ai={health.data?.data.ai}
+          brief={briefDiag.data?.data}
         />
         <p className="text-xs text-slate-500 dark:text-slate-400">
           FairCare shows hospital-published prices and public CMS quality data. It is not medical,
