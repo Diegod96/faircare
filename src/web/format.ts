@@ -52,13 +52,26 @@ const AMOUNT_BASIS_LABEL: Record<AmountBasis, string> = {
 };
 export const formatAmountBasis = (b: string) => AMOUNT_BASIS_LABEL[b as AmountBasis] ?? humanize(b);
 
+const PAYER_LABEL: Record<string, string> = {
+  bcbs: "BCBS",
+  medicaid_ffs: "Medicaid FFS",
+  medicare_ffs: "Medicare FFS",
+  pa_health_and_wellness: "PA Health & Wellness",
+  tricare: "TRICARE",
+  unitedhealthcare: "UnitedHealthcare",
+  upmc: "UPMC",
+};
+
 const LOB_LABEL: Record<string, string> = {
   commercial: "Commercial",
   medicare_advantage: "Medicare Advantage",
+  medicare_ffs: "Medicare FFS",
   medicaid: "Medicaid",
+  medicaid_ffs: "Medicaid FFS",
   medicaid_managed_care: "Medicaid",
   exchange: "Marketplace",
   self_pay: "Self-pay",
+  tricare: "TRICARE",
   other: "Other",
 };
 export const formatLob = (lob: string) => LOB_LABEL[lob] ?? humanize(lob);
@@ -66,8 +79,10 @@ export const formatLob = (lob: string) => LOB_LABEL[lob] ?? humanize(lob);
 export function formatPayer(payerCanonical: string, lineOfBusiness?: string): string {
   if (payerCanonical === "self_pay") return "Self-Pay / Uninsured";
   if (payerCanonical === "hospital_standard") return "Hospital standard charges";
-  const name = humanize(payerCanonical);
-  return lineOfBusiness ? `${name} (${formatLob(lineOfBusiness)})` : name;
+  const name = PAYER_LABEL[payerCanonical] ?? humanize(payerCanonical);
+  if (!lineOfBusiness) return name;
+  const lob = formatLob(lineOfBusiness);
+  return lob.toLowerCase() === name.toLowerCase() ? name : `${name} (${lob})`;
 }
 
 const SETTING_LABEL: Record<string, string> = {
@@ -128,7 +143,7 @@ export function formatQualityScore(q: QualityMeasure | null): string {
 export const formatDirection = (q: Pick<QualityMeasure, "direction">) =>
   q.direction === "lower_is_better" ? "lower is better" : "higher is better";
 
-export const formatReportingPeriod = (p: string) => p.replace("/", " to ");
+export const formatReportingPeriod = (p: string) => p.replace(/\.\.|\//, " to ");
 
 export function compareContextLabel(p: CompareParams): string {
   return [

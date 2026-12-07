@@ -38,6 +38,7 @@ import {
   SNAPSHOT_UPDATED_MESSAGE,
 } from "../src/web/api.js";
 import { BriefAndScripts } from "../src/web/components/BriefAndScripts.js";
+import { DiagnosticsDrawer } from "../src/web/components/DiagnosticsDrawer.js";
 import {
   InterpretConfirmationPanel,
   SearchControls,
@@ -770,5 +771,42 @@ describe("BriefAndScripts with POST /api/brief", () => {
     expect(t).toContain("Lowest median");
     expect(t).toContain("Questions to ask when you call");
     expect(out).not.toMatch(INTERNALS);
+  });
+
+  it("supports controlled insuranceMode and displays synced coverage_mode in DiagnosticsDrawer", async () => {
+    const server = await brief({ env: {} }, briefBody("self_pay"));
+    const client = new QueryClient();
+    client.setQueryData(briefQueryKey(QUERY, SNAP, "self_pay"), {
+      data: server,
+      elapsedMs: 1,
+    });
+    const out = render(
+      createElement(BriefAndScripts, {
+        comparison,
+        query: QUERY,
+        insuranceMode: "self_pay",
+        onInsuranceModeChange: noop,
+        onRefreshSnapshot: noop,
+      }),
+      client,
+    );
+    const t = text(out);
+    expect(t).toContain("Good Faith Estimate");
+    expect(t).not.toContain("In-network status");
+    expect(out).toMatch(/aria-pressed="true"[^>]*>Self-Pay \/ Uninsured/);
+
+    const diag = text(
+      render(
+        createElement(DiagnosticsDrawer, {
+          comparison,
+          catalogSnapshotId: SNAP,
+          timings: { catalogMs: 10, compareMs: 20 },
+          brief: server,
+          coverageMode: "self_pay",
+        }),
+      ),
+    );
+    expect(diag).toContain("coverage_mode self_pay");
+    expect(diag).toContain("brief_mode deterministic_baseline (attempts: 0)");
   });
 });

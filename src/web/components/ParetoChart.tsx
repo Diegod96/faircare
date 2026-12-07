@@ -14,6 +14,17 @@ type Rated = HospitalResult & { quality: QualityMeasure & { score_numeric: numbe
 const ticks = (lo: number, hi: number, n = 4) =>
   Array.from({ length: n + 1 }, (_, i) => lo + ((hi - lo) * i) / n);
 
+const yAxisTicks = (lo: number, hi: number, unit: QualityMeasure["score_unit"]) => {
+  if (unit === "stars_1_to_5") {
+    const start = Math.max(1, Math.ceil(lo));
+    const end = Math.min(5, Math.floor(hi));
+    if (end >= start) {
+      return Array.from({ length: end - start + 1 }, (_, i) => start + i);
+    }
+  }
+  return ticks(lo, hi);
+};
+
 function Notice({ children }: { children: ReactNode }) {
   return (
     <p className="rounded-lg border border-slate-200 bg-slate-100 p-4 text-sm text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200">
@@ -121,7 +132,7 @@ export function ParetoChart(props: {
             </text>
           </g>
         ))}
-        {ticks(y0, y1).map((t) => (
+        {yAxisTicks(y0, y1, q0.score_unit).map((t) => (
           <g key={`y${t}`}>
             <line
               x1={M.l}

@@ -91,7 +91,7 @@ export function InterpretConfirmationPanel(props: {
       </p>
       <dl className="grid grid-cols-[max-content_1fr] gap-x-3 gap-y-1">
         <dt className="font-medium">Procedure</dt>
-        <dd>
+        <dd className="min-w-0">
           {procedures.length === 0 &&
             "No matching procedure found. Try other words or the search below."}
           {procedures.length === 1 && candidate && procLabel(candidate)}
@@ -133,7 +133,7 @@ export function InterpretConfirmationPanel(props: {
       </dl>
       <div className="flex flex-wrap gap-2">
         {hasSuggestion && (
-          <button type="button" className="btn-secondary" onClick={apply}>
+          <button type="button" className="btn-primary" onClick={apply}>
             Apply these filters
           </button>
         )}
@@ -185,7 +185,7 @@ function PlainLanguageHelper(props: {
         </Field>
         <button
           type="submit"
-          className="btn-secondary self-end"
+          className="btn-secondary self-end py-2"
           disabled={!props.ai || interpret.isPending || !text.trim()}
         >
           Suggest filters

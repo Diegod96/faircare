@@ -1,6 +1,6 @@
 import { keepPreviousData, skipToken, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
-import type { ComparisonResult, HospitalResult } from "../shared/schemas.js";
+import { useEffect, useRef, useState } from "react";
+import type { ComparisonResult, HospitalResult, InsuranceMode } from "../shared/schemas.js";
 import {
   briefQueryKey,
   type CompareParams,
@@ -16,7 +16,7 @@ import { BriefAndScripts } from "./components/BriefAndScripts.js";
 import { DiagnosticsDrawer } from "./components/DiagnosticsDrawer.js";
 import { HospitalList } from "./components/HospitalList.js";
 import { HospitalMap, type MapStatus } from "./components/HospitalMap.js";
-import { ParetoChart } from "./components/ParetoChart.js";
+import { hospitalKey, ParetoChart } from "./components/ParetoChart.js";
 import { ProvenancePanel } from "./components/ProvenancePanel.js";
 import { SearchControls } from "./components/SearchControls.js";
 import {
@@ -228,9 +228,17 @@ export function ComparisonView(props: {
   onReset?: () => void;
   onTryRelaxed?: () => void;
   onRefreshSnapshot?: () => void;
+  insuranceMode?: InsuranceMode;
+  onInsuranceModeChange?: (mode: InsuranceMode) => void;
   mapInitialStatus?: MapStatus;
 }) {
   const { comparison: c, query } = props;
+  const sourceRef = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (props.sourceFor) {
+      sourceRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+  }, [props.sourceFor]);
   return (
     <div className="space-y-6">
       <div className="space-y-2">
@@ -266,11 +274,12 @@ export function ComparisonView(props: {
               comparison={c}
               billingClass={query.billing_class}
               selectedKey={props.selectedKey}
+              sourceKey={props.sourceFor ? hospitalKey(props.sourceFor) : null}
               onSelect={props.onSelect}
               onViewSource={props.onViewSource ?? (() => {})}
             />
             {props.sourceFor && (
-              <section aria-label="Price source" className="card space-y-2">
+              <section ref={sourceRef} aria-label="Price source" className="card space-y-2">
                 <div className="flex items-center justify-between gap-2">
                   <h3 className="font-semibold">Source for {props.sourceFor.hospital_name}</h3>
                   <button type="button" className="btn-secondary" onClick={props.onCloseSource}>
@@ -291,7 +300,13 @@ export function ComparisonView(props: {
           </section>
         </>
       )}
-      <BriefAndScripts comparison={c} query={query} onRefreshSnapshot={props.onRefreshSnapshot} />
+      <BriefAndScripts
+        comparison={c}
+        query={query}
+        insuranceMode={props.insuranceMode}
+        onInsuranceModeChange={props.onInsuranceModeChange}
+        onRefreshSnapshot={props.onRefreshSnapshot}
+      />
     </div>
   );
 }
@@ -322,6 +337,8 @@ export function App() {
   const [userProc, setUserProc] = useState<Procedure | undefined>();
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [sourceFor, setSourceFor] = useState<HospitalResult | null>(null);
+  const [prevDerivedCoverage, setPrevDerivedCoverage] = useState<InsuranceMode | null>(null);
+  const [coverageOverride, setCoverageOverride] = useState<InsuranceMode | null>(null);
 
   useEffect(() => {
     const t = setTimeout(() => setSearch(searchInput.trim()), 200);
@@ -363,15 +380,18 @@ export function App() {
       (compare.isFetching &&
         compareQueryKey(displayed.query).join() !== compareQueryKey(params).join()));
   const refresh = () => queryClient.resetQueries();
+  const derivedCoverage = displayed ? insuranceModeFor(displayed.query) : null;
+  if (derivedCoverage !== prevDerivedCoverage) {
+    setPrevDerivedCoverage(derivedCoverage);
+    setCoverageOverride(null);
+  }
+  const activeCoverage = coverageOverride ?? derivedCoverage;
   // Read-only view of the brief BriefAndScripts fetches, for the diagnostics drawer.
   const briefDiag = useQuery<Awaited<ReturnType<typeof fetchBrief>>>({
-    queryKey: displayed
-      ? briefQueryKey(
-          displayed.query,
-          displayed.data.snapshot_id,
-          insuranceModeFor(displayed.query),
-        )
-      : ["brief", "idle"],
+    queryKey:
+      displayed && activeCoverage
+        ? briefQueryKey(displayed.query, displayed.data.snapshot_id, activeCoverage)
+        : ["brief", "idle"],
     queryFn: skipToken,
   });
   const update = (next: CompareParams) => {
@@ -384,9 +404,9 @@ export function App() {
       <header className="border-b border-slate-200 bg-white/80 dark:border-slate-800 dark:bg-slate-900/80">
         <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3 px-4 py-4">
           <div>
-            <p className="text-xl font-bold tracking-tight text-teal-700 dark:text-teal-300">
+            <h1 className="text-xl font-bold tracking-tight text-teal-700 dark:text-teal-300">
               FairCare
-            </p>
+            </h1>
             <p className="text-sm text-slate-600 dark:text-slate-300">
               Compare published hospital prices with CMS quality ratings.
             </p>
@@ -469,15 +489,20 @@ export function App() {
               selectedKey={selectedKey}
               onSelect={setSelectedKey}
               sourceFor={sourceFor}
-              onViewSource={setSourceFor}
+              onViewSource={(h) =>
+                setSourceFor((prev) => (prev && hospitalKey(prev) === hospitalKey(h) ? null : h))
+              }
               onCloseSource={() => setSourceFor(null)}
               onReset={() => {
                 setUserParams(null);
                 setUserProc(undefined);
+                setCoverageOverride(null);
               }}
               onTryRelaxed={() =>
                 update({ ...displayed.query, tier: "relaxed", relaxed_dimensions: ["methodology"] })
               }
+              insuranceMode={activeCoverage ?? undefined}
+              onInsuranceModeChange={setCoverageOverride}
               onRefreshSnapshot={refresh}
             />
           </div>
@@ -491,6 +516,7 @@ export function App() {
           }}
           ai={health.data?.data.ai}
           brief={briefDiag.data?.data}
+          coverageMode={activeCoverage}
         />
         <p className="text-xs text-slate-500 dark:text-slate-400">
           FairCare shows hospital-published prices and public CMS quality data. It is not medical,

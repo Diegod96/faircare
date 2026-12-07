@@ -1,4 +1,9 @@
-import type { AiStatus, BriefResponse, ComparisonResult } from "../../shared/schemas.js";
+import type {
+  AiStatus,
+  BriefResponse,
+  ComparisonResult,
+  InsuranceMode,
+} from "../../shared/schemas.js";
 
 export type Timings = { catalogMs: number | null; compareMs: number | null };
 
@@ -9,12 +14,14 @@ export function DiagnosticsDrawer({
   timings,
   ai,
   brief,
+  coverageMode,
 }: {
   comparison: ComparisonResult | undefined;
   catalogSnapshotId: string | undefined;
   timings: Timings;
   ai?: AiStatus;
   brief?: Pick<BriefResponse, "mode" | "attempts">;
+  coverageMode?: InsuranceMode | null;
 }) {
   const byReason = new Map<string, number>();
   for (const r of comparison?.excluded_rows ?? []) {
@@ -41,6 +48,8 @@ export function DiagnosticsDrawer({
         <dd>
           {ai?.enabled ? `${ai.provider}:${ai.model}${ai.is_local ? " (local)" : ""}` : "off"}
         </dd>
+        <dt>coverage_mode</dt>
+        <dd>{coverageMode ?? "—"}</dd>
         <dt>brief_mode</dt>
         <dd>{brief ? `${brief.mode} (attempts: ${brief.attempts})` : "—"}</dd>
         <dt>excluded_rows</dt>
