@@ -1,11 +1,19 @@
-import { type ReactNode, useId } from "react";
+import { useMutation } from "@tanstack/react-query";
+import { type FormEvent, type ReactNode, useId, useState } from "react";
 import type { AmountBasis, BillingClass, Setting } from "../../shared/ingest-schemas.js";
 import {
+  type AiStatus,
   type CatalogResult,
   COMPARABILITY_POLICY_V1,
+  type QueryInterpretResponse,
   type RelaxableField,
 } from "../../shared/schemas.js";
-import type { CompareParams } from "../api.js";
+import {
+  type CompareParams,
+  friendlyError,
+  interpretQueryApi,
+  SNAPSHOT_UPDATED_MESSAGE,
+} from "../api.js";
 import {
   formatAmountBasis,
   formatBillingClass,
@@ -17,6 +25,7 @@ import {
   type Procedure,
   syncParamsForAmountBasis,
   syncParamsForPayer,
+  syncParamsForProcedure,
 } from "../format.js";
 
 const procKey = (p: Pick<Procedure, "code_type" | "billing_code">) =>
@@ -36,6 +45,199 @@ function Field(props: { label: string; children: (id: string) => ReactNode }) {
   );
 }
 
+type ApplyInterpreted = (proc: Procedure | undefined, params: CompareParams) => void;
+
+const MODE_NOTE: Record<QueryInterpretResponse["mode"], string> = {
+  ai: "Suggested by the AI helper from your words. Prices and ratings still come only from the price files.",
+  fallback_local: "",
+  disabled_local: "Matched by searching your words directly (AI assistance is off).",
+};
+
+/** Suggested filters from `/api/query/interpret`; nothing changes until the patient confirms. */
+export function InterpretConfirmationPanel(props: {
+  result: QueryInterpretResponse;
+  catalog: CatalogResult;
+  params: CompareParams;
+  selectedProc: Procedure | undefined;
+  onApply: ApplyInterpreted;
+  onDismiss: () => void;
+}) {
+  const { result: r, catalog } = props;
+  const { procedures, payer, setting, amount_basis } = r.candidates;
+  const [pick, setPick] = useState(0);
+  const candidate = procedures[pick];
+  const proc = candidate ?? props.selectedProc;
+  const settingOk = setting !== null && (proc?.available_settings ?? []).includes(setting);
+  const hasSuggestion =
+    candidate !== undefined || payer !== null || amount_basis !== null || settingOk;
+  const apply = () => {
+    let next = candidate ? syncParamsForProcedure(props.params, candidate, catalog) : props.params;
+    if (payer) next = syncParamsForPayer(next, payer, proc);
+    else if (amount_basis)
+      next = syncParamsForAmountBasis(next, amount_basis, proc, catalog.payers);
+    if (settingOk) next = { ...next, setting };
+    props.onApply(candidate, next);
+  };
+  const keep = "Keep your current choice";
+  return (
+    <section
+      aria-label="Suggested filters"
+      className="space-y-3 rounded-lg border border-teal-300 bg-teal-50 p-3 text-sm dark:border-teal-700 dark:bg-teal-950"
+    >
+      <h3 className="font-semibold">Check these suggested filters</h3>
+      <p className="text-xs text-slate-700 dark:text-slate-200">
+        {r.mode === "fallback_local" ? r.fallback_reason : MODE_NOTE[r.mode]}{" "}
+        {r.mode === "ai" && r.disclosure}
+      </p>
+      <dl className="grid grid-cols-[max-content_1fr] gap-x-3 gap-y-1">
+        <dt className="font-medium">Procedure</dt>
+        <dd>
+          {procedures.length === 0 &&
+            "No matching procedure found. Try other words or the search below."}
+          {procedures.length === 1 && candidate && procLabel(candidate)}
+          {procedures.length > 1 && (
+            <Field label="Choose the closest match">
+              {(id) => (
+                <select
+                  id={id}
+                  className="input"
+                  value={pick}
+                  onChange={(e) => setPick(Number(e.target.value))}
+                >
+                  {procedures.map((x, i) => (
+                    <option key={procKey(x)} value={i}>
+                      {procLabel(x)}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </Field>
+          )}
+        </dd>
+        <dt className="font-medium">Insurance</dt>
+        <dd>
+          {payer
+            ? formatPayer(payer.payer_canonical, payer.line_of_business)
+            : amount_basis
+              ? formatAmountBasis(amount_basis)
+              : keep}
+        </dd>
+        <dt className="font-medium">Care setting</dt>
+        <dd>
+          {setting === null
+            ? keep
+            : settingOk
+              ? formatSetting(setting)
+              : `${formatSetting(setting)} isn't listed for this procedure, so we'll keep your current choice`}
+        </dd>
+      </dl>
+      <div className="flex flex-wrap gap-2">
+        {hasSuggestion && (
+          <button type="button" className="btn-secondary" onClick={apply}>
+            Apply these filters
+          </button>
+        )}
+        <button type="button" className="btn-secondary" onClick={props.onDismiss}>
+          Dismiss
+        </button>
+      </div>
+    </section>
+  );
+}
+
+const procLabel = (x: Procedure) =>
+  `${x.consumer_label ?? x.description ?? x.billing_code} — ${x.code_type} ${x.billing_code}`;
+
+function PlainLanguageHelper(props: {
+  ai: AiStatus | null | undefined;
+  snapshotId: string | undefined;
+  catalog: CatalogResult;
+  params: CompareParams;
+  selectedProc: Procedure | undefined;
+  onApply: ApplyInterpreted;
+  onRefreshSnapshot?: () => void;
+}) {
+  const [text, setText] = useState("");
+  const interpret = useMutation({
+    mutationFn: (query: string) => interpretQueryApi({ query, snapshot_id: props.snapshotId }),
+  });
+  const submit = (e: FormEvent) => {
+    e.preventDefault();
+    if (text.trim()) interpret.mutate(text.trim());
+  };
+  const errorMessage = interpret.isError ? friendlyError(interpret.error) : null;
+  const stale = errorMessage === SNAPSHOT_UPDATED_MESSAGE;
+  return (
+    <div className="space-y-2">
+      <form onSubmit={submit} className="grid gap-2 md:grid-cols-[1fr_auto]">
+        <Field label="Plain-language search helper (optional)">
+          {(id) => (
+            <input
+              id={id}
+              type="text"
+              maxLength={300}
+              value={text}
+              placeholder="e.g. knee MRI, paying cash"
+              onChange={(e) => setText(e.target.value)}
+              className="input"
+            />
+          )}
+        </Field>
+        <button
+          type="submit"
+          className="btn-secondary self-end"
+          disabled={!props.ai || interpret.isPending || !text.trim()}
+        >
+          Suggest filters
+        </button>
+      </form>
+      <p role="note" className="text-xs text-slate-600 dark:text-slate-300">
+        {!props.ai
+          ? "Checking whether AI assistance is on…"
+          : props.ai.enabled
+            ? props.ai.disclosure
+            : "AI assistance is off. Your words are only matched against FairCare's price data."}
+      </p>
+      {interpret.isPending && (
+        <p role="status" className="text-xs">
+          Looking for matching filters…
+        </p>
+      )}
+      {errorMessage && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-rose-300 bg-rose-50 p-2 text-xs text-rose-900 dark:border-rose-800 dark:bg-rose-950 dark:text-rose-100"
+        >
+          <span>{errorMessage}</span>
+          <button
+            type="button"
+            className="btn-secondary"
+            onClick={() =>
+              stale ? props.onRefreshSnapshot?.() : interpret.mutate(interpret.variables ?? text)
+            }
+          >
+            {stale ? "Refresh" : "Retry"}
+          </button>
+        </div>
+      )}
+      {interpret.data && (
+        <InterpretConfirmationPanel
+          key={interpret.submittedAt}
+          result={interpret.data.data}
+          catalog={props.catalog}
+          params={props.params}
+          selectedProc={props.selectedProc}
+          onApply={(proc, next) => {
+            props.onApply(proc, next);
+            interpret.reset();
+          }}
+          onDismiss={() => interpret.reset()}
+        />
+      )}
+    </div>
+  );
+}
+
 export function SearchControls(props: {
   search: string;
   onSearch: (q: string) => void;
@@ -48,6 +250,10 @@ export function SearchControls(props: {
   onSelectProc: (p: Procedure) => void;
   params: CompareParams;
   onChange: (p: CompareParams) => void;
+  /** Enables the plain-language helper; called only after the patient clicks Apply. */
+  onApplyInterpreted?: ApplyInterpreted;
+  ai?: AiStatus | null;
+  onRefreshSnapshot?: () => void;
 }) {
   const { params: p, onChange, selectedProc: proc, catalog } = props;
   const procs =
@@ -74,6 +280,17 @@ export function SearchControls(props: {
       <h2 id="search-heading" className="text-lg font-semibold">
         Find a procedure
       </h2>
+      {props.onApplyInterpreted && (
+        <PlainLanguageHelper
+          ai={props.ai}
+          snapshotId={catalog.snapshot_id}
+          catalog={catalog}
+          params={p}
+          selectedProc={proc}
+          onApply={props.onApplyInterpreted}
+          onRefreshSnapshot={props.onRefreshSnapshot}
+        />
+      )}
       <div className="grid gap-3 md:grid-cols-[1fr_auto]">
         <Field label="Search procedures (name or code)">
           {(id) => (

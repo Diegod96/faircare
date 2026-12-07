@@ -1,7 +1,14 @@
+import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import { buildApprovedScriptPrompts, buildBriefClaims } from "../../shared/brief-claims.js";
 import type { BriefClaim, ComparisonResult, InsuranceMode } from "../../shared/schemas.js";
-import type { CompareParams } from "../api.js";
+import {
+  briefQueryKey,
+  type CompareParams,
+  fetchBrief,
+  friendlyError,
+  SNAPSHOT_UPDATED_MESSAGE,
+} from "../api.js";
 import { formatAmountBasis, formatReportingPeriod, insuranceModeFor } from "../format.js";
 import { ProvenancePanel } from "./ProvenancePanel.js";
 
@@ -56,13 +63,18 @@ function ClaimList({ claims }: { claims: BriefClaim[] }) {
   );
 }
 
-/** Deterministic brief + approved call scripts, both computed from the one displayed comparison. */
+/**
+ * Brief + approved call scripts for the one displayed comparison. The deterministic baseline
+ * renders immediately; the server brief (`POST /api/brief`) replaces it once it arrives.
+ */
 export function BriefAndScripts({
   comparison,
   query,
+  onRefreshSnapshot,
 }: {
   comparison: ComparisonResult;
   query: CompareParams;
+  onRefreshSnapshot?: () => void;
 }) {
   const derived = insuranceModeFor(query);
   const [prevDerived, setPrevDerived] = useState<InsuranceMode>(derived);
@@ -72,10 +84,22 @@ export function BriefAndScripts({
     setOverride(null);
   }
   const mode = override ?? derived;
-  const claims = buildBriefClaims(comparison, query);
+  const brief = useQuery({
+    queryKey: briefQueryKey(query, comparison.snapshot_id, mode),
+    queryFn: ({ signal }) =>
+      fetchBrief(
+        { snapshot_id: comparison.snapshot_id, comparison_params: query, insurance_mode: mode },
+        signal,
+      ),
+    retry: false,
+  });
+  const server = brief.data?.data;
+  const claims = server?.claims ?? buildBriefClaims(comparison, query);
   const summaries = claims.filter((c) => c.kind === "hospital_summary");
   const main = claims.filter((c) => c.kind !== "hospital_summary");
-  const prompts = buildApprovedScriptPrompts(comparison, mode);
+  const prompts = server?.script_prompts ?? buildApprovedScriptPrompts(comparison, mode);
+  const errorMessage = brief.isError ? friendlyError(brief.error) : null;
+  const stale = errorMessage === SNAPSHOT_UPDATED_MESSAGE;
 
   return (
     <div className="grid gap-6 lg:grid-cols-2">
@@ -83,6 +107,37 @@ export function BriefAndScripts({
         <h2 id="brief-heading" className="text-lg font-semibold">
           What the numbers say
         </h2>
+        {brief.isFetching && (
+          <p role="status" className="text-xs text-slate-500 dark:text-slate-400">
+            Updating this summary…
+          </p>
+        )}
+        {errorMessage && (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-rose-300 bg-rose-50 p-2 text-xs text-rose-900 dark:border-rose-800 dark:bg-rose-950 dark:text-rose-100"
+          >
+            <span>
+              {stale ? errorMessage : `Couldn't update this summary: ${errorMessage}`} The facts
+              below are still computed from the comparison shown.
+            </span>
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => (stale ? onRefreshSnapshot?.() : brief.refetch())}
+            >
+              {stale ? "Refresh" : "Retry"}
+            </button>
+          </div>
+        )}
+        {server?.disclosure && (
+          <p className="text-xs text-slate-600 dark:text-slate-300">
+            {server.mode === "ai"
+              ? "AI picked which verified facts to show; every number comes from the price files."
+              : "The AI helper couldn't help with this summary, so all verified facts are shown."}{" "}
+            {server.disclosure}
+          </p>
+        )}
         <ClaimList claims={main} />
         {summaries.length > 0 && (
           <details>

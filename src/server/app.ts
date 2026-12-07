@@ -5,17 +5,22 @@ import { type Context, Hono } from "hono";
 import { z } from "zod";
 import { type HospitalsConfig, HospitalsConfigSchema } from "../shared/ingest-schemas.js";
 import {
+  BriefRequestSchema,
   CatalogQuerySchema,
   CompareQuerySchema,
   FinancialAidConfigSchema,
   ProvenanceQuerySchema,
+  QueryInterpretRequestSchema,
   type ShoppableCms70Config,
   ShoppableCms70ConfigSchema,
 } from "../shared/schemas.js";
+import { type ChatModelFactory, getAiStatus } from "./ai-config.js";
+import { generateBrief } from "./brief-graph.js";
 import { runCatalogQuery } from "./catalog.js";
 import { runComparison } from "./compare.js";
 import { requireSnapshot, type Snapshot, SnapshotExpiredError } from "./manifest.js";
 import { runProvenanceQuery } from "./provenance.js";
+import { interpretQuery } from "./query-interpret.js";
 
 type FinancialAidConfig = z.infer<typeof FinancialAidConfigSchema>;
 
@@ -71,6 +76,18 @@ function validate<S extends z.ZodType>(c: Context, schema: S, input: unknown) {
     : ({ data: null, error: c.json({ error: z.prettifyError(parsed.error) }, 400) } as const);
 }
 
+/** JSON request body, or a 400 response when it is not valid JSON. */
+async function jsonBody(c: Context) {
+  try {
+    return { body: (await c.req.json()) as unknown, error: null } as const;
+  } catch {
+    return {
+      body: null,
+      error: c.json({ error: "Request body must be valid JSON" }, 400),
+    } as const;
+  }
+}
+
 export function createApp(opts: {
   db: DuckDBInstance;
   snapshot: Snapshot;
@@ -78,8 +95,10 @@ export function createApp(opts: {
   staticRoot?: string;
   hospitals?: HospitalsConfig;
   cms70?: ShoppableCms70Config;
+  ai?: { env?: NodeJS.ProcessEnv; createChatModel?: ChatModelFactory; timeoutMs?: number };
 }) {
   const app = new Hono();
+  const ai = { ...opts.ai, env: opts.ai?.env ?? process.env };
   const { entries, allowed_policy_hosts } = opts.financialAid;
   const allowedHostsByCcn = buildAllowedHostsByCcn(opts.hospitals, allowed_policy_hosts);
 
@@ -102,6 +121,7 @@ export function createApp(opts: {
       ok: true,
       snapshot_id: opts.snapshot.snapshot_id,
       is_synthetic_demo: opts.snapshot.is_synthetic_demo,
+      ai: getAiStatus(ai.env),
     }),
   );
 
@@ -124,6 +144,35 @@ export function createApp(opts: {
     if (error) return error;
     return withSnapshot(c, data.snapshot_id, (s) =>
       runProvenanceQuery(opts.db, s, data, entries, allowed_policy_hosts, allowedHostsByCcn),
+    );
+  });
+
+  app.post("/api/query/interpret", async (c) => {
+    const { body, error: bodyError } = await jsonBody(c);
+    if (bodyError) return bodyError;
+    const { data, error } = validate(c, QueryInterpretRequestSchema, body);
+    if (error) return error;
+    return withSnapshot(c, data.snapshot_id, (snapshot) =>
+      interpretQuery({ ...ai, db: opts.db, snapshot, query: data.query, cms70: opts.cms70 }),
+    );
+  });
+
+  app.post("/api/brief", async (c) => {
+    const { body, error: bodyError } = await jsonBody(c);
+    if (bodyError) return bodyError;
+    const { data, error } = validate(c, BriefRequestSchema, body);
+    if (error) return error;
+    return withSnapshot(c, data.snapshot_id, (snapshot) =>
+      generateBrief({
+        ...ai,
+        db: opts.db,
+        snapshot,
+        query: data.comparison_params,
+        insuranceMode: data.insurance_mode,
+        financialAidEntries: entries,
+        allowedPolicyHosts: allowed_policy_hosts,
+        allowedHostsByCcn,
+      }),
     );
   });
 

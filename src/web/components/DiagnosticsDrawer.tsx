@@ -1,4 +1,4 @@
-import type { ComparisonResult } from "../../shared/schemas.js";
+import type { AiStatus, BriefResponse, ComparisonResult } from "../../shared/schemas.js";
 
 export type Timings = { catalogMs: number | null; compareMs: number | null };
 
@@ -7,10 +7,14 @@ export function DiagnosticsDrawer({
   comparison,
   catalogSnapshotId,
   timings,
+  ai,
+  brief,
 }: {
   comparison: ComparisonResult | undefined;
   catalogSnapshotId: string | undefined;
   timings: Timings;
+  ai?: AiStatus;
+  brief?: Pick<BriefResponse, "mode" | "attempts">;
 }) {
   const byReason = new Map<string, number>();
   for (const r of comparison?.excluded_rows ?? []) {
@@ -33,6 +37,12 @@ export function DiagnosticsDrawer({
         <dd>{ms(timings.catalogMs)}</dd>
         <dt>/api/compare</dt>
         <dd>{ms(timings.compareMs)}</dd>
+        <dt>ai</dt>
+        <dd>
+          {ai?.enabled ? `${ai.provider}:${ai.model}${ai.is_local ? " (local)" : ""}` : "off"}
+        </dd>
+        <dt>brief_mode</dt>
+        <dd>{brief ? `${brief.mode} (attempts: ${brief.attempts})` : "—"}</dd>
         <dt>excluded_rows</dt>
         <dd>
           {comparison?.excluded_rows.length ?? 0}
