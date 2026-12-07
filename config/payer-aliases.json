@@ -1,6 +1,12 @@
 {
-  "version": "2026-12-06.1",
+  "version": "2026-12-06.2",
   "rules": [
+    {
+      "payer_canonical": "keystone_first",
+      "line_of_business": "medicare_advantage",
+      "payer_patterns": ["keystone first"],
+      "plan_patterns": ["vip choice", "medicare", "\\bd-?snp\\b"]
+    },
     {
       "payer_canonical": "keystone_first",
       "line_of_business": "medicaid_managed_care",
@@ -20,6 +26,12 @@
       "line_of_business": "medicare_advantage",
       "payer_patterns": ["jefferson health plans?", "health partners"],
       "plan_patterns": ["medicare", "\\bd-?snp\\b", "special needs"]
+    },
+    {
+      "payer_canonical": "health_partners_plans",
+      "line_of_business": "commercial",
+      "payer_patterns": ["jefferson health plans?", "health partners"],
+      "plan_patterns": ["\\baca\\b", "\\bqhp\\b", "exchange", "marketplace", "individual"]
     },
     {
       "payer_canonical": "health_partners_plans",
@@ -45,7 +57,8 @@
         "\\bibc\\b",
         "keystone health plan east",
         "\\bkhpe\\b",
-        "personal choice"
+        "personal choice",
+        "blue cross blue shield of pennsylvania.*independence"
       ],
       "plan_patterns": ["medicare", "\\b65\\b"]
     },
@@ -58,7 +71,9 @@
         "keystone health plan east",
         "\\bkhpe\\b",
         "personal choice",
-        "amerihealth(?! caritas)"
+        "amerihealth(?! caritas)",
+        "blue cross blue shield of pennsylvania.*independence",
+        "keystone hmo proactive"
       ],
       "exclude_plan_patterns": ["medicare", "medicaid", "\\b65\\b", "caritas"]
     },
@@ -128,14 +143,22 @@
       "line_of_business": "medicaid_managed_care",
       "payer_patterns": [
         "(unitedhealthcare|united healthcare|\\buhc\\b).*community plan",
-        "(unitedhealthcare|united healthcare|\\buhc\\b).*medicaid"
+        "(unitedhealthcare|united healthcare|\\buhc\\b).*medicaid",
+        "americhoice",
+        "unitedhealthcare community"
       ]
     },
     {
       "payer_canonical": "unitedhealthcare",
       "line_of_business": "medicaid_managed_care",
       "payer_patterns": ["unitedhealthcare", "united healthcare", "united health", "\\buhc\\b"],
-      "plan_patterns": ["community plan", "medicaid", "\\bchip\\b"]
+      "plan_patterns": [
+        "community plan",
+        "medicaid",
+        "\\bchip\\b",
+        "americhoice",
+        "unitedhealthcare community"
+      ]
     },
     {
       "payer_canonical": "unitedhealthcare",
@@ -149,7 +172,13 @@
         "^oxford\\b",
         "\\bumr\\b"
       ],
-      "exclude_plan_patterns": ["medicare", "medicaid", "community plan", "\\baarp\\b"]
+      "exclude_plan_patterns": [
+        "medicare",
+        "medicaid",
+        "community plan",
+        "\\baarp\\b",
+        "americhoice"
+      ]
     },
     {
       "payer_canonical": "humana",
@@ -186,6 +215,11 @@
     },
     {
       "payer_canonical": "bcbs",
+      "line_of_business": "medicaid_managed_care",
+      "payer_patterns": ["highmark wholecare", "gateway health", "horizon nj health"]
+    },
+    {
+      "payer_canonical": "bcbs",
       "line_of_business": "commercial",
       "payer_patterns": [
         "highmark",
@@ -199,7 +233,15 @@
         "blue card",
         "bluecard"
       ],
-      "exclude_plan_patterns": ["medicare", "medicaid", "freedom blue", "security blue"]
+      "exclude_plan_patterns": [
+        "medicare",
+        "medicaid",
+        "freedom blue",
+        "security blue",
+        "wholecare",
+        "medical assistance",
+        "horizon nj health"
+      ]
     },
     {
       "payer_canonical": "geisinger",
@@ -215,19 +257,31 @@
     {
       "payer_canonical": "geisinger",
       "line_of_business": "medicaid_managed_care",
-      "payer_patterns": ["geisinger family", "geisinger.*medicaid"]
+      "payer_patterns": ["geisinger family", "geisinger.*medicaid", "geisinger.*medical assistance"]
     },
     {
       "payer_canonical": "geisinger",
       "line_of_business": "medicaid_managed_care",
       "payer_patterns": ["geisinger"],
-      "plan_patterns": ["medicaid", "\\bfamily\\b", "\\bchip\\b"]
+      "plan_patterns": ["medicaid", "\\bfamily\\b", "\\bchip\\b", "medical assistance"]
     },
     {
       "payer_canonical": "geisinger",
       "line_of_business": "commercial",
       "payer_patterns": ["geisinger"],
-      "exclude_plan_patterns": ["medicare", "medicaid", "\\bgold\\b", "\\bfamily\\b"]
+      "exclude_plan_patterns": [
+        "medicare",
+        "medicaid",
+        "\\bgold\\b",
+        "\\bfamily\\b",
+        "medical assistance"
+      ]
+    },
+    {
+      "payer_canonical": "pa_health_and_wellness",
+      "line_of_business": "commercial",
+      "payer_patterns": ["pa health (&|and) wellness", "pennsylvania health (&|and) wellness"],
+      "plan_patterns": ["ambetter", "exchange", "marketplace", "commercial", "\\bqhp\\b"]
     },
     {
       "payer_canonical": "pa_health_and_wellness",
@@ -238,7 +292,15 @@
         "\\bphw\\b",
         "centene(?!.*(ambetter|wellcare|medicare))"
       ],
-      "exclude_plan_patterns": ["ambetter", "wellcare", "medicare"]
+      "exclude_plan_patterns": [
+        "ambetter",
+        "wellcare",
+        "medicare",
+        "exchange",
+        "marketplace",
+        "commercial",
+        "\\bqhp\\b"
+      ]
     },
     {
       "payer_canonical": "upmc",
@@ -254,13 +316,22 @@
     {
       "payer_canonical": "upmc",
       "line_of_business": "medicaid_managed_care",
-      "payer_patterns": ["upmc.*(for you|community healthchoices|\\bchc\\b|medicaid)"]
+      "payer_patterns": [
+        "upmc.*(for you|community healthchoices|\\bchc\\b|medicaid|medical assistance)"
+      ]
     },
     {
       "payer_canonical": "upmc",
       "line_of_business": "medicaid_managed_care",
       "payer_patterns": ["\\bupmc\\b"],
-      "plan_patterns": ["for you", "community healthchoices", "\\bchc\\b", "medicaid", "\\bchip\\b"]
+      "plan_patterns": [
+        "for you",
+        "community healthchoices",
+        "\\bchc\\b",
+        "medicaid",
+        "\\bchip\\b",
+        "medical assistance"
+      ]
     },
     {
       "payer_canonical": "upmc",
@@ -272,7 +343,8 @@
         "for life",
         "for you",
         "healthchoices",
-        "\\bchc\\b"
+        "\\bchc\\b",
+        "medical assistance"
       ]
     },
     {

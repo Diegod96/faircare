@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { AmountBasisSchema, BillingClassSchema, SettingSchema } from "./ingest-schemas.js";
 
 const parquetPath = z.string().regex(/\.parquet$/, "must be a .parquet file");
 
@@ -107,31 +108,68 @@ export const COMPARABILITY_POLICY_V1 = {
   sentinel_amount_usd: 999_999_999,
   min_cohort_for_percentile: 2,
   quality_overlap_note: "insufficient evidence to distinguish under this policy",
+  /** Strict fields a caller may explicitly relax under tier "relaxed"; each relaxation is badged. */
+  relaxable_fields: [
+    "setting",
+    "billing_class",
+    "methodology",
+    "modifiers",
+    "drug_unit",
+    "drug_type",
+    "code_set_signature",
+  ],
 } as const;
+
+export const RelaxableFieldSchema = z.enum(COMPARABILITY_POLICY_V1.relaxable_fields);
+export type RelaxableField = z.infer<typeof RelaxableFieldSchema>;
+
+export const PolicyTierSchema = z.enum(["strict", "relaxed"]);
+export type PolicyTier = z.infer<typeof PolicyTierSchema>;
 
 const optionalField = z.string().min(1).nullable().default(null);
 
-export const CompareQuerySchema = z.strictObject({
-  code_type: z.string().min(1),
-  billing_code: z.string().min(1),
-  setting: z.enum(["inpatient", "outpatient", "both"]),
-  billing_class: z.enum(["facility", "professional", "both"]),
-  amount_basis: z.enum(["negotiated_dollar", "allowed_amount"]),
-  methodology: z.string().min(1),
-  modifiers: optionalField,
-  drug_unit: optionalField,
-  drug_type: optionalField,
-  payer_canonical: z.string().min(1),
-  line_of_business: z.string().min(1),
-  measure_id: z.string().min(1),
-  reporting_period: z.string().min(1),
-  snapshot_id: z.string().min(1).optional(),
-});
+export const CompareQuerySchema = z
+  .strictObject({
+    code_type: z.string().min(1),
+    billing_code: z.string().min(1),
+    setting: SettingSchema,
+    billing_class: BillingClassSchema,
+    amount_basis: AmountBasisSchema,
+    methodology: optionalField,
+    modifiers: optionalField,
+    drug_unit: optionalField,
+    drug_type: optionalField,
+    payer_canonical: z.string().min(1),
+    line_of_business: z.string().min(1),
+    measure_id: z.string().min(1),
+    reporting_period: z.string().min(1),
+    tier: PolicyTierSchema.default("strict"),
+    relaxed_dimensions: z.array(RelaxableFieldSchema).default([]),
+    snapshot_id: z.string().min(1).optional(),
+  })
+  .superRefine((q, ctx) => {
+    if (q.tier === "strict" && q.relaxed_dimensions.length > 0) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["relaxed_dimensions"],
+        message: 'relaxing dimensions requires tier "relaxed"',
+      });
+    }
+    if (q.tier === "relaxed" && q.relaxed_dimensions.length === 0) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["relaxed_dimensions"],
+        message: 'tier "relaxed" must name at least one relaxed dimension',
+      });
+    }
+  });
 export type CompareQuery = z.infer<typeof CompareQuerySchema>;
+export type CompareQueryInput = z.input<typeof CompareQuerySchema>;
 
-const HospitalResultSchema = z.object({
+export const HospitalResultSchema = z.object({
   ccn: z.string(),
   hospital_name: z.string(),
+  health_system: z.string().nullable().default(null),
   mrf_id: z.string(),
   campus_names: z.array(z.string()),
   shared_mrf_sibling: z.boolean(),
@@ -144,6 +182,7 @@ const HospitalResultSchema = z.object({
   pareto_nondominated: z.boolean().nullable(),
   quality_note: z.string().nullable(),
   financial_aid: FinancialAidExposureSchema.nullable(),
+  relaxed_badges: z.array(z.string()).default([]),
 });
 export type HospitalResult = z.infer<typeof HospitalResultSchema>;
 
@@ -151,8 +190,11 @@ export const ComparisonResultSchema = z.object({
   snapshot_id: z.string(),
   is_synthetic_demo: z.boolean(),
   policy_version: z.literal(COMPARABILITY_POLICY_V1.version),
+  policy_tier: PolicyTierSchema.default("strict"),
+  relaxed_dimensions: z.array(RelaxableFieldSchema).default([]),
   price_cohort_n: z.number().int(),
   rated_ccn_count: z.number().int(),
+  rated_distinct_mrf_count: z.number().int(),
   cohort_p25: z.number().nullable(),
   cohort_p50: z.number().nullable(),
   cohort_p75: z.number().nullable(),
@@ -163,12 +205,186 @@ export const ComparisonResultSchema = z.object({
     z.object({
       rate_id: z.string(),
       mrf_id: z.string(),
-      amount_usd: z.number(),
+      amount_usd: z.number().nullable(),
       reason: z.string(),
     }),
   ),
 });
 export type ComparisonResult = z.infer<typeof ComparisonResultSchema>;
+
+// ---- Phase 3: CMS shoppable-services catalog, provenance, and deterministic brief inputs ----
+
+export const ShoppableCms70ServiceSchema = z.strictObject({
+  service_id: z.string().min(1),
+  category: z.enum([
+    "evaluation_and_management",
+    "laboratory_and_pathology",
+    "radiology",
+    "medicine_and_surgery",
+  ]),
+  code_type: z.enum(["CPT", "HCPCS", "MS-DRG"]),
+  billing_codes: z.array(z.string().min(1)).nonempty(),
+  consumer_label: z.string().min(1),
+  code_status: z.enum(["active", "retired_fy2025", "scheduled_deletion_2027"]),
+});
+export type ShoppableCms70Service = z.infer<typeof ShoppableCms70ServiceSchema>;
+
+export const ShoppableCms70ConfigSchema = z.strictObject({
+  version: z.string().min(1),
+  source: z.string().min(1),
+  services: z.array(ShoppableCms70ServiceSchema),
+});
+export type ShoppableCms70Config = z.infer<typeof ShoppableCms70ConfigSchema>;
+
+/** Accepts a real boolean or the HTTP query-string forms ("true"/"false"/"1"/"0"...). */
+const queryBoolean = z.union([z.boolean(), z.stringbool()]);
+
+export const CatalogQuerySchema = z.strictObject({
+  q: z.string().min(1).optional(),
+  code_type: z.string().min(1).optional(),
+  cms70_only: queryBoolean.default(false),
+  limit: z.coerce.number().int().min(1).max(100).default(25),
+  snapshot_id: z.string().min(1).optional(),
+});
+export type CatalogQuery = z.infer<typeof CatalogQuerySchema>;
+
+export const CatalogResultSchema = z.object({
+  snapshot_id: z.string(),
+  is_synthetic_demo: z.boolean(),
+  procedures: z.array(
+    z.object({
+      code_type: z.string(),
+      billing_code: z.string(),
+      consumer_label: z.string().nullable(),
+      description: z.string().nullable(),
+      is_cms70: z.boolean(),
+      cms70_category: z.string().nullable(),
+      available_mrf_count: z.number().int(),
+      available_amount_bases: z.array(z.string()),
+      available_settings: z.array(z.string()),
+      available_billing_classes: z.array(z.string()),
+      match_score: z.number(),
+    }),
+  ),
+  payers: z.array(
+    z.object({
+      payer_canonical: z.string(),
+      line_of_business: z.string(),
+      mrf_count: z.number().int(),
+    }),
+  ),
+  measures: z.array(
+    z.object({
+      measure_id: z.string(),
+      measure_label: z.string(),
+      reporting_period: z.string(),
+      scope: QualityMeasureSchema.shape.scope,
+      direction: QualityMeasureSchema.shape.direction,
+      score_unit: QualityMeasureSchema.shape.score_unit,
+      rated_ccn_count: z.number().int(),
+      rated_distinct_mrf_count: z.number().int(),
+    }),
+  ),
+});
+export type CatalogResult = z.infer<typeof CatalogResultSchema>;
+
+export const ProvenanceQuerySchema = z.strictObject({
+  snapshot_id: z.string().min(1),
+  mrf_id: z.string().min(1).optional(),
+  ccn: z.string().min(1).optional(),
+  code_type: z.string().min(1).optional(),
+  billing_code: z.string().min(1).optional(),
+});
+export type ProvenanceQuery = z.infer<typeof ProvenanceQuerySchema>;
+
+export const ProvenanceResultSchema = z.object({
+  snapshot_id: z.string(),
+  is_synthetic_demo: z.boolean(),
+  normalizer_version: z.string(),
+  created_at: z.string(),
+  mrf_sources: z.array(
+    z.object({
+      mrf_id: z.string(),
+      source_url: z.string(),
+      mrf_content_hash: z.string(),
+      normalizer_version: z.string(),
+      schema_version: z.string(),
+      last_updated_on: z.string().nullable(),
+      hospital_name: z.string(),
+      location_names: z.array(z.string()),
+      type_2_npis: z.array(z.string()),
+      financial_aid_policy_url: z.string().nullable(),
+      dropped_unmapped_code_rows: z.number().int(),
+      parse_warnings: z.array(z.string()),
+      ccn_mappings: z.array(
+        z.object({
+          ccn: z.string(),
+          hospital_name: z.string().nullable(),
+          health_system: z.string().nullable(),
+          campus_name: z.string(),
+          mapping_source: z.string(),
+        }),
+      ),
+    }),
+  ),
+  code_provenance: z.array(
+    z.object({
+      code_type: z.string(),
+      billing_code: z.string(),
+      code_system: z.string(),
+      source_release: z.string().nullable(),
+      license_rights: z.string(),
+    }),
+  ),
+  financial_aid: z.array(
+    z.object({ ccn: z.string(), exposure: FinancialAidExposureSchema.nullable() }),
+  ),
+});
+export type ProvenanceResult = z.infer<typeof ProvenanceResultSchema>;
+
+export const BriefClaimSchema = z.strictObject({
+  id: z.string().min(1),
+  kind: z.enum([
+    "price_low",
+    "price_high",
+    "price_spread",
+    "quality_leader",
+    "quality_indistinguishable",
+    "hospital_summary",
+    "caveat",
+    "cohort_notice",
+  ]),
+  text: z.string().min(1),
+  ccn: z.string().nullable(),
+  mrf_id: z.string().nullable(),
+  required_comparison_fact: z.boolean(),
+  pinned: z.boolean(),
+  requires: z.array(z.string()),
+  source: z.strictObject({
+    snapshot_id: z.string(),
+    code_type: z.string(),
+    billing_code: z.string(),
+    amount_basis: z.string(),
+    policy_tier: PolicyTierSchema,
+    mrf_last_updated_on: z.string().nullable(),
+    measure_id: z.string(),
+    reporting_period: z.string(),
+  }),
+});
+export type BriefClaim = z.infer<typeof BriefClaimSchema>;
+
+export const InsuranceModeSchema = z.enum(["insured", "self_pay"]);
+export type InsuranceMode = z.infer<typeof InsuranceModeSchema>;
+
+export const ApprovedScriptPromptSchema = z.strictObject({
+  id: z.string().min(1),
+  insurance_mode: InsuranceModeSchema,
+  topic: z.string().min(1),
+  question: z.string().min(1),
+  why_it_matters: z.string().min(1),
+  policy_url: z.url().nullable(),
+});
+export type ApprovedScriptPrompt = z.infer<typeof ApprovedScriptPromptSchema>;
 
 /** LLM output contract: the model may only pick from IDs we already computed deterministically. */
 export function createBriefSelectionSchema(

@@ -1,0 +1,469 @@
+import type { AmountBasis } from "./ingest-schemas.js";
+import {
+  type ApprovedScriptPrompt,
+  type BriefClaim,
+  type CompareQueryInput,
+  type ComparisonResult,
+  type HospitalResult,
+  type InsuranceMode,
+  COMPARABILITY_POLICY_V1 as POLICY,
+  type QualityMeasure,
+} from "./schemas.js";
+
+const BASIS_LABEL: Record<AmountBasis, string> = {
+  negotiated_dollar: "negotiated rate",
+  v3_allowed_median: "median allowed amount",
+  v2_estimated_amount: "estimated allowed amount",
+  discounted_cash: "discounted cash price",
+  gross_charge: "gross charge",
+  deidentified_min: "de-identified minimum negotiated rate",
+  deidentified_max: "de-identified maximum negotiated rate",
+};
+
+const usdFormat = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
+const usd = (n: number) => usdFormat.format(n);
+
+const ID = {
+  priceLow: "claim:price_low",
+  priceHigh: "claim:price_high",
+  qualityLeader: "claim:quality_leader",
+  qualityCounterpart: "claim:quality_counterpart",
+  qualityIndistinguishable: "claim:quality_indistinguishable",
+  hospital: (ccn: string) => `claim:hospital:${ccn}`,
+  facilityScope: "claim:caveat:facility_scope",
+  smallCohort: "claim:caveat:small_cohort",
+  relaxedTier: "claim:caveat:relaxed_tier",
+  syntheticDemo: "claim:caveat:synthetic_demo",
+  zeroResults: "claim:notice:zero_results",
+  singlePriceSource: "claim:notice:single_price_source",
+  singleRatedHospital: "claim:notice:single_rated_hospital",
+  noRatedHospitals: "claim:notice:no_rated_hospitals",
+} as const;
+
+/** Direction-normalized point score where lower is always better. */
+const qualityRank = (q: QualityMeasure) =>
+  q.direction === "lower_is_better" ? (q.score_numeric as number) : -(q.score_numeric as number);
+
+function describeScore(q: QualityMeasure): string {
+  const score = q.score_raw ?? String(q.score_numeric);
+  const ci =
+    q.lower_estimate !== null && q.higher_estimate !== null
+      ? ` (interval ${q.lower_estimate}–${q.higher_estimate})`
+      : "";
+  return `${score}${ci}, ${q.direction === "lower_is_better" ? "lower" : "higher"} is better`;
+}
+
+const joinNames = (hs: readonly HospitalResult[]) =>
+  [...new Set(hs.map((h) => h.hospital_name))].join(", ");
+
+/**
+ * Deterministic, server-computed claims for a comparison brief. Every dollar amount and quality
+ * score is copied from `comparison`; an LLM may only select claim IDs, and `hydrateClaimClosure`
+ * re-adds every mandatory fact and caveat it might drop.
+ */
+export function buildBriefClaims(
+  comparison: ComparisonResult,
+  query: CompareQueryInput,
+  mrfUpdatedByMrfId: ReadonlyMap<string, string | null> = new Map(),
+): BriefClaim[] {
+  const n = comparison.price_cohort_n;
+  const basis = BASIS_LABEL[query.amount_basis];
+  const code = `${query.code_type} ${query.billing_code}`;
+  type ClaimInput = Omit<BriefClaim, "source" | "ccn" | "mrf_id" | "requires"> &
+    Partial<Pick<BriefClaim, "ccn" | "mrf_id" | "requires">>;
+  const claim = ({ ccn = null, mrf_id = null, requires = [], ...c }: ClaimInput): BriefClaim => {
+    const mrfId = mrf_id;
+    return {
+      ...c,
+      ccn,
+      mrf_id: mrfId,
+      requires,
+      source: {
+        snapshot_id: comparison.snapshot_id,
+        code_type: query.code_type,
+        billing_code: query.billing_code,
+        amount_basis: query.amount_basis,
+        policy_tier: comparison.policy_tier,
+        mrf_last_updated_on: mrfId === null ? null : (mrfUpdatedByMrfId.get(mrfId) ?? null),
+        measure_id: query.measure_id,
+        reporting_period: query.reporting_period,
+      },
+    };
+  };
+  const pinned = (id: string, kind: BriefClaim["kind"], text: string) =>
+    claim({ id, kind, text, required_comparison_fact: false, pinned: true });
+
+  // ---- Pinned caveats (applied before any fact so facts can require them) ----
+  const caveats: BriefClaim[] = [];
+  if (n >= 1) {
+    caveats.push(
+      pinned(
+        ID.facilityScope,
+        "caveat",
+        `Prices are hospital-published ${basis}s for ${code} (${query.billing_class} billing class). ` +
+          "Separate professional bills, such as radiologist reading, anesthesiologist, pathologist, " +
+          "or surgeon fees, may be charged on top and are not included.",
+      ),
+    );
+  }
+  if (n >= 2 && n < 3) {
+    caveats.push(
+      pinned(
+        ID.smallCohort,
+        "caveat",
+        `Only ${n} comparable price files matched this policy, too few for percentile ranks or ` +
+          "spreads to describe the wider market.",
+      ),
+    );
+  }
+  if (comparison.policy_tier === "relaxed") {
+    caveats.push(
+      pinned(
+        ID.relaxedTier,
+        "caveat",
+        "Relaxed comparability: these fields were not required to match exactly: " +
+          `${comparison.relaxed_dimensions.join(", ")}. Some rates may not be like-for-like.`,
+      ),
+    );
+  }
+  if (comparison.is_synthetic_demo) {
+    caveats.push(
+      pinned(
+        ID.syntheticDemo,
+        "caveat",
+        "Synthetic demo data: these hospitals, prices, and ratings are fabricated for demonstration.",
+      ),
+    );
+  }
+  const caveatIds = caveats.map((c) => c.id);
+
+  const all = [...comparison.hospitals, ...comparison.unrated_hospitals].sort(
+    (a, b) => a.mrf_median_usd - b.mrf_median_usd || a.ccn.localeCompare(b.ccn),
+  );
+  if (n === 0 || all.length === 0) {
+    return [
+      pinned(
+        ID.zeroResults,
+        "cohort_notice",
+        `No hospital price file had a ${basis} for ${code} that met every comparability rule, ` +
+          "so no prices can be compared.",
+      ),
+      ...caveats,
+    ];
+  }
+
+  const first = all[0] as HospitalResult;
+  const last = all[all.length - 1] as HospitalResult;
+  const lowest = all.filter((h) => h.mrf_median_usd === first.mrf_median_usd);
+  const highest = all.filter((h) => h.mrf_median_usd === last.mrf_median_usd);
+  const single = <T>(xs: readonly T[]) => (new Set(xs).size === 1 ? (xs[0] as T) : null);
+  const label = comparison.hospitals[0]?.quality?.measure_label ?? query.measure_id;
+
+  const notices: BriefClaim[] = [];
+  const facts: BriefClaim[] = [];
+
+  if (n === 1) {
+    notices.push(
+      pinned(
+        ID.singlePriceSource,
+        "cohort_notice",
+        `Only one hospital price file had a comparable ${basis} for ${code}, so there is no ` +
+          "comparison or percentile rank.",
+      ),
+    );
+  } else {
+    facts.push(
+      claim({
+        id: ID.priceLow,
+        kind: "price_low",
+        text: `Lowest median ${basis} among ${n} comparable price files: ${joinNames(lowest)} at ${usd(first.mrf_median_usd)}.`,
+        ccn: single(lowest.map((h) => h.ccn)),
+        mrf_id: single(lowest.map((h) => h.mrf_id)),
+        required_comparison_fact: true,
+        pinned: false,
+        requires: [ID.priceHigh, ...caveatIds],
+      }),
+      claim({
+        id: ID.priceHigh,
+        kind: "price_high",
+        text:
+          `Highest median ${basis} among ${n} comparable price files: ${joinNames(highest)} at ` +
+          `${usd(last.mrf_median_usd)}, a spread of ${usd(last.mrf_median_usd - first.mrf_median_usd)} ` +
+          `from the lowest (${usd(first.mrf_median_usd)}).`,
+        ccn: single(highest.map((h) => h.ccn)),
+        mrf_id: single(highest.map((h) => h.mrf_id)),
+        required_comparison_fact: true,
+        pinned: false,
+        requires: [ID.priceLow, ...caveatIds],
+      }),
+    );
+
+    const rated = comparison.hospitals.filter((h) => h.quality?.score_numeric != null);
+    const period = `${label}, ${query.reporting_period}`;
+    if (comparison.rated_ccn_count >= 2 && comparison.quality_distinguishable) {
+      const byQuality = [...rated].sort(
+        (a, b) =>
+          qualityRank(a.quality as QualityMeasure) - qualityRank(b.quality as QualityMeasure) ||
+          a.mrf_median_usd - b.mrf_median_usd ||
+          a.ccn.localeCompare(b.ccn),
+      );
+      const bestRank = qualityRank((byQuality[0] as HospitalResult).quality as QualityMeasure);
+      const worstRank = qualityRank(
+        (byQuality[byQuality.length - 1] as HospitalResult).quality as QualityMeasure,
+      );
+      const leaders = byQuality.filter(
+        (h) => qualityRank(h.quality as QualityMeasure) === bestRank,
+      );
+      const counterparts = byQuality.filter(
+        (h) => qualityRank(h.quality as QualityMeasure) === worstRank,
+      );
+      const leaderQuality = (leaders[0] as HospitalResult).quality as QualityMeasure;
+      const counterpartQuality = (counterparts[0] as HospitalResult).quality as QualityMeasure;
+      const scope =
+        leaderQuality.scope === "hospital_wide" ? " This is a hospital-wide measure." : "";
+      if (bestRank === worstRank) {
+        facts.push(
+          claim({
+            id: ID.qualityIndistinguishable,
+            kind: "quality_indistinguishable",
+            text: `All ${comparison.rated_ccn_count} rated hospitals have the same ${period} score (${describeScore(leaderQuality)}): ${joinNames(leaders)}.${scope}`,
+            ccn: single(leaders.map((h) => h.ccn)),
+            mrf_id: single(leaders.map((h) => h.mrf_id)),
+            required_comparison_fact: true,
+            pinned: false,
+            requires: caveatIds,
+          }),
+        );
+      } else {
+        facts.push(
+          claim({
+            id: ID.qualityLeader,
+            kind: "quality_leader",
+            text: `Best ${period} score among ${comparison.rated_ccn_count} rated hospitals: ${joinNames(leaders)} (${describeScore(leaderQuality)}).${scope}`,
+            ccn: single(leaders.map((h) => h.ccn)),
+            mrf_id: single(leaders.map((h) => h.mrf_id)),
+            required_comparison_fact: true,
+            pinned: false,
+            requires: [ID.qualityCounterpart, ...caveatIds],
+          }),
+          claim({
+            id: ID.qualityCounterpart,
+            kind: "quality_leader",
+            text: `Weakest ${period} score among ${comparison.rated_ccn_count} rated hospitals: ${joinNames(counterparts)} (${describeScore(counterpartQuality)}).${scope}`,
+            ccn: single(counterparts.map((h) => h.ccn)),
+            mrf_id: single(counterparts.map((h) => h.mrf_id)),
+            required_comparison_fact: true,
+            pinned: false,
+            requires: [ID.qualityLeader, ...caveatIds],
+          }),
+        );
+      }
+    } else if (comparison.rated_ccn_count >= 2) {
+      const flagged = rated.filter((h) => h.quality_note !== null);
+      facts.push(
+        claim({
+          id: ID.qualityIndistinguishable,
+          kind: "quality_indistinguishable",
+          text: `${period}: ${POLICY.quality_overlap_note}; confidence intervals overlap for ${joinNames(flagged)}.`,
+          required_comparison_fact: true,
+          pinned: true,
+          requires: caveatIds,
+        }),
+      );
+    } else if (comparison.rated_ccn_count === 1) {
+      notices.push(
+        pinned(
+          ID.singleRatedHospital,
+          "cohort_notice",
+          `Only one hospital in this comparison has a ${period} rating, so quality cannot be compared.`,
+        ),
+      );
+    } else {
+      notices.push(
+        pinned(
+          ID.noRatedHospitals,
+          "cohort_notice",
+          `No hospital in this comparison has a ${period} rating, so quality cannot be compared.`,
+        ),
+      );
+    }
+  }
+
+  const seen = new Set<string>();
+  const hospitalClaims = all.flatMap((h) => {
+    // One summary per CCN; a CCN linked to two MRFs keeps its lowest-priced row.
+    if (seen.has(h.ccn)) return [];
+    seen.add(h.ccn);
+    const siblings = h.shared_mrf_sibling
+      ? all.filter((o) => o.mrf_id === h.mrf_id && o.ccn !== h.ccn)
+      : [];
+    const counterpartId =
+      n < 2 ? [] : [h.mrf_median_usd === first.mrf_median_usd ? ID.priceHigh : ID.priceLow];
+    return [
+      claim({
+        id: ID.hospital(h.ccn),
+        kind: "hospital_summary",
+        text: describeHospital(h, basis, label, siblings),
+        ccn: h.ccn,
+        mrf_id: h.mrf_id,
+        required_comparison_fact: false,
+        pinned: false,
+        requires: [
+          ...new Set([...caveatIds, ...counterpartId, ...siblings.map((o) => ID.hospital(o.ccn))]),
+        ],
+      }),
+    ];
+  });
+
+  return [...notices, ...facts, ...hospitalClaims, ...caveats];
+}
+
+function describeHospital(
+  h: HospitalResult,
+  basis: string,
+  measureLabel: string,
+  siblings: readonly HospitalResult[],
+): string {
+  const parts = [
+    `${h.hospital_name}: median ${basis} ${usd(h.mrf_median_usd)} ` +
+      `(range ${usd(h.mrf_min_usd)}–${usd(h.mrf_max_usd)} across ${h.eligible_row_count} eligible rate${h.eligible_row_count === 1 ? "" : "s"})`,
+  ];
+  if (h.price_percentile_rank !== null) {
+    parts.push(
+      `price percentile rank ${Math.round(h.price_percentile_rank * 100)}% (0% is lowest)`,
+    );
+  }
+  parts.push(
+    h.quality && h.quality.score_numeric != null
+      ? `${measureLabel} ${describeScore(h.quality)}`
+      : `no ${measureLabel} rating for this hospital`,
+  );
+  if (h.pareto_nondominated === true) parts.push("on the price–quality frontier");
+  if (h.pareto_nondominated === false) {
+    parts.push("another hospital is no more expensive and rated better");
+  }
+  if (h.quality_note) parts.push(h.quality_note);
+  if (siblings.length > 0) parts.push(`shares one price file with ${joinNames(siblings)}`);
+  if (h.relaxed_badges.length > 0) parts.push(`relaxed match: ${h.relaxed_badges.join(", ")}`);
+  return `${parts.join("; ")}.`;
+}
+
+/**
+ * Selected IDs plus every required comparison fact, every pinned claim, and the transitive closure
+ * of `requires`, in the canonical server order of `allClaims`. Unknown IDs are ignored, so no LLM
+ * selection can yield a one-sided brief or drop a mandatory caveat.
+ */
+export function hydrateClaimClosure(
+  allClaims: readonly BriefClaim[],
+  selectedIds: readonly string[],
+): BriefClaim[] {
+  const byId = new Map(allClaims.map((c) => [c.id, c]));
+  const keep = new Set<string>();
+  const queue = [
+    ...selectedIds,
+    ...allClaims.filter((c) => c.required_comparison_fact || c.pinned).map((c) => c.id),
+  ];
+  for (let id = queue.pop(); id !== undefined; id = queue.pop()) {
+    const c = byId.get(id);
+    if (!c || keep.has(id)) continue;
+    keep.add(id);
+    queue.push(...c.requires);
+  }
+  return allClaims.filter((c) => keep.has(c.id));
+}
+
+/** Fixed, pre-approved call-script questions; the only free value is a host-allowed policy URL. */
+export function buildApprovedScriptPrompts(
+  comparison: ComparisonResult,
+  insuranceMode: InsuranceMode,
+): ApprovedScriptPrompt[] {
+  const prompt = (
+    id: string,
+    topic: string,
+    question: string,
+    why_it_matters: string,
+    policy_url: string | null = null,
+  ): ApprovedScriptPrompt => ({
+    id: `script:${insuranceMode}:${id}`,
+    insurance_mode: insuranceMode,
+    topic,
+    question,
+    why_it_matters,
+    policy_url,
+  });
+
+  if (insuranceMode === "insured") {
+    return [
+      prompt(
+        "network_status",
+        "In-network status",
+        "Is this hospital facility (its NPI/CCN) in-network for my exact plan name?",
+        "Out-of-network facilities can bill far more than the negotiated rates shown here.",
+      ),
+      prompt(
+        "cost_sharing",
+        "Your cost sharing",
+        "For this billing code, what is my remaining deductible, coinsurance, copay, and out-of-pocket maximum?",
+        "Your share of the bill depends on your plan's cost sharing, not only the negotiated rate.",
+      ),
+      prompt(
+        "professional_bills",
+        "Separate professional bills",
+        "Will the radiologist, anesthesiologist, pathologist, or surgeon bill separately, and are they in-network too?",
+        "Professional fees are often billed separately from the facility rate shown here.",
+      ),
+      prompt(
+        "prior_authorization",
+        "Prior authorization",
+        "Does this service need prior authorization or a referral before I schedule it?",
+        "Skipping a required authorization or referral can leave you responsible for the full bill.",
+      ),
+    ];
+  }
+
+  const aid = new Map<string, { name: string; url: string }>();
+  for (const h of [...comparison.hospitals, ...comparison.unrated_hospitals]) {
+    if (h.financial_aid && !aid.has(h.ccn)) {
+      aid.set(h.ccn, { name: h.hospital_name, url: h.financial_aid.policy_url });
+    }
+  }
+  const charityWhy =
+    "Many hospitals offer free or discounted care based on income, but only if you apply.";
+  const charity =
+    aid.size > 0
+      ? [...aid.entries()]
+          .sort(([a], [b]) => a.localeCompare(b))
+          .map(([ccn, { name, url }]) =>
+            prompt(
+              `charity_care:${ccn}`,
+              `Financial assistance at ${name}`,
+              `Am I eligible for ${name}'s financial assistance (charity care), and how do I apply?`,
+              charityWhy,
+              url,
+            ),
+          )
+      : [
+          prompt(
+            "charity_care",
+            "Financial assistance",
+            "Am I eligible for the hospital's financial assistance (charity care), and how do I apply?",
+            charityWhy,
+          ),
+        ];
+
+  return [
+    prompt(
+      "good_faith_estimate",
+      "Good Faith Estimate",
+      "Can you send me a written Good Faith Estimate for this service under the No Surprises Act?",
+      "Self-pay patients are entitled to one, typically within 1–3 business days, and can dispute a final bill that is $400 or more above it.",
+    ),
+    prompt(
+      "self_pay_discounts",
+      "Self-pay discounts and bundling",
+      "Do you offer a prompt-pay or uninsured self-pay discount, and are anesthesia or reading fees bundled or billed separately?",
+      "Discounts and separately billed fees can change what you actually pay.",
+    ),
+    ...charity,
+  ];
+}

@@ -19,7 +19,7 @@ import {
 } from "../../../src/server/manifest.js";
 import type { CompareQuery, Manifest } from "../../../src/shared/schemas.js";
 
-type Value = string | number | boolean | null;
+type Value = string | number | boolean | null | string[];
 type Table = { columns: Record<string, string>; rows: Value[][] };
 
 const HOST = "https://policies.synthetic-health.example";
@@ -42,14 +42,43 @@ const FAC = [
 
 export const TABLES = {
   mrf_sources: {
-    columns: { mrf_id: "VARCHAR", source_url: "VARCHAR", reported_hospital_name: "VARCHAR" },
-    rows: [
-      ["M1", "https://mrf.synthetic-health.example/riverside.json", "Synthetic Riverside Health"],
-      ["M2", "https://mrf.synthetic-health.example/valley.json", "Synthetic Valley Health System"],
-      ["M3", "https://mrf.synthetic-health.example/summit.json", "Synthetic Summit Regional"],
-      ["M4", "https://mrf.synthetic-health.example/harbor.json", "Synthetic Harbor Medical"],
-      ["M5", "https://mrf.synthetic-health.example/ortho.json", "Synthetic Orthopedic Specialty"],
-    ],
+    columns: {
+      mrf_id: "VARCHAR",
+      source_url: "VARCHAR",
+      reported_hospital_name: "VARCHAR",
+      mrf_content_hash: "VARCHAR",
+      normalizer_version: "VARCHAR",
+      schema_version: "VARCHAR",
+      last_updated_on: "VARCHAR",
+      location_names: "VARCHAR[]",
+      type_2_npis: "VARCHAR[]",
+      financial_aid_policy_url: "VARCHAR",
+      dropped_unmapped_code_rows: "BIGINT",
+      parse_warnings: "VARCHAR[]",
+    },
+    rows: (
+      [
+        ["M1", "riverside", "Synthetic Riverside Health", null],
+        ["M2", "valley", "Synthetic Valley Health System", null],
+        ["M3", "summit", "Synthetic Summit Regional", null],
+        ["M4", "harbor", "Synthetic Harbor Medical", null],
+        // No financial_aid_policies row for 993301: the MRF-declared URL is the link-only fallback.
+        ["M5", "ortho", "Synthetic Orthopedic Specialty", `${HOST}/ortho-aid.pdf`],
+      ] as const
+    ).map(([id, slug, name, aidUrl], n) => [
+      id,
+      `https://mrf.synthetic-health.example/${slug}.json`,
+      name,
+      String(n + 1).repeat(64),
+      "fixture-1",
+      "3.0.0",
+      "2026-11-01",
+      [name],
+      [],
+      aidUrl,
+      0,
+      [],
+    ]),
   },
   items: {
     columns: {
@@ -102,7 +131,14 @@ export const TABLES = {
     ],
   },
   item_codes: {
-    columns: { item_id: "VARCHAR", code_type: "VARCHAR", billing_code: "VARCHAR" },
+    columns: {
+      item_id: "VARCHAR",
+      code_type: "VARCHAR",
+      billing_code: "VARCHAR",
+      code_system: "VARCHAR",
+      source_release: "VARCHAR",
+      license_rights: "VARCHAR",
+    },
     rows: [
       ["I1", "CPT", "00100"],
       ["I2", "CPT", "00100"],
@@ -115,7 +151,7 @@ export const TABLES = {
       ["I7", "MS-DRG", "001"],
       ["I8", "NDC", "00002-0800-01"],
       ["I9", "NDC", "00002-0800-01"],
-    ],
+    ].map((r) => [...r, r[1] as string, null, "public_hospital_mrf_code_only"]),
   },
   rates: {
     columns: {
@@ -171,7 +207,12 @@ export const TABLES = {
     ],
   },
   mrf_to_ccn: {
-    columns: { mrf_id: "VARCHAR", ccn: "VARCHAR", campus_name: "VARCHAR" },
+    columns: {
+      mrf_id: "VARCHAR",
+      ccn: "VARCHAR",
+      campus_name: "VARCHAR",
+      mapping_source: "VARCHAR",
+    },
     rows: [
       ["M1", "990001", "Riverside East Outpatient"],
       ["M1", "990001", "Riverside Main Campus"],
@@ -182,17 +223,42 @@ export const TABLES = {
       ["M3", "990004", "Summit Regional"],
       ["M4", "990005", "Harbor Medical"],
       ["M5", "993301", "Orthopedic Specialty"],
-    ],
+    ].map((r) => [...r, "config_hospitals_phl"]),
   },
   hospitals: {
-    columns: { ccn: "VARCHAR", hospital_name: "VARCHAR", hospital_type: "VARCHAR" },
+    columns: {
+      ccn: "VARCHAR",
+      hospital_name: "VARCHAR",
+      hospital_type: "VARCHAR",
+      health_system: "VARCHAR",
+    },
     rows: [
-      ["990001", "Synthetic Riverside Medical Center", "Acute Care Hospitals"],
-      ["990002", "Synthetic Valley General Hospital", "Acute Care Hospitals"],
-      ["990003", "Synthetic Valley Community Hospital", "Acute Care Hospitals"],
-      ["990004", "Synthetic Summit Regional Hospital", "Acute Care Hospitals"],
-      ["990005", "Synthetic Harbor Medical Center", "Acute Care Hospitals"],
-      ["993301", "Synthetic Orthopedic Specialty Hospital", "Specialty Hospital"],
+      [
+        "990001",
+        "Synthetic Riverside Medical Center",
+        "Acute Care Hospitals",
+        "Synthetic Riverside Health",
+      ],
+      [
+        "990002",
+        "Synthetic Valley General Hospital",
+        "Acute Care Hospitals",
+        "Synthetic Valley Health System",
+      ],
+      [
+        "990003",
+        "Synthetic Valley Community Hospital",
+        "Acute Care Hospitals",
+        "Synthetic Valley Health System",
+      ],
+      [
+        "990004",
+        "Synthetic Summit Regional Hospital",
+        "Acute Care Hospitals",
+        "Synthetic Summit Regional",
+      ],
+      ["990005", "Synthetic Harbor Medical Center", "Acute Care Hospitals", null],
+      ["993301", "Synthetic Orthopedic Specialty Hospital", "Specialty Hospital", null],
     ],
   },
   quality_measures: {
@@ -289,7 +355,10 @@ export const TABLES = {
 
 export const WORKED_SNAPSHOT_ID = "synthetic-worked-v1";
 
-/** The Strict-tier query every worked assertion is computed against. */
+/**
+ * The Strict-tier query every worked assertion is computed against. Typed as the parsed
+ * `CompareQuery` (tier/relaxed_dimensions spelled out) so it also satisfies `CompareQueryInput`.
+ */
 export const CPT_00100_QUERY: CompareQuery = {
   code_type: "CPT",
   billing_code: "00100",
@@ -304,6 +373,8 @@ export const CPT_00100_QUERY: CompareQuery = {
   line_of_business: "commercial",
   measure_id: "PSI_90",
   reporting_period: PERIOD,
+  tier: "strict",
+  relaxed_dimensions: [],
 };
 
 function makeFixtureManifest(snapshotId: string): Manifest {
