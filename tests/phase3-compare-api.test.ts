@@ -678,6 +678,8 @@ function hr(
     quality_note: null,
     financial_aid: null,
     relaxed_badges: [],
+    latitude: null,
+    longitude: null,
     ...extra,
   };
 }

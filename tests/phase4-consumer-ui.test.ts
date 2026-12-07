@@ -100,6 +100,8 @@ const hospital = (ccn: string, median: number, over: Partial<HospitalResult> = {
     quality_note: null,
     financial_aid: null,
     relaxed_badges: [],
+    latitude: null,
+    longitude: null,
     ...over,
   }) satisfies HospitalResult;
 

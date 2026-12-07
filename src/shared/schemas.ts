@@ -183,6 +183,9 @@ export const HospitalResultSchema = z.object({
   quality_note: z.string().nullable(),
   financial_aid: FinancialAidExposureSchema.nullable(),
   relaxed_badges: z.array(z.string()).default([]),
+  /** Rooftop coordinates; both null unless the hospital row carries a valid lat/lon pair. */
+  latitude: z.number().min(-90).max(90).nullable().default(null),
+  longitude: z.number().min(-180).max(180).nullable().default(null),
 });
 export type HospitalResult = z.infer<typeof HospitalResultSchema>;
 

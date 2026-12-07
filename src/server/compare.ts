@@ -96,7 +96,7 @@ SELECT ranked.mrf_id,
   ranked.cohort_p25,
   ranked.cohort_p50,
   ranked.cohort_p75,
-  ccns.ccn, ccns.campus_names, h.hospital_name, h.health_system,
+  ccns.ccn, ccns.campus_names, h.hospital_name, h.health_system, h.lat, h.lon,
   count(ccns.ccn) OVER (PARTITION BY ranked.mrf_id) > 1 AS shared_mrf_sibling
 FROM ranked LEFT JOIN ccns USING (mrf_id) LEFT JOIN hospitals h USING (ccn)
 ORDER BY ranked.mrf_median_usd, ccns.ccn`;
@@ -128,8 +128,22 @@ type PriceRow = {
   campus_names: string[] | null;
   hospital_name: string | null;
   health_system: string | null;
+  lat: number | null;
+  lon: number | null;
   shared_mrf_sibling: boolean;
 };
+
+const coord = (v: number | null, limit: number) =>
+  typeof v === "number" && Number.isFinite(v) && Math.abs(v) <= limit ? v : null;
+
+/** Exposes rooftop coordinates only as a complete, in-range pair; otherwise both are null. */
+function coordinates(p: Pick<PriceRow, "lat" | "lon">) {
+  const latitude = coord(p.lat, 90);
+  const longitude = coord(p.lon, 180);
+  return latitude === null || longitude === null
+    ? { latitude: null, longitude: null }
+    : { latitude, longitude };
+}
 
 /** Runs `sql` binding only the named parameters it references (DuckDB rejects unused ones). */
 export async function rows<T>(
@@ -230,6 +244,7 @@ export async function runComparison(
             quality_note: null,
             financial_aid: resolveAid(p.ccn, [p.mrf_id]),
             relaxed_badges: [...(badgesByMrf.get(p.mrf_id) ?? [])].sort(),
+            ...coordinates(p),
           },
         ],
   );
