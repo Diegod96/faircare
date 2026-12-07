@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import type { DuckDBInstance } from "@duckdb/node-api";
 import { serveStatic } from "@hono/node-server/serve-static";
 import { type Context, Hono } from "hono";
-import { z } from "zod";
+import type { z } from "zod";
 import { type HospitalsConfig, HospitalsConfigSchema } from "../shared/ingest-schemas.js";
 import {
   BriefRequestSchema,
@@ -69,11 +69,21 @@ function compareInput(c: Context): Record<string, unknown> {
 const nonEmptyQuery = (c: Context) =>
   Object.fromEntries(Object.entries(c.req.query()).filter(([, v]) => v !== ""));
 
-function validate<S extends z.ZodType>(c: Context, schema: S, input: unknown) {
+type InputKind = "query parameters" | "request body";
+
+/** Parses `input`, or answers 400 naming the route, the input kind, and each failing field. */
+function validate<S extends z.ZodType>(c: Context, schema: S, input: unknown, kind: InputKind) {
   const parsed = schema.safeParse(input);
-  return parsed.success
-    ? ({ data: parsed.data, error: null } as const)
-    : ({ data: null, error: c.json({ error: z.prettifyError(parsed.error) }, 400) } as const);
+  if (parsed.success) return { data: parsed.data, error: null } as const;
+  const details = [
+    ...new Set(
+      parsed.error.issues.map((issue) =>
+        issue.path.length > 0 ? `${issue.path.join(".")}: ${issue.message}` : issue.message,
+      ),
+    ),
+  ].join("; ");
+  const error = `Invalid ${kind} for ${c.req.method} ${c.req.path}: ${details}`;
+  return { data: null, error: c.json({ error }, 400) } as const;
 }
 
 /** JSON request body, or a 400 response when it is not valid JSON. */
@@ -83,7 +93,12 @@ async function jsonBody(c: Context) {
   } catch {
     return {
       body: null,
-      error: c.json({ error: "Request body must be valid JSON" }, 400),
+      error: c.json(
+        {
+          error: `Invalid JSON request body for ${c.req.method} ${c.req.path}: request body must be valid JSON.`,
+        },
+        400,
+      ),
     } as const;
   }
 }
@@ -126,13 +141,13 @@ export function createApp(opts: {
   );
 
   app.get("/api/catalog", async (c) => {
-    const { data, error } = validate(c, CatalogQuerySchema, nonEmptyQuery(c));
+    const { data, error } = validate(c, CatalogQuerySchema, nonEmptyQuery(c), "query parameters");
     if (error) return error;
     return withSnapshot(c, data.snapshot_id, (s) => runCatalogQuery(opts.db, s, data, opts.cms70));
   });
 
   app.get("/api/compare", async (c) => {
-    const { data, error } = validate(c, CompareQuerySchema, compareInput(c));
+    const { data, error } = validate(c, CompareQuerySchema, compareInput(c), "query parameters");
     if (error) return error;
     return withSnapshot(c, data.snapshot_id, (s) =>
       runComparison(opts.db, s, data, entries, allowed_policy_hosts, allowedHostsByCcn),
@@ -140,7 +155,12 @@ export function createApp(opts: {
   });
 
   app.get("/api/provenance", async (c) => {
-    const { data, error } = validate(c, ProvenanceQuerySchema, nonEmptyQuery(c));
+    const { data, error } = validate(
+      c,
+      ProvenanceQuerySchema,
+      nonEmptyQuery(c),
+      "query parameters",
+    );
     if (error) return error;
     return withSnapshot(c, data.snapshot_id, (s) =>
       runProvenanceQuery(opts.db, s, data, entries, allowed_policy_hosts, allowedHostsByCcn),
@@ -150,7 +170,7 @@ export function createApp(opts: {
   app.post("/api/query/interpret", async (c) => {
     const { body, error: bodyError } = await jsonBody(c);
     if (bodyError) return bodyError;
-    const { data, error } = validate(c, QueryInterpretRequestSchema, body);
+    const { data, error } = validate(c, QueryInterpretRequestSchema, body, "request body");
     if (error) return error;
     return withSnapshot(c, data.snapshot_id, (snapshot) =>
       interpretQuery({ ...ai, db: opts.db, snapshot, query: data.query, cms70: opts.cms70 }),
@@ -160,7 +180,7 @@ export function createApp(opts: {
   app.post("/api/brief", async (c) => {
     const { body, error: bodyError } = await jsonBody(c);
     if (bodyError) return bodyError;
-    const { data, error } = validate(c, BriefRequestSchema, body);
+    const { data, error } = validate(c, BriefRequestSchema, body, "request body");
     if (error) return error;
     return withSnapshot(c, data.snapshot_id, (snapshot) =>
       generateBrief({
