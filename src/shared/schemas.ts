@@ -263,6 +263,7 @@ export const CatalogResultSchema = z.object({
       available_amount_bases: z.array(z.string()),
       available_settings: z.array(z.string()),
       available_billing_classes: z.array(z.string()),
+      available_methodologies: z.array(z.string().nullable()).default([]),
       match_score: z.number(),
     }),
   ),

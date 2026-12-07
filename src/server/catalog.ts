@@ -31,7 +31,8 @@ WITH procs AS (
     count(DISTINCT i.mrf_id)::INTEGER AS available_mrf_count,
     coalesce(list(DISTINCT r.amount_basis ORDER BY r.amount_basis) FILTER (WHERE r.amount_basis IS NOT NULL), []) AS available_amount_bases,
     coalesce(list(DISTINCT i.setting ORDER BY i.setting) FILTER (WHERE i.setting IS NOT NULL), []) AS available_settings,
-    coalesce(list(DISTINCT r.billing_class ORDER BY r.billing_class) FILTER (WHERE r.billing_class IS NOT NULL), []) AS available_billing_classes
+    coalesce(list(DISTINCT r.billing_class ORDER BY r.billing_class) FILTER (WHERE r.billing_class IS NOT NULL), []) AS available_billing_classes,
+    coalesce(list(DISTINCT r.methodology ORDER BY r.methodology NULLS FIRST), []) AS available_methodologies
   FROM item_codes c JOIN items i USING (item_id) JOIN rates r USING (item_id)
   WHERE NOT coalesce(r.sentinel_excluded, false) AND r.amount_usd IS NOT NULL
     AND ($code_type::VARCHAR IS NULL OR c.code_type = $code_type)
@@ -63,7 +64,7 @@ scored AS (
 )
 SELECT code_type, billing_code, consumer_label, description, is_cms70, cms70_category,
   available_mrf_count, available_amount_bases, available_settings, available_billing_classes,
-  match_score::DOUBLE AS match_score
+  available_methodologies, match_score::DOUBLE AS match_score
 FROM scored
 WHERE match_score IS NOT NULL AND (NOT $cms70_only OR is_cms70)
 ORDER BY match_score DESC, is_cms70 DESC, available_mrf_count DESC, billing_code, code_type

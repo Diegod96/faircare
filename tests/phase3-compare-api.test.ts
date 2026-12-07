@@ -1009,6 +1009,7 @@ describe("GET /api/catalog", () => {
       available_amount_bases: BASES.map((b) => b.amount_basis).sort(),
       available_settings: ["inpatient", "outpatient"],
       available_billing_classes: ["facility", "professional", "unknown"],
+      available_methodologies: [null, "case rate", "fee schedule"],
       match_score: 1,
     });
   });
