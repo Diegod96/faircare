@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { Manifest } from "./schemas.js";
 
-export const NORMALIZER_VERSION = "2.0.0";
+export const NORMALIZER_VERSION = "2.1.0";
 
 export const AmountBasisSchema = z.enum([
   "negotiated_dollar",

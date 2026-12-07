@@ -64,7 +64,7 @@ function writeTmp(content: string, ext = "csv"): string {
 // ---------------------------------------------------------------------------------------------
 
 describe("reference configs", () => {
-  it("hospitals.phl.json covers all 4 Philadelphia health systems with https URLs and policy hosts", () => {
+  it("hospitals.phl.json covers all 7 Greater Philadelphia health systems with https URLs and policy hosts", () => {
     const systems = new Set(hospitalsConfig.hospitals.map((h) => h.health_system));
     expect(systems).toEqual(
       new Set([
@@ -72,6 +72,9 @@ describe("reference configs", () => {
         "Jefferson Health",
         "Temple Health",
         "Children's Hospital of Philadelphia",
+        "Main Line Health",
+        "Redeemer Health",
+        "Cooper University Health Care",
       ]),
     );
     for (const h of hospitalsConfig.hospitals) {

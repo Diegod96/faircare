@@ -290,6 +290,13 @@ export const MRF_CODE_LICENSE_RIGHTS = "public_hospital_mrf_code_only";
 
 const NON_CLINICAL_CODE_TYPES: ReadonlySet<string> = new Set(["CDM", "LOCAL", "RC"]);
 
+/** FDA NDCs are 10 or 11 digits once hyphens are removed; shorter "NDC" values are chargemaster IDs. */
+function isFdaNdc(billingCode: string): boolean {
+  return /^\d{10,11}$/.test(billingCode.replace(/-/g, ""));
+}
+
+const DRUG_HCPCS = /^[JQC]\d{4}$/;
+
 function normalizeCodeType(raw: string): string {
   return raw
     .trim()
@@ -310,24 +317,34 @@ export function normalizeItemCodes(
   const codes: NormalizedItemCode[] = [];
   for (const raw of rawCodes) {
     const billing_code = (raw.code ?? "").trim();
-    const code_type = normalizeCodeType(raw.type ?? "");
-    if (billing_code === "" || code_type === "") continue;
+    const code_system = normalizeCodeType(raw.type ?? "");
+    if (billing_code === "" || code_system === "") continue;
+    // HCPCS Level I codes are CPT codes: compare them as CPT, keep the source system as provenance.
+    const code_type = code_system === "HCPCS" && /^\d{5}$/.test(billing_code) ? "CPT" : code_system;
     const key = `${code_type}\x1f${billing_code}`;
     if (seen.has(key)) continue;
     seen.add(key);
     codes.push({
       code_type,
       billing_code,
-      code_system: code_type,
+      code_system,
       license_rights: MRF_CODE_LICENSE_RIGHTS,
     });
   }
   if (codes.length === 0) return null;
 
   const clinical = codes.filter((c) => !NON_CLINICAL_CODE_TYPES.has(c.code_type));
+  // A non-FDA "NDC" (e.g. an 8-digit chargemaster ID) only counts when no other clinical code exists.
+  const strictClinical = clinical.filter((c) => c.code_type !== "NDC" || isFdaNdc(c.billing_code));
   const revenue = codes.filter((c) => c.code_type === "RC");
   const comparable = (
-    clinical.length > 0 ? clinical : revenue.length > 0 ? revenue : codes.slice()
+    strictClinical.length > 0
+      ? strictClinical
+      : clinical.length > 0
+        ? clinical
+        : revenue.length > 0
+          ? revenue
+          : codes.slice()
   ).sort(compareCodes);
 
   const perType = new Map<string, number>();
@@ -754,8 +771,21 @@ export class MrfRowEmitter {
       this.unknownSettings.set(raw, (this.unknownSettings.get(raw) ?? 0) + 1);
     });
     const description = cleanText(input.description) ?? "";
-    const drugUnit = cleanText(input.drugUnit);
-    const drugType = cleanText(input.drugType);
+    let drugUnit = cleanText(input.drugUnit);
+    let drugType = cleanText(input.drugType);
+    // Epic exports default every row to "1 EA"; drop it unless the item really is a drug.
+    if (
+      (drugUnit === "1" || drugUnit === "1.0") &&
+      drugType?.toUpperCase() === "EA" &&
+      !codes.codes.some(
+        (c) =>
+          (c.code_type === "NDC" && isFdaNdc(c.billing_code)) ||
+          (c.code_type === "HCPCS" && DRUG_HCPCS.test(c.billing_code)),
+      )
+    ) {
+      drugUnit = null;
+      drugType = null;
+    }
     const fullCodeKey = codes.codes
       .slice()
       .sort(compareCodes)

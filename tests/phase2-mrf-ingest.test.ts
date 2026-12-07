@@ -15,6 +15,7 @@ import {
   computeLowVolume,
   type MrfParseResult,
   MrfRowEmitter,
+  normalizeItemCodes,
   PayerAliasMatcher,
   parseSchemaVersion,
   UnsupportedSchemaVersionError,
@@ -1187,6 +1188,88 @@ describe("rate emission skips cells without a usable dollar amount", () => {
   });
 });
 
+describe("Phase 3 normalizer code hygiene", () => {
+  it("compares 5-digit numeric HCPCS as CPT but keeps HCPCS provenance; alphanumeric HCPCS stays HCPCS", () => {
+    expect(normalizeItemCodes([{ code: "70553", type: "HCPCS" }])).toMatchObject({
+      codes: [{ code_type: "CPT", billing_code: "70553", code_system: "HCPCS" }],
+      code_set_signature: "CPT:70553",
+    });
+    for (const code of ["G0202", "J0171"]) {
+      expect(normalizeItemCodes([{ code, type: "HCPCS" }])?.codes[0]).toMatchObject({
+        code_type: "HCPCS",
+        code_system: "HCPCS",
+      });
+    }
+  });
+
+  it("keeps a short non-FDA NDC as a code but out of the comparison signature", () => {
+    const chargemaster = normalizeItemCodes([
+      { code: "61100001", type: "NDC" },
+      { code: "45378", type: "CPT" },
+    ]);
+    expect(chargemaster?.codes.map((c) => `${c.code_type}:${c.billing_code}`)).toEqual([
+      "NDC:61100001",
+      "CPT:45378",
+    ]);
+    expect(chargemaster).toMatchObject({ code_set_signature: "CPT:45378", is_package: false });
+
+    const fda = normalizeItemCodes([
+      { code: "00002-0800-01", type: "NDC" },
+      { code: "45378", type: "CPT" },
+    ]);
+    expect(fda).toMatchObject({
+      code_set_signature: "CPT:45378|NDC:00002-0800-01",
+      is_package: false,
+    });
+  });
+
+  it("clears the default 1 EA drug unit unless an FDA NDC or drug HCPCS is present", async () => {
+    const outDir = mkdtempSync(join(root, "drug-unit-"));
+    const emitter = new MrfRowEmitter({
+      filePath: join(outDir, "synthetic.csv"),
+      sourceUrl: "https://synthetic-hospital.example/synthetic.csv",
+      mrfContentHash: sha256("synthetic drug units"),
+      payerMatcher: matcher,
+      outDir,
+    });
+    await emitter.open();
+    emitter.setSchemaMajor(3);
+    const cases: [string, { code: string; type: string }, string, string][] = [
+      ["default 1 EA", { code: "45378", type: "CPT" }, "1", "EA"],
+      ["default 1.0 EA", { code: "45380", type: "CPT" }, "1.0", "EA"],
+      ["short NDC 1 EA", { code: "61100001", type: "NDC" }, "1", "EA"],
+      ["real 2.5 ML", { code: "45385", type: "CPT" }, "2.5", "ML"],
+      ["J-code 1 EA", { code: "J0171", type: "HCPCS" }, "1", "EA"],
+      ["FDA NDC 1 EA", { code: "00002-0800-01", type: "NDC" }, "1", "EA"],
+    ];
+    for (const [description, code, drugUnit, drugType] of cases) {
+      await emitter.emitItem({
+        description,
+        setting: "outpatient",
+        codes: [code],
+        drugUnit,
+        drugType,
+        notes: null,
+      });
+    }
+    await emitter.close();
+    const items = readFileSync(join(outDir, "items.ndjson"), "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as ItemRow);
+    expect(
+      Object.fromEntries(items.map((i) => [i.description, [i.drug_unit, i.drug_type]])),
+    ).toEqual({
+      "default 1 EA": [null, null],
+      "default 1.0 EA": [null, null],
+      "short NDC 1 EA": [null, null],
+      "real 2.5 ML": ["2.5", "ML"],
+      "J-code 1 EA": ["1", "EA"],
+      "FDA NDC 1 EA": ["1", "EA"],
+    });
+  });
+});
+
 describe("MrfRowEmitter.finish", () => {
   it("rejects when a writer fails on close instead of reporting success", async () => {
     const outDir = mkdtempSync(join(root, "close-fail-"));
@@ -1385,9 +1468,9 @@ describe("runIngest", () => {
         ["990002", 750],
       ]);
       expect(result.unrated_hospitals.every((h) => h.shared_mrf_sibling)).toBe(true);
-      expect(result.excluded_rows.map((r) => r.amount_usd).sort((a, b) => a - b)).toEqual([
-        800, 810, 1500,
-      ]);
+      expect(
+        result.excluded_rows.map((r) => r.amount_usd).sort((a, b) => (a ?? -1) - (b ?? -1)),
+      ).toEqual([800, 810, 1500]);
     } finally {
       db.closeSync();
     }
