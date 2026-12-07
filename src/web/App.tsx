@@ -15,7 +15,7 @@ import {
 import { BriefAndScripts } from "./components/BriefAndScripts.js";
 import { DiagnosticsDrawer } from "./components/DiagnosticsDrawer.js";
 import { HospitalList } from "./components/HospitalList.js";
-import { MapPlaceholderCard, type MapStatus } from "./components/MapPlaceholderCard.js";
+import { HospitalMap, type MapStatus } from "./components/HospitalMap.js";
 import { ParetoChart } from "./components/ParetoChart.js";
 import { ProvenancePanel } from "./components/ProvenancePanel.js";
 import { SearchControls } from "./components/SearchControls.js";
@@ -251,7 +251,12 @@ export function ComparisonView(props: {
                 onSelect={props.onSelect}
               />
             </section>
-            <MapPlaceholderCard comparison={c} initialStatus={props.mapInitialStatus} />
+            <HospitalMap
+              comparison={c}
+              selectedKey={props.selectedKey}
+              onSelect={props.onSelect}
+              initialStatus={props.mapInitialStatus}
+            />
           </div>
           <section aria-labelledby="hospitals-heading" className="space-y-3">
             <h2 id="hospitals-heading" className="text-lg font-semibold">
