@@ -32,7 +32,7 @@ import {
 } from "../src/web/api.js";
 import { DiagnosticsDrawer } from "../src/web/components/DiagnosticsDrawer.js";
 import { FinancialAidGate, HospitalList } from "../src/web/components/HospitalList.js";
-import { ParetoChart } from "../src/web/components/ParetoChart.js";
+import { logTicks, ParetoChart, shortHospitalLabels } from "../src/web/components/ParetoChart.js";
 import { SearchControls } from "../src/web/components/SearchControls.js";
 import {
   deriveInitialParams,
@@ -543,7 +543,7 @@ describe("ParetoChart", () => {
   const chart = (c: ComparisonResult) =>
     html(createElement(ParetoChart, { comparison: c, selectedKey: null, onSelect: noop }));
 
-  it("draws price whiskers, CI whiskers, discrete frontier points, and a dashed step guide", () => {
+  it("draws price whiskers, CI whiskers, discrete frontier points, and a dashed diagonal frontier line", () => {
     const c = ratedComparison(false);
     expect(c.hospitals.map((h) => h.pareto_nondominated)).toEqual([true, true, false]);
     const out = chart(c);
@@ -553,8 +553,161 @@ describe("ParetoChart", () => {
     expect(count(out, 'data-frontier="false"')).toBe(1);
     expect(count(out, 'role="button"')).toBe(3);
     expect(count(out, 'tabindex="0"')).toBe(3);
-    expect(out).toMatch(/data-guide="frontier-step" d="M[\d.]+,[\d.]+H[\d.]+V[\d.]+"/);
-    expect(out).toContain('stroke-dasharray="6 4"');
+    expect(out).toMatch(/data-guide="frontier-line" d="M[\d.]+,[\d.]+L[\d.]+,[\d.]+"/);
+    expect(out).not.toContain("frontier-step");
+    expect(out).toMatch(/data-guide="frontier-line"[^>]*stroke-dasharray="6 4"/);
+    expect(count(out, 'r="13" fill="transparent"')).toBe(3);
+  });
+
+  it("renders Pareto line, Labels, Ranges toggles and a Linear | Log price-axis switch", () => {
+    const out = chart(ratedComparison(false));
+    for (const label of ["Pareto line", "Labels", "Ranges"]) {
+      expect(out).toMatch(
+        new RegExp(`<button type="button" aria-pressed="true"[^>]*>.*?${label}</button>`),
+      );
+    }
+    expect(out).toContain('role="group" aria-label="Price axis scale"');
+    expect(out).toMatch(/aria-pressed="true"[^>]*>Linear<\/button>/);
+    expect(out).toMatch(/aria-pressed="false"(?![^>]*disabled="")[^>]*>Log<\/button>/);
+    expect(out).not.toMatch(/(NaN|Infinity)/);
+
+    // A $0 median or min price can't sit on a log axis: Log is disabled and the axis stays linear.
+    const zero = ratedComparison(false);
+    (zero.hospitals[0] as HospitalResult).mrf_min_usd = 0;
+    const zeroOut = chart(zero);
+    expect(zeroOut).toMatch(/disabled=""[^>]*>Log<\/button>/);
+    expect(zeroOut).toMatch(/aria-pressed="true"[^>]*>Linear<\/button>/);
+    expect(zeroOut).not.toMatch(/(NaN|Infinity)/);
+
+    const zeroMed = ratedComparison(false);
+    (zeroMed.hospitals[0] as HospitalResult).mrf_median_usd = 0;
+    expect(chart(zeroMed)).toMatch(/disabled=""[^>]*>Log<\/button>/);
+
+    // With overlapping CIs there is no frontier, so there is no Pareto line toggle either.
+    const overlapOut = chart(ratedComparison(true));
+    expect(text(overlapOut)).not.toContain("Pareto line");
+    expect(text(overlapOut)).toContain("Labels");
+  });
+
+  it("shortens CMS hospital names into unique direct labels", () => {
+    expect(
+      shortHospitalLabels([
+        "TEMPLE UNIVERSITY HOSPITAL",
+        "MAIN LINE HOSPITAL LANKENAU",
+        "PENNSYLVANIA HOSPITAL",
+        "THOMAS JEFFERSON UNIVERSITY HOSPITAL",
+        "COOPER UNIVERSITY HOSPITAL",
+      ]),
+    ).toEqual(["Temple", "Lankenau", "Penn Hosp.", "Jefferson", "Cooper"]);
+    const synthetic = shortHospitalLabels([
+      "Synthetic Hospital 990101",
+      "Synthetic Hospital 990102",
+      "Same Name",
+      "Same Name",
+    ]);
+    expect(synthetic).toEqual([
+      "Synthetic 990101",
+      "Synthetic 990102",
+      "Same Name",
+      "Same Name (2)",
+    ]);
+    expect(new Set(synthetic).size).toBe(synthetic.length);
+    expect(
+      shortHospitalLabels(["TEMPLE UNIVERSITY HOSPITAL", "TEMPLE UNIVERSITY HOSPITAL"]),
+    ).toEqual(["Temple", "Temple (2)"]);
+  });
+
+  it("computes unique, in-bounds logTicks across narrow, equal, normal, and wide spreads", () => {
+    const cases: [number, number][] = [
+      [Math.log10(200) - 0.1, Math.log10(4000) + 0.1],
+      [Math.log10(996.9), Math.log10(1043.3)],
+      [Math.log10(1046.9), Math.log10(1093.3)],
+      [3 - 0.024, 3 + 0.024],
+      [0, 9.5],
+    ];
+    for (const [lo, hi] of cases) {
+      const ts = logTicks(lo, hi);
+      expect(ts.length).toBeGreaterThanOrEqual(2);
+      expect(ts.length).toBeLessThanOrEqual(8);
+      expect(new Set(ts).size).toBe(ts.length);
+      for (const t of ts) {
+        expect(Number.isFinite(t) && t > 0).toBe(true);
+        expect(Math.log10(t)).toBeGreaterThanOrEqual(lo - 1e-6);
+        expect(Math.log10(t)).toBeLessThanOrEqual(hi + 1e-6);
+      }
+    }
+  });
+
+  it("labels frontier hospitals directly and lists every hospital as a legend pill", () => {
+    const out = chart(ratedComparison(false));
+    expect(count(out, "data-label=")).toBe(2);
+    expect(out).toMatch(/data-label="M990101:990101"[^>]*>Synthetic 990101<\/text>/);
+    expect(out).not.toContain('data-label="M990103:990103"');
+    const legend = out.split('aria-label="Hospitals in chart"')[1] ?? "";
+    expect(count(legend, "<button")).toBe(3);
+    expect(count(legend, ">Frontier<")).toBe(2);
+    expect(text(legend)).toContain("Synthetic 990103");
+
+    // Selecting a dominated hospital labels it too and presses its pill.
+    const sel = html(
+      createElement(ParetoChart, {
+        comparison: ratedComparison(false),
+        selectedKey: "M990103:990103",
+        onSelect: noop,
+      }),
+    );
+    expect(count(sel, "data-label=")).toBe(3);
+    const selLegend = sel.split('aria-label="Hospitals in chart"')[1] ?? "";
+    expect(count(selLegend, 'aria-pressed="true"')).toBe(1);
+    expect(sel).toContain("Synthetic Hospital 990103: median published rate");
+
+    // Without a frontier every hospital is labelled and no pill claims a frontier spot.
+    const overlap = chart(ratedComparison(true));
+    expect(count(overlap, "data-label=")).toBe(3);
+    expect(overlap).not.toContain(">Frontier<");
+  });
+
+  it("dims dominated hospitals only when quality is distinguishable", () => {
+    const out = chart(ratedComparison(false));
+    expect(count(out, 'r="6" opacity="1"')).toBe(2);
+    expect(count(out, 'r="4.5" opacity="0.28"')).toBe(1);
+
+    // Selecting a dominated point keeps focusable marker DOM order stable while painting its
+    // active overlay above all markers and softening the frontier line and remaining points.
+    const sel = html(
+      createElement(ParetoChart, {
+        comparison: ratedComparison(false),
+        selectedKey: "M990103:990103",
+        onSelect: noop,
+      }),
+    );
+    expect(count(sel, 'r="6.5" opacity="1"')).toBe(1);
+    expect(count(sel, 'r="6" opacity="0.7"')).toBe(2);
+    expect(sel).toMatch(/data-guide="frontier-line"[^>]*opacity="0\.5"/);
+    expect(sel.indexOf('data-frontier="false"')).toBeLessThan(sel.indexOf('data-frontier="true"'));
+    expect(sel.indexOf('data-active-overlay="M990103:990103"')).toBeGreaterThan(
+      sel.lastIndexOf('data-frontier="true"'),
+    );
+
+    // Single-hospital frontier: no Pareto line toggle is shown, so nothing is silently dimmed.
+    const singleFrontier = ratedComparison(false, {
+      hospitals: [
+        hospital("990101", 900, { quality: quality(0.6, 0.55, 0.65) }),
+        hospital("990102", 1800, { quality: quality(1.2, 1.15, 1.25) }),
+      ],
+    });
+    const singleOut = chart(singleFrontier);
+    expect(text(singleOut)).not.toContain("Pareto line");
+    expect(singleOut).not.toContain("data-guide");
+    expect(singleOut).not.toMatch(/opacity="0\.(28|22|7)"/);
+    expect(count(singleOut, 'r="5.5" opacity="1"')).toBe(2);
+
+    // Overlapping CIs: no ranking, so nothing is dimmed.
+    const overlap = chart(ratedComparison(true));
+    expect(overlap).not.toMatch(/opacity="0\.(28|22|7)"/);
+    expect(count(overlap, 'r="5.5" opacity="1"')).toBe(3);
+    expect(count(overlap, 'data-whisker="price"')).toBe(3);
+    expect(count(overlap, 'data-whisker="quality-ci"')).toBe(3);
   });
 
   it("overlapping CIs show the exact policy phrase and crown no winner", () => {
