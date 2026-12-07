@@ -208,14 +208,46 @@ function sameUrl(a: string, b: string): boolean {
   return norm(a) === norm(b);
 }
 
-/** Sniffs the first non-whitespace byte (after a UTF-8 BOM): `{`/`[` is JSON, else CSV. */
-function sniffFormat(filePath: string): "csv" | "json" {
+/** Thrown when an MRF download is a binary archive/workbook FairCare cannot stream-parse. */
+export class UnsupportedMrfFormatError extends Error {
+  readonly detectedFormat: string;
+
+  constructor(detectedFormat: string, filePath: string) {
+    super(
+      `Unsupported MRF format "${detectedFormat}" in ${filePath}: FairCare streams uncompressed CMS CSV and JSON MRFs only`,
+    );
+    this.name = "UnsupportedMrfFormatError";
+    this.detectedFormat = detectedFormat;
+  }
+}
+
+const BINARY_MAGIC: readonly { format: string; bytes: readonly number[] }[] = [
+  { format: "zip/xlsx", bytes: [0x50, 0x4b, 0x03, 0x04] },
+  { format: "zip/xlsx", bytes: [0x50, 0x4b, 0x05, 0x06] },
+  { format: "zip/xlsx", bytes: [0x50, 0x4b, 0x07, 0x08] },
+  { format: "xls", bytes: [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1] },
+  { format: "gzip", bytes: [0x1f, 0x8b] },
+];
+
+/**
+ * Sniffs MRF content, not the URL suffix: rejects ZIP/XLSX, OLE2 XLS, and GZIP magic headers,
+ * then treats the first non-whitespace char (after a UTF-8 BOM) of `{`/`[` as JSON, else CSV.
+ */
+export function sniffFormat(filePath: string): "csv" | "json" {
   const fd = openSync(filePath, "r");
   try {
     const buf = Buffer.alloc(4096);
-    const n = readSync(fd, buf, 0, buf.length, 0);
-    const head = buf.subarray(0, n).toString("utf8").replace(/^﻿/, "").trimStart();
-    return head.startsWith("{") || head.startsWith("[") ? "json" : "csv";
+    const head = buf.subarray(0, readSync(fd, buf, 0, buf.length, 0));
+    for (const magic of BINARY_MAGIC) {
+      if (magic.bytes.every((b, i) => head[i] === b)) {
+        throw new UnsupportedMrfFormatError(magic.format, filePath);
+      }
+    }
+    const text = head
+      .toString("utf8")
+      .replace(/^\uFEFF/, "")
+      .trimStart();
+    return text.startsWith("{") || text.startsWith("[") ? "json" : "csv";
   } finally {
     closeSync(fd);
   }
@@ -472,37 +504,40 @@ async function ingestMrf(ctx: Ctx, hospital: HospitalEntryConfig): Promise<Proce
   }
   const keptBytes = ctx.keepDownloads ? download.bytes : 0;
   let tempBytes = recordTempDisk(ctx, keptBytes);
-  const format = sniffFormat(download.path);
-
   const cacheDir = mrfCacheDir(ctx.dataDir, download.sha256, ctx.cacheVersion);
-  const cacheHit =
-    !ctx.forceReparse && hasCachedMrf(ctx.dataDir, download.sha256, ctx.cacheVersion);
+  let format: "csv" | "json";
+  let cacheHit: boolean;
   let parsed: MrfParseResult | null = null;
-  if (cacheHit) {
-    ctx.log(`[CACHE HIT] ${hospital.ccn}: reusing ${cacheDir}`);
-  } else {
-    const tag = `${download.sha256.slice(0, 16)}-${randomBytes(3).toString("hex")}`;
-    const parseDir = join(ctx.workDir, `parse-${tag}`);
-    const buildDir = join(ctx.workDir, `cache-${tag}`);
-    ctx.log(`[PARSE] ${hospital.ccn}: ${format.toUpperCase()} ${toMb(download.bytes)} MB`);
-    try {
-      const parse = format === "json" ? parseMrfJson : parseMrfCsv;
-      parsed = await parse({
-        filePath: download.path,
-        sourceUrl: url,
-        mrfContentHash: download.sha256,
-        payerMatcher: ctx.matcher,
-        outDir: parseDir,
-      });
-      await ndjsonToCacheParquet(ctx, parseDir, buildDir);
-      // Peak temp disk for this MRF: download + NDJSON + new Parquet, before NDJSON is deleted.
-      tempBytes = Math.max(tempBytes, recordTempDisk(ctx, keptBytes));
-    } finally {
-      rmSync(parseDir, { recursive: true, force: true });
+  try {
+    format = sniffFormat(download.path);
+    cacheHit = !ctx.forceReparse && hasCachedMrf(ctx.dataDir, download.sha256, ctx.cacheVersion);
+    if (cacheHit) {
+      ctx.log(`[CACHE HIT] ${hospital.ccn}: reusing ${cacheDir}`);
+    } else {
+      const tag = `${download.sha256.slice(0, 16)}-${randomBytes(3).toString("hex")}`;
+      const parseDir = join(ctx.workDir, `parse-${tag}`);
+      const buildDir = join(ctx.workDir, `cache-${tag}`);
+      ctx.log(`[PARSE] ${hospital.ccn}: ${format.toUpperCase()} ${toMb(download.bytes)} MB`);
+      try {
+        const parse = format === "json" ? parseMrfJson : parseMrfCsv;
+        parsed = await parse({
+          filePath: download.path,
+          sourceUrl: url,
+          mrfContentHash: download.sha256,
+          payerMatcher: ctx.matcher,
+          outDir: parseDir,
+        });
+        await ndjsonToCacheParquet(ctx, parseDir, buildDir);
+        // Peak temp disk for this MRF: download + NDJSON + new Parquet, before NDJSON is deleted.
+        tempBytes = Math.max(tempBytes, recordTempDisk(ctx, keptBytes));
+      } finally {
+        rmSync(parseDir, { recursive: true, force: true });
+      }
+      installCacheDir(buildDir, cacheDir);
     }
-    installCacheDir(buildDir, cacheDir);
+  } finally {
+    if (!ctx.keepDownloads) rmSync(download.path, { force: true });
   }
-  if (!ctx.keepDownloads) rmSync(download.path, { force: true });
 
   const stats = await readCachedMrfStats(ctx.conn, cacheDir);
   const benchmark: MrfBenchmark = {

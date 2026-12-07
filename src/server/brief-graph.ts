@@ -1,6 +1,5 @@
 import "./env-guard.js"; // MUST stay first: disables LangSmith tracing before LangGraph loads.
 import type { DuckDBInstance } from "@duckdb/node-api";
-import { END, START, StateGraph, StateSchema } from "@langchain/langgraph";
 import { z } from "zod";
 import {
   buildApprovedScriptPrompts,
@@ -23,6 +22,7 @@ import {
   type ChatModelFactory,
   defaultChatModelFactory,
   type EnabledAiConfig,
+  hasProviderApiKey,
   isNonRetryableAiError,
   readAiConfig,
 } from "./ai-config.js";
@@ -33,19 +33,37 @@ import type { Snapshot } from "./manifest.js";
 const MAX_ATTEMPTS = 2;
 const GOOD_FAITH_ESTIMATE_ID = "script:self_pay:good_faith_estimate";
 
-const BriefState = new StateSchema({
-  attempts: z.number().default(0),
-  raw_selection: z.unknown(),
-  select_error: z.string().nullable().default(null),
-  last_error: z.string().nullable().default(null),
-  retryable: z.boolean().default(true),
-  valid: z.boolean().default(false),
-  claim_ids: z.array(z.string()).default(() => []),
-  script_prompt_ids: z.array(z.string()).default(() => []),
-  used_fallback: z.boolean().default(false),
-  claims: z.array(BriefClaimSchema).default(() => []),
-  script_prompts: z.array(ApprovedScriptPromptSchema).default(() => []),
-});
+/** Builds the LangGraph state schema; loaded lazily so zero-key and AI-off never import LangGraph. */
+async function importGraphKit() {
+  const lg = await import("@langchain/langgraph");
+  const BriefState = new lg.StateSchema({
+    attempts: z.number().default(0),
+    raw_selection: z.unknown(),
+    select_error: z.string().nullable().default(null),
+    last_error: z.string().nullable().default(null),
+    retryable: z.boolean().default(true),
+    valid: z.boolean().default(false),
+    claim_ids: z.array(z.string()).default(() => []),
+    script_prompt_ids: z.array(z.string()).default(() => []),
+    used_fallback: z.boolean().default(false),
+    claims: z.array(BriefClaimSchema).default(() => []),
+    script_prompts: z.array(ApprovedScriptPromptSchema).default(() => []),
+  });
+  return { lg, BriefState };
+}
+
+let graphKit: ReturnType<typeof importGraphKit> | undefined;
+
+/** Loads LangGraph and the BriefState schema once per process, on the first AI-enabled brief. */
+function loadGraphKit() {
+  if (!graphKit) {
+    graphKit = importGraphKit();
+    graphKit.catch(() => {
+      graphKit = undefined; // let a later request retry a failed import
+    });
+  }
+  return graphKit;
+}
 
 function systemPrompt(maxClaims: number, maxPrompts: number) {
   return (
@@ -83,6 +101,8 @@ export async function runBriefSelectionGraph(opts: {
     `Claims:\n${allClaims.map((c) => `- ${c.id}: ${c.text}`).join("\n")}\n\n` +
     `Script prompts:\n${allPrompts.map((p) => `- ${p.id}: ${p.topic}: ${p.question}`).join("\n")}`;
 
+  const { lg, BriefState } = await loadGraphKit();
+  const { END, START, StateGraph } = lg;
   const graph = new StateGraph(BriefState)
     .addNode("select_ids", async (s) => {
       const attempts = s.attempts + 1;
@@ -194,7 +214,8 @@ export async function generateBrief(opts: {
   timeoutMs?: number;
 }): Promise<BriefResponse> {
   const { db, snapshot, query, insuranceMode } = opts;
-  const config = readAiConfig(opts.env);
+  const env = opts.env ?? process.env;
+  const config = readAiConfig(env);
   const comparison = await runComparison(
     db,
     snapshot,
@@ -235,6 +256,23 @@ export async function generateBrief(opts: {
         allClaims.map((c) => c.id),
       ),
       script_prompts: allPrompts,
+    });
+  }
+
+  // Zero-key shortcut: a hosted provider with no API key cannot answer, so skip the graph (and
+  // the model loader) and serve the full deterministic brief. Injected factories still run.
+  if (!opts.createChatModel && !hasProviderApiKey(config, env)) {
+    return BriefResponseSchema.parse({
+      ...base,
+      mode: "deterministic_fallback",
+      attempts: 0,
+      ...hydrateBrief(
+        allClaims,
+        allPrompts,
+        insuranceMode,
+        allClaims.map((c) => c.id),
+        allPrompts.map((p) => p.id),
+      ),
     });
   }
 
