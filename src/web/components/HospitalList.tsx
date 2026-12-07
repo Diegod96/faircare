@@ -88,6 +88,7 @@ function HospitalRows(props: {
   comparison: ComparisonResult;
   rated: boolean;
   selectedKey: string | null;
+  sourceKey?: string | null;
   onSelect: (key: string) => void;
   onViewSource: (h: HospitalResult) => void;
 }) {
@@ -107,7 +108,7 @@ function HospitalRows(props: {
         return (
           <div
             key={key}
-            className={`grid gap-3 p-3 md:grid-cols-12 md:items-start ${checked ? "bg-teal-50 dark:bg-teal-950/40" : ""}`}
+            className={`grid gap-3 px-4 py-3 md:grid-cols-12 md:items-start ${checked ? "bg-teal-50 dark:bg-teal-950/40" : ""}`}
           >
             {/* biome-ignore lint/a11y/useSemanticElements: a styled button carries the radio role so the whole hospital summary is the hit target. */}
             <button
@@ -169,9 +170,14 @@ function HospitalRows(props: {
                 <p className="text-slate-600 dark:text-slate-300">No CMS acute-care rating</p>
               )}
             </div>
-            <div className="space-y-2 text-sm md:col-span-2">
+            <div className="flex flex-col items-start gap-2 text-sm md:col-span-2">
               <FinancialAidGate aid={h.financial_aid} />
-              <button type="button" className="btn-secondary" onClick={() => props.onViewSource(h)}>
+              <button
+                type="button"
+                className="btn-secondary"
+                aria-expanded={props.sourceKey === key}
+                onClick={() => props.onViewSource(h)}
+              >
                 View source
               </button>
             </div>
@@ -198,6 +204,7 @@ export function HospitalList(props: {
   comparison: ComparisonResult;
   billingClass?: BillingClass;
   selectedKey: string | null;
+  sourceKey?: string | null;
   onSelect: (key: string) => void;
   onViewSource: (h: HospitalResult) => void;
 }) {
@@ -205,6 +212,7 @@ export function HospitalList(props: {
   const shared = {
     comparison: c,
     selectedKey: props.selectedKey,
+    sourceKey: props.sourceKey,
     onSelect: props.onSelect,
     onViewSource: props.onViewSource,
   };
@@ -221,7 +229,7 @@ export function HospitalList(props: {
           <h3 id="rated-heading" className="px-4 pt-4 text-base font-semibold">
             Rated hospitals ({c.hospitals.length})
           </h3>
-          <div className="hidden grid-cols-12 gap-3 px-6 pt-2 text-xs font-medium text-slate-500 md:grid dark:text-slate-400">
+          <div className="hidden grid-cols-12 gap-3 px-4 pt-3 pb-1 text-xs font-medium text-slate-500 md:grid dark:text-slate-400">
             <span className="col-span-4">Hospital</span>
             <span className="col-span-3">Price</span>
             <span className="col-span-3">Quality</span>

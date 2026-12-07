@@ -36,7 +36,9 @@ import { ParetoChart } from "../src/web/components/ParetoChart.js";
 import { SearchControls } from "../src/web/components/SearchControls.js";
 import {
   deriveInitialParams,
+  formatPayer,
   formatPercentileRank,
+  formatReportingPeriod,
   syncParamsForPayer,
   syncParamsForProcedure,
 } from "../src/web/format.js";
@@ -772,5 +774,82 @@ describe("patient-clean output", () => {
     );
     expect(syntax).not.toContain("Unexpected token");
     expect(syntax).toContain("Something went wrong");
+  });
+
+  it("formats PHL payer acronyms, deduplicated LOBs, and double-dot reporting periods", () => {
+    expect(formatPayer("bcbs", "commercial")).toBe("BCBS (Commercial)");
+    expect(formatPayer("upmc", "medicaid")).toBe("UPMC (Medicaid)");
+    expect(formatPayer("unitedhealthcare", "medicare_advantage")).toBe(
+      "UnitedHealthcare (Medicare Advantage)",
+    );
+    expect(formatPayer("pa_health_and_wellness", "medicaid")).toBe(
+      "PA Health & Wellness (Medicaid)",
+    );
+    expect(formatPayer("tricare", "tricare")).toBe("TRICARE");
+    expect(formatPayer("medicaid_ffs", "medicaid_ffs")).toBe("Medicaid FFS");
+    expect(formatPayer("medicare_ffs", "medicare_ffs")).toBe("Medicare FFS");
+    expect(formatReportingPeriod("2023-07-01..2025-06-30")).toBe("2023-07-01 to 2025-06-30");
+    expect(formatReportingPeriod("2023-07-01/2025-06-30")).toBe("2023-07-01 to 2025-06-30");
+  });
+
+  it("renders h1 landmark, integer star-rating Y-axis ticks, and aria-expanded on View source", () => {
+    const starQuality = (stars: number): QualityMeasure => ({
+      ...quality(stars, null, null),
+      measure_id: "HOSPITAL_OVERALL_RATING",
+      measure_label: "Hospital overall star rating",
+      score_unit: "stars_1_to_5",
+      direction: "higher_is_better",
+    });
+    const starCohort = ratedComparison(false, {
+      hospitals: [
+        hospital("990101", 1000, { quality: starQuality(3), pareto_nondominated: true }),
+        hospital("990102", 2000, { quality: starQuality(4), pareto_nondominated: true }),
+      ],
+    });
+    const chartOut = html(
+      createElement(ParetoChart, { comparison: starCohort, selectedKey: null, onSelect: noop }),
+    );
+    expect(chartOut).not.toMatch(/>2\.92</);
+    expect(chartOut).toContain(">3<");
+    expect(chartOut).toContain(">4<");
+
+    const tiedStarCohort = ratedComparison(false, {
+      hospitals: [
+        hospital("990101", 1000, { quality: starQuality(3), pareto_nondominated: true }),
+        hospital("990102", 2000, { quality: starQuality(3), pareto_nondominated: false }),
+      ],
+    });
+    const tiedChartOut = html(
+      createElement(ParetoChart, { comparison: tiedStarCohort, selectedKey: null, onSelect: noop }),
+    );
+    expect(tiedChartOut).toContain(">3<");
+    expect(tiedChartOut).not.toMatch(/>2\.9[0-9]</);
+    expect(tiedChartOut).not.toMatch(/>3\.0[0-9]</);
+
+    const listOut = html(
+      createElement(HospitalList, {
+        comparison: starCohort,
+        selectedKey: null,
+        sourceKey: "M990101:990101",
+        onSelect: noop,
+        onViewSource: noop,
+      }),
+    );
+    expect(count(listOut, 'aria-expanded="true"')).toBe(1);
+    expect(count(listOut, 'aria-expanded="false"')).toBe(1);
+
+    const catalog = phlCatalog();
+    const params = deriveInitialParams(catalog) as CompareParams;
+    const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity } } });
+    client.setQueryData(["catalog", "", false], { data: catalog, elapsedMs: 5 });
+    client.setQueryData(compareQueryKey(params, catalog.snapshot_id), {
+      data: starCohort,
+      query: params,
+      elapsedMs: 7,
+    });
+    const appOut = renderToStaticMarkup(
+      createElement(QueryClientProvider, { client }, createElement(App)),
+    );
+    expect(appOut).toMatch(/<h1[^>]*>FairCare<\/h1>/);
   });
 });
