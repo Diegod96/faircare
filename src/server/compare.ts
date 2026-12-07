@@ -11,6 +11,7 @@ import {
   FinancialAidPolicySchema,
   type HospitalResult,
   COMPARABILITY_POLICY_V1 as POLICY,
+  parseAllowedPolicyUrl,
   QualityMeasureSchema,
   type VerifiedFinancialAidEntry,
 } from "../shared/schemas.js";
@@ -280,7 +281,7 @@ export async function loadFinancialAidInputs(conn: DuckDBConnection): Promise<Fi
   return {
     policies: await rows<unknown>(
       conn,
-      "SELECT * FROM financial_aid_policies ORDER BY ccn, page_number",
+      "SELECT * FROM financial_aid_policies ORDER BY ccn, page_number NULLS LAST",
     ),
     mrfPolicyUrls: await rows(
       conn,
@@ -296,6 +297,8 @@ const aidKey = (v: { ccn: string; pdf_sha256: string; page_number: number }) =>
  * Builds the single financial-aid exposure gate shared by /api/compare and /api/provenance.
  * Disallowed host -> null (render no link). Allowed but not human-verified for this exact
  * (ccn, pdf_sha256, page_number) -> link only. Verified -> link + verified excerpt/FPL fields.
+ * "html_link" rows (no PDF hash/page) are never verified: link only. Per CCN a verified PDF row
+ * wins over an unverified PDF row, which wins over an html_link row.
  * A CCN with no policy row falls back to its MRF's declared policy URL as a link only.
  * When `allowedHostsByCcn` has an entry for a CCN, ONLY those hosts are allowed for it.
  * OCR draft fields are never exposed.
@@ -307,26 +310,23 @@ export function createFinancialAidResolver(
   allowedHostsByCcn?: ReadonlyMap<string, readonly string[]>,
 ): (ccn: string, mrfIds: readonly string[]) => FinancialAidExposure | null {
   const verified = new Map(verifiedFinancialAid.map((v) => [aidKey(v), v]));
+  const verifiedFor = (row: FinancialAidPolicy) =>
+    row.doc_type === "html_link" || row.pdf_sha256 === null || row.page_number === null
+      ? undefined
+      : verified.get(aidKey({ ...row, pdf_sha256: row.pdf_sha256, page_number: row.page_number }));
+  const rank = (row: FinancialAidPolicy) =>
+    row.doc_type === "html_link" ? 0 : verifiedFor(row) ? 2 : 1;
   const byCcn = new Map<string, FinancialAidPolicy>();
   for (const raw of inputs.policies) {
     const parsed = FinancialAidPolicySchema.safeParse(raw);
     if (!parsed.success) continue;
     const row = parsed.data;
     const prev = byCcn.get(row.ccn);
-    if (!prev || (!verified.has(aidKey(prev)) && verified.has(aidKey(row))))
-      byCcn.set(row.ccn, row);
+    if (!prev || rank(row) > rank(prev)) byCcn.set(row.ccn, row);
   }
   const mrfUrls = new Map(inputs.mrfPolicyUrls.map((m) => [m.mrf_id, m.financial_aid_policy_url]));
-  const allowed = (ccn: string, policyUrl: string) => {
-    let url: URL;
-    try {
-      url = new URL(policyUrl);
-    } catch {
-      return false;
-    }
-    const hosts = allowedHostsByCcn?.get(ccn) ?? allowedPolicyHosts;
-    return url.protocol === "https:" && hosts.includes(url.hostname);
-  };
+  const allowed = (ccn: string, policyUrl: string) =>
+    parseAllowedPolicyUrl(policyUrl, allowedHostsByCcn?.get(ccn) ?? allowedPolicyHosts) !== null;
 
   return (ccn, mrfIds) => {
     const row = byCcn.get(ccn);
@@ -335,12 +335,12 @@ export function createFinancialAidResolver(
       return fallback ? { status: "unverified_draft", policy_url: fallback } : null;
     }
     if (!allowed(ccn, row.policy_url)) return null;
-    const v = verified.get(aidKey(row));
+    const v = verifiedFor(row);
     if (!v) return { status: "unverified_draft", policy_url: row.policy_url };
     return {
       status: "verified",
       policy_url: row.policy_url,
-      page_number: row.page_number,
+      page_number: v.page_number,
       verified_excerpt: v.verified_excerpt,
       fpl_free_care_max_pct: v.fpl_free_care_max_pct,
       fpl_discount_max_pct: v.fpl_discount_max_pct,

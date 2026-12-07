@@ -29,6 +29,9 @@ importers:
       '@langchain/openai':
         specifier: ^1.8.6
         version: 1.8.6(@langchain/core@1.5.2(@opentelemetry/api@1.10.0)(openai@7.69.0(zod@4.6.7)))
+      '@llamaindex/llama-cloud':
+        specifier: 2.20.0
+        version: 2.20.0
       '@streamparser/json':
         specifier: ^0.0.26
         version: 0.0.26
@@ -452,6 +455,9 @@ packages:
 
   '@langchain/protocol@0.0.21':
     resolution: {integrity: sha512-HJS8Cd5GJ437MIrCnbrPHx0FJcluyOk5HdZzD081ap4SBzfWpAj/6AtI7fqpNSMo6VZEoEdaN9fIts8R0XR1AQ==}
+
+  '@llamaindex/llama-cloud@2.20.0':
+    resolution: {integrity: sha512-El2aDcFKmkqBLE/7wpGLbnvSPOvCv35W42qUeQcHLO5AmTZ/zT1JldbR2xa67hrmqmlGVGK5PdnegcsJa43LRA==}
 
   '@mapbox/jsonlint-lines-primitives@2.0.3':
     resolution: {integrity: sha512-0SElaV0uMxEnxzBhhX9WTuPyUeMsAN/SS0i16tjuba4/mio63MG9khjC1a0JAiPGXAwvwm4UfHJURCN7nyudQg==}
@@ -1611,6 +1617,8 @@ snapshots:
       - ws
 
   '@langchain/protocol@0.0.21': {}
+
+  '@llamaindex/llama-cloud@2.20.0': {}
 
   '@mapbox/jsonlint-lines-primitives@2.0.3': {}
 

@@ -270,5 +270,7 @@ export const PARQUET_TABLE_COLUMNS: Record<keyof Manifest["files"], Record<strin
     ocr_excerpt: "VARCHAR",
     ocr_fpl_free_care_max_pct: "DOUBLE",
     ocr_fpl_discount_max_pct: "DOUBLE",
+    doc_type: "VARCHAR",
+    parser_version: "VARCHAR",
   },
 };
