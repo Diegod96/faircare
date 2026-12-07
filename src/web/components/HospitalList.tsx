@@ -1,0 +1,255 @@
+import type { KeyboardEvent } from "react";
+import type { BillingClass } from "../../shared/ingest-schemas.js";
+import type {
+  ComparisonResult,
+  FinancialAidExposure,
+  HospitalResult,
+} from "../../shared/schemas.js";
+import {
+  formatDirection,
+  formatPercentileRank,
+  formatQualityScore,
+  formatRelaxedBadge,
+  formatUsd,
+} from "../format.js";
+import { hospitalKey } from "./ParetoChart.js";
+
+export const FACILITY_RATE_CAVEAT =
+  "Prices are hospital-published facility rates. Separate professional fees, such as radiologist reading, anesthesiologist, pathologist, or surgeon fees, may be billed separately and are not included.";
+
+function billingClassCaveat(billingClass: BillingClass | undefined): string {
+  if (billingClass === "professional") {
+    return "Prices are hospital-published professional fees. Hospital facility charges and other clinicians' fees may be billed separately and are not included.";
+  }
+  if (billingClass === "both") {
+    return "Prices are hospital-published combined facility and professional rates. Confirm whether outside clinicians (such as radiology or anesthesia) still bill separately.";
+  }
+  return FACILITY_RATE_CAVEAT;
+}
+
+/** Charity-care render gate: drafts get the official link only; verified entries add the excerpt. */
+export function FinancialAidGate({ aid }: { aid: FinancialAidExposure | null }) {
+  if (aid === null) {
+    return <span className="text-slate-500 dark:text-slate-400">No verified link on file</span>;
+  }
+  const link = (
+    <a className="link" href={aid.policy_url} target="_blank" rel="noopener noreferrer">
+      Official financial assistance policy
+    </a>
+  );
+  if (aid.status === "unverified_draft") return link;
+  return (
+    <div className="space-y-1">
+      {link}
+      <blockquote className="border-l-2 border-teal-500 pl-2 text-slate-700 dark:text-slate-200">
+        “{aid.verified_excerpt}” (page {aid.page_number})
+      </blockquote>
+      <ul className="text-slate-600 dark:text-slate-300">
+        {aid.fpl_free_care_max_pct !== null && (
+          <li>Free care up to {aid.fpl_free_care_max_pct}% of the Federal Poverty Level</li>
+        )}
+        {aid.fpl_discount_max_pct !== null && (
+          <li>Discounted care up to {aid.fpl_discount_max_pct}% of the Federal Poverty Level</li>
+        )}
+      </ul>
+    </div>
+  );
+}
+
+function paretoBadge(h: HospitalResult, distinguishable: boolean) {
+  if (h.pareto_nondominated === false) return { text: "Higher cost or lower rated", tone: "muted" };
+  if (h.pareto_nondominated === true && distinguishable)
+    return { text: "On frontier", tone: "good" };
+  return { text: "N/A", tone: "muted" };
+}
+
+const TONE: Record<string, string> = {
+  good: "chip border-emerald-300 bg-emerald-50 text-emerald-900 dark:border-emerald-700 dark:bg-emerald-950 dark:text-emerald-100",
+  muted: "chip",
+  warn: "chip border-amber-300 bg-amber-50 text-amber-900 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-100",
+};
+
+/** Roving focus: ArrowUp/ArrowDown move and select within one radiogroup. */
+function onArrow(e: KeyboardEvent<HTMLElement>, onSelect: (key: string) => void) {
+  if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+  const radios = [...e.currentTarget.querySelectorAll<HTMLElement>("[role=radio]")];
+  const i = radios.indexOf(document.activeElement as HTMLElement);
+  if (i === -1) return;
+  const next = radios[(i + (e.key === "ArrowDown" ? 1 : -1) + radios.length) % radios.length];
+  if (!next) return;
+  e.preventDefault();
+  next.focus();
+  if (next.dataset.key) onSelect(next.dataset.key);
+}
+
+function HospitalRows(props: {
+  label: string;
+  rows: HospitalResult[];
+  comparison: ComparisonResult;
+  rated: boolean;
+  selectedKey: string | null;
+  onSelect: (key: string) => void;
+  onViewSource: (h: HospitalResult) => void;
+}) {
+  const { rows, comparison: c, selectedKey, onSelect } = props;
+  const anySelected = rows.some((h) => hospitalKey(h) === selectedKey);
+  return (
+    <div
+      role="radiogroup"
+      aria-label={props.label}
+      className="divide-y divide-slate-200 dark:divide-slate-800"
+      onKeyDown={(e) => onArrow(e, onSelect)}
+    >
+      {rows.map((h, i) => {
+        const key = hospitalKey(h);
+        const checked = key === selectedKey;
+        const badge = paretoBadge(h, c.quality_distinguishable);
+        return (
+          <div
+            key={key}
+            className={`grid gap-3 p-3 md:grid-cols-12 md:items-start ${checked ? "bg-teal-50 dark:bg-teal-950/40" : ""}`}
+          >
+            {/* biome-ignore lint/a11y/useSemanticElements: a styled button carries the radio role so the whole hospital summary is the hit target. */}
+            <button
+              type="button"
+              role="radio"
+              aria-checked={checked}
+              data-key={key}
+              tabIndex={checked || (!anySelected && i === 0) ? 0 : -1}
+              onClick={() => onSelect(key)}
+              className="min-w-0 rounded-md text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 md:col-span-4"
+            >
+              <span className="block font-semibold text-slate-900 dark:text-slate-50">
+                {h.hospital_name}
+              </span>
+              {h.health_system && (
+                <span className="block text-sm text-slate-600 dark:text-slate-300">
+                  {h.health_system}
+                </span>
+              )}
+              <span className="block text-xs text-slate-500 dark:text-slate-400">
+                {h.campus_names.join(" · ")}
+              </span>
+              {h.shared_mrf_sibling && (
+                <span className={`${TONE.muted} mt-1`}>
+                  Shares a price file with a sibling hospital
+                </span>
+              )}
+            </button>
+            <div className="text-sm md:col-span-3">
+              <p className="text-xs text-slate-500 dark:text-slate-400">Median published rate</p>
+              <p className="text-lg font-semibold tabular-nums">{formatUsd(h.mrf_median_usd)}</p>
+              <p className="text-xs text-slate-600 dark:text-slate-300">
+                Range {formatUsd(h.mrf_min_usd)}–{formatUsd(h.mrf_max_usd)} ({h.eligible_row_count}{" "}
+                rate{h.eligible_row_count === 1 ? "" : "s"})
+              </p>
+              <p className="text-xs text-slate-600 dark:text-slate-300">
+                Price rank: {formatPercentileRank(h.price_percentile_rank, c.price_cohort_n)}
+              </p>
+            </div>
+            <div className="text-sm md:col-span-3">
+              {props.rated && h.quality ? (
+                <>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    {h.quality.measure_label}
+                  </p>
+                  <p className="font-medium">{formatQualityScore(h.quality)}</p>
+                  <p className="text-xs text-slate-600 dark:text-slate-300">
+                    {h.quality.lower_estimate !== null && h.quality.higher_estimate !== null
+                      ? `Interval ${h.quality.lower_estimate}–${h.quality.higher_estimate}, `
+                      : ""}
+                    {formatDirection(h.quality)}
+                  </p>
+                  {h.quality_note && (
+                    <p className="text-xs text-amber-800 dark:text-amber-200">{h.quality_note}</p>
+                  )}
+                  <span className={`${TONE[badge.tone]} mt-1`}>{badge.text}</span>
+                </>
+              ) : (
+                <p className="text-slate-600 dark:text-slate-300">No CMS acute-care rating</p>
+              )}
+            </div>
+            <div className="space-y-2 text-sm md:col-span-2">
+              <FinancialAidGate aid={h.financial_aid} />
+              <button type="button" className="btn-secondary" onClick={() => props.onViewSource(h)}>
+                View source
+              </button>
+            </div>
+            {h.relaxed_badges.length > 0 && (
+              <ul
+                className="flex flex-wrap gap-1.5 md:col-span-12"
+                aria-label="Relaxed match details"
+              >
+                {h.relaxed_badges.map((b) => (
+                  <li key={b} className={TONE.warn}>
+                    Relaxed · {formatRelaxedBadge(b)}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+export function HospitalList(props: {
+  comparison: ComparisonResult;
+  billingClass?: BillingClass;
+  selectedKey: string | null;
+  onSelect: (key: string) => void;
+  onViewSource: (h: HospitalResult) => void;
+}) {
+  const c = props.comparison;
+  const shared = {
+    comparison: c,
+    selectedKey: props.selectedKey,
+    onSelect: props.onSelect,
+    onViewSource: props.onViewSource,
+  };
+  return (
+    <div className="space-y-6">
+      <p
+        role="note"
+        className="rounded-lg border border-sky-200 bg-sky-50 p-3 text-sm text-sky-900 dark:border-sky-800 dark:bg-sky-950 dark:text-sky-100"
+      >
+        {billingClassCaveat(props.billingClass)}
+      </p>
+      {c.hospitals.length > 0 && (
+        <section aria-labelledby="rated-heading" className="card p-0">
+          <h3 id="rated-heading" className="px-4 pt-4 text-base font-semibold">
+            Rated hospitals ({c.hospitals.length})
+          </h3>
+          <div className="hidden grid-cols-12 gap-3 px-6 pt-2 text-xs font-medium text-slate-500 md:grid dark:text-slate-400">
+            <span className="col-span-4">Hospital</span>
+            <span className="col-span-3">Price</span>
+            <span className="col-span-3">Quality</span>
+            <span className="col-span-2">Help paying</span>
+          </div>
+          <HospitalRows label="Rated hospitals" rows={c.hospitals} rated {...shared} />
+        </section>
+      )}
+      {c.unrated_hospitals.length > 0 && (
+        <section aria-labelledby="unrated-heading" className="card p-0" data-lane="unrated">
+          <div className="space-y-1 px-4 pt-4">
+            <h3 id="unrated-heading" className="text-base font-semibold">
+              Specialty &amp; pediatric hospitals without a rating ({c.unrated_hospitals.length})
+            </h3>
+            <p className="text-sm text-slate-600 dark:text-slate-300">
+              These specialty or pediatric hospitals (such as children's or specialty centers) are
+              counted in the price comparison ({c.price_cohort_n} price files) and price
+              percentiles, but do not have a CMS acute-care rating for this quality measure.
+            </p>
+          </div>
+          <HospitalRows
+            label="Unrated specialty hospitals"
+            rows={c.unrated_hospitals}
+            rated={false}
+            {...shared}
+          />
+        </section>
+      )}
+    </div>
+  );
+}

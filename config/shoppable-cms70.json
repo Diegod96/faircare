@@ -1,0 +1,566 @@
+{
+  "version": "cms-70-v1",
+  "source": "45 CFR 180.60 / 84 FR 65571-65572 (plain consumer labels; no proprietary AMA CPT, ADA CDT, or APR-DRG text)",
+  "services": [
+    {
+      "service_id": "cms70_01",
+      "category": "evaluation_and_management",
+      "code_type": "CPT",
+      "billing_codes": ["90832"],
+      "consumer_label": "Individual talk therapy session (about 30 minutes)",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_02",
+      "category": "evaluation_and_management",
+      "code_type": "CPT",
+      "billing_codes": ["90834"],
+      "consumer_label": "Individual talk therapy session (about 45 minutes)",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_03",
+      "category": "evaluation_and_management",
+      "code_type": "CPT",
+      "billing_codes": ["90837"],
+      "consumer_label": "Individual talk therapy session (about 60 minutes)",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_04",
+      "category": "evaluation_and_management",
+      "code_type": "CPT",
+      "billing_codes": ["90846"],
+      "consumer_label": "Family therapy session without the patient present",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_05",
+      "category": "evaluation_and_management",
+      "code_type": "CPT",
+      "billing_codes": ["90847"],
+      "consumer_label": "Family therapy session with the patient present",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_06",
+      "category": "evaluation_and_management",
+      "code_type": "CPT",
+      "billing_codes": ["90853"],
+      "consumer_label": "Group therapy session",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_07",
+      "category": "evaluation_and_management",
+      "code_type": "CPT",
+      "billing_codes": ["99203"],
+      "consumer_label": "New-patient doctor visit (short, straightforward)",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_08",
+      "category": "evaluation_and_management",
+      "code_type": "CPT",
+      "billing_codes": ["99204"],
+      "consumer_label": "New-patient doctor visit (longer, moderately involved)",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_09",
+      "category": "evaluation_and_management",
+      "code_type": "CPT",
+      "billing_codes": ["99205"],
+      "consumer_label": "New-patient doctor visit (longest, highly involved)",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_10",
+      "category": "evaluation_and_management",
+      "code_type": "CPT",
+      "billing_codes": ["99243"],
+      "consumer_label": "Specialist consultation in the office (moderate length)",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_11",
+      "category": "evaluation_and_management",
+      "code_type": "CPT",
+      "billing_codes": ["99244"],
+      "consumer_label": "Specialist consultation in the office (longer, more involved)",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_12",
+      "category": "evaluation_and_management",
+      "code_type": "CPT",
+      "billing_codes": ["99385"],
+      "consumer_label": "Yearly check-up for a new patient, age 18 to 39",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_13",
+      "category": "evaluation_and_management",
+      "code_type": "CPT",
+      "billing_codes": ["99386"],
+      "consumer_label": "Yearly check-up for a new patient, age 40 to 64",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_14",
+      "category": "laboratory_and_pathology",
+      "code_type": "CPT",
+      "billing_codes": ["80048"],
+      "consumer_label": "Basic blood chemistry test (8 common values)",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_15",
+      "category": "laboratory_and_pathology",
+      "code_type": "CPT",
+      "billing_codes": ["80053"],
+      "consumer_label": "Full blood chemistry test, including liver and kidney values",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_16",
+      "category": "laboratory_and_pathology",
+      "code_type": "CPT",
+      "billing_codes": ["80055"],
+      "consumer_label": "Prenatal blood test bundle for pregnancy",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_17",
+      "category": "laboratory_and_pathology",
+      "code_type": "CPT",
+      "billing_codes": ["80061"],
+      "consumer_label": "Cholesterol blood test",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_18",
+      "category": "laboratory_and_pathology",
+      "code_type": "CPT",
+      "billing_codes": ["80069"],
+      "consumer_label": "Kidney function blood test",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_19",
+      "category": "laboratory_and_pathology",
+      "code_type": "CPT",
+      "billing_codes": ["80076"],
+      "consumer_label": "Liver function blood test",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_20",
+      "category": "laboratory_and_pathology",
+      "code_type": "CPT",
+      "billing_codes": ["81000", "81001"],
+      "consumer_label": "Urine test, with a microscope check",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_21",
+      "category": "laboratory_and_pathology",
+      "code_type": "CPT",
+      "billing_codes": ["81002", "81003"],
+      "consumer_label": "Urine test, without a microscope check",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_22",
+      "category": "laboratory_and_pathology",
+      "code_type": "CPT",
+      "billing_codes": ["84153", "84154"],
+      "consumer_label": "Prostate cancer screening blood test (PSA)",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_23",
+      "category": "laboratory_and_pathology",
+      "code_type": "CPT",
+      "billing_codes": ["84443"],
+      "consumer_label": "Thyroid blood test (TSH)",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_24",
+      "category": "laboratory_and_pathology",
+      "code_type": "CPT",
+      "billing_codes": ["85025"],
+      "consumer_label": "Complete blood count, with white-cell breakdown",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_25",
+      "category": "laboratory_and_pathology",
+      "code_type": "CPT",
+      "billing_codes": ["85027"],
+      "consumer_label": "Complete blood count, without white-cell breakdown",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_26",
+      "category": "laboratory_and_pathology",
+      "code_type": "CPT",
+      "billing_codes": ["85610"],
+      "consumer_label": "Blood clotting time test (PT/INR)",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_27",
+      "category": "laboratory_and_pathology",
+      "code_type": "CPT",
+      "billing_codes": ["85730"],
+      "consumer_label": "Blood clotting time test (PTT)",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_28",
+      "category": "radiology",
+      "code_type": "CPT",
+      "billing_codes": ["70450"],
+      "consumer_label": "CT scan of the head, no contrast dye",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_29",
+      "category": "radiology",
+      "code_type": "CPT",
+      "billing_codes": ["70553"],
+      "consumer_label": "MRI of the brain, before and after contrast dye",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_30",
+      "category": "radiology",
+      "code_type": "CPT",
+      "billing_codes": ["72110"],
+      "consumer_label": "X-ray of the lower back (4 or more pictures)",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_31",
+      "category": "radiology",
+      "code_type": "CPT",
+      "billing_codes": ["72148"],
+      "consumer_label": "MRI of the lower back, no contrast dye",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_32",
+      "category": "radiology",
+      "code_type": "CPT",
+      "billing_codes": ["72193"],
+      "consumer_label": "CT scan of the pelvis, with contrast dye",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_33",
+      "category": "radiology",
+      "code_type": "CPT",
+      "billing_codes": ["73721"],
+      "consumer_label": "MRI of a leg joint such as the knee, no contrast dye",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_34",
+      "category": "radiology",
+      "code_type": "CPT",
+      "billing_codes": ["74177"],
+      "consumer_label": "CT scan of the belly and pelvis, with contrast dye",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_35",
+      "category": "radiology",
+      "code_type": "CPT",
+      "billing_codes": ["76700"],
+      "consumer_label": "Full ultrasound of the belly",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_36",
+      "category": "radiology",
+      "code_type": "CPT",
+      "billing_codes": ["76805"],
+      "consumer_label": "Pregnancy ultrasound after the first trimester",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_37",
+      "category": "radiology",
+      "code_type": "CPT",
+      "billing_codes": ["76830"],
+      "consumer_label": "Internal (transvaginal) pelvic ultrasound",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_38",
+      "category": "radiology",
+      "code_type": "CPT",
+      "billing_codes": ["77065"],
+      "consumer_label": "Diagnostic mammogram, one breast",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_39",
+      "category": "radiology",
+      "code_type": "CPT",
+      "billing_codes": ["77066"],
+      "consumer_label": "Diagnostic mammogram, both breasts",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_40",
+      "category": "radiology",
+      "code_type": "CPT",
+      "billing_codes": ["77067"],
+      "consumer_label": "Screening mammogram, both breasts",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_41",
+      "category": "medicine_and_surgery",
+      "code_type": "MS-DRG",
+      "billing_codes": ["216"],
+      "consumer_label": "Heart valve or other major chest surgery with a heart catheter test, with major complications",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_42",
+      "category": "medicine_and_surgery",
+      "code_type": "MS-DRG",
+      "billing_codes": ["460"],
+      "consumer_label": "Back (non-neck) spinal fusion hospital stay, without major complications",
+      "code_status": "retired_fy2025"
+    },
+    {
+      "service_id": "cms70_43",
+      "category": "medicine_and_surgery",
+      "code_type": "MS-DRG",
+      "billing_codes": ["470"],
+      "consumer_label": "Hip or knee replacement hospital stay, without major complications",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_44",
+      "category": "medicine_and_surgery",
+      "code_type": "MS-DRG",
+      "billing_codes": ["473"],
+      "consumer_label": "Neck spinal fusion hospital stay, without complications",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_45",
+      "category": "medicine_and_surgery",
+      "code_type": "MS-DRG",
+      "billing_codes": ["743"],
+      "consumer_label": "Non-cancer surgery on the uterus or ovaries, without complications",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_46",
+      "category": "medicine_and_surgery",
+      "code_type": "CPT",
+      "billing_codes": ["19120"],
+      "consumer_label": "Removal of a breast lump",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_47",
+      "category": "medicine_and_surgery",
+      "code_type": "CPT",
+      "billing_codes": ["29826"],
+      "consumer_label": "Shoulder scope surgery to make more room for the tendons",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_48",
+      "category": "medicine_and_surgery",
+      "code_type": "CPT",
+      "billing_codes": ["29881"],
+      "consumer_label": "Knee scope surgery to trim torn cartilage (meniscus)",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_49",
+      "category": "medicine_and_surgery",
+      "code_type": "CPT",
+      "billing_codes": ["42820"],
+      "consumer_label": "Tonsil and adenoid removal, child under 12",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_50",
+      "category": "medicine_and_surgery",
+      "code_type": "CPT",
+      "billing_codes": ["43235"],
+      "consumer_label": "Upper digestive tract scope (exam only)",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_51",
+      "category": "medicine_and_surgery",
+      "code_type": "CPT",
+      "billing_codes": ["43239"],
+      "consumer_label": "Upper digestive tract scope with tissue sample",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_52",
+      "category": "medicine_and_surgery",
+      "code_type": "CPT",
+      "billing_codes": ["45378"],
+      "consumer_label": "Colonoscopy (exam only)",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_53",
+      "category": "medicine_and_surgery",
+      "code_type": "CPT",
+      "billing_codes": ["45380"],
+      "consumer_label": "Colonoscopy with tissue sample",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_54",
+      "category": "medicine_and_surgery",
+      "code_type": "CPT",
+      "billing_codes": ["45385"],
+      "consumer_label": "Colonoscopy with polyp removal",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_55",
+      "category": "medicine_and_surgery",
+      "code_type": "CPT",
+      "billing_codes": ["45391"],
+      "consumer_label": "Colonoscopy with ultrasound imaging",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_56",
+      "category": "medicine_and_surgery",
+      "code_type": "CPT",
+      "billing_codes": ["47562"],
+      "consumer_label": "Gallbladder removal through small incisions (laparoscopic)",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_57",
+      "category": "medicine_and_surgery",
+      "code_type": "CPT",
+      "billing_codes": ["49505"],
+      "consumer_label": "Groin (inguinal) hernia repair, age 5 or older",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_58",
+      "category": "medicine_and_surgery",
+      "code_type": "CPT",
+      "billing_codes": ["55700"],
+      "consumer_label": "Prostate biopsy",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_59",
+      "category": "medicine_and_surgery",
+      "code_type": "CPT",
+      "billing_codes": ["55866"],
+      "consumer_label": "Prostate removal through small incisions (laparoscopic or robotic)",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_60",
+      "category": "medicine_and_surgery",
+      "code_type": "CPT",
+      "billing_codes": ["59400"],
+      "consumer_label": "Vaginal birth, including care before and after delivery",
+      "code_status": "scheduled_deletion_2027"
+    },
+    {
+      "service_id": "cms70_61",
+      "category": "medicine_and_surgery",
+      "code_type": "CPT",
+      "billing_codes": ["59510"],
+      "consumer_label": "C-section birth, including care before and after delivery",
+      "code_status": "scheduled_deletion_2027"
+    },
+    {
+      "service_id": "cms70_62",
+      "category": "medicine_and_surgery",
+      "code_type": "CPT",
+      "billing_codes": ["59610"],
+      "consumer_label": "Vaginal birth after a past C-section, including care before and after delivery",
+      "code_status": "scheduled_deletion_2027"
+    },
+    {
+      "service_id": "cms70_63",
+      "category": "medicine_and_surgery",
+      "code_type": "CPT",
+      "billing_codes": ["62322", "62323"],
+      "consumer_label": "Lower-back epidural steroid injection",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_64",
+      "category": "medicine_and_surgery",
+      "code_type": "CPT",
+      "billing_codes": ["64483"],
+      "consumer_label": "Image-guided nerve-root steroid injection in the lower back",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_65",
+      "category": "medicine_and_surgery",
+      "code_type": "CPT",
+      "billing_codes": ["66821"],
+      "consumer_label": "Laser treatment for cloudy vision after cataract surgery",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_66",
+      "category": "medicine_and_surgery",
+      "code_type": "CPT",
+      "billing_codes": ["66984"],
+      "consumer_label": "Cataract removal with lens implant",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_67",
+      "category": "medicine_and_surgery",
+      "code_type": "CPT",
+      "billing_codes": ["93000"],
+      "consumer_label": "Heart rhythm test (EKG) with doctor's reading",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_68",
+      "category": "medicine_and_surgery",
+      "code_type": "CPT",
+      "billing_codes": ["93452"],
+      "consumer_label": "Heart catheter test of the left side of the heart",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_69",
+      "category": "medicine_and_surgery",
+      "code_type": "CPT",
+      "billing_codes": ["95810"],
+      "consumer_label": "Overnight sleep study in a sleep lab",
+      "code_status": "active"
+    },
+    {
+      "service_id": "cms70_70",
+      "category": "medicine_and_surgery",
+      "code_type": "CPT",
+      "billing_codes": ["97110"],
+      "consumer_label": "Physical therapy exercises (per 15 minutes)",
+      "code_status": "active"
+    }
+  ]
+}

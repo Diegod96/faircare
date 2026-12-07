@@ -1,0 +1,313 @@
+import {
+  type AmountBasis,
+  AmountBasisSchema,
+  BillingClassSchema,
+  SettingSchema,
+} from "../shared/ingest-schemas.js";
+import type { CatalogResult, QualityMeasure, RelaxableField } from "../shared/schemas.js";
+import type { CompareParams } from "./api.js";
+
+export type Procedure = CatalogResult["procedures"][number];
+export type Payer = CatalogResult["payers"][number];
+
+const usdFormat = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
+const usdCompact = new Intl.NumberFormat("en-US", {
+  style: "currency",
+  currency: "USD",
+  notation: "compact",
+  maximumFractionDigits: 1,
+});
+
+export const formatUsd = (n: number | null | undefined) =>
+  n === null || n === undefined ? "N/A" : usdFormat.format(n);
+export const formatUsdCompact = (n: number) => usdCompact.format(n);
+
+const ordinal = (n: number) => {
+  const s = ["th", "st", "nd", "rd"];
+  const v = n % 100;
+  return `${n}${s[(v - 20) % 10] ?? s[v] ?? s[0]}`;
+};
+
+/** 0 = cheapest file in the cohort. N/A without a rank or with fewer than two price files. */
+export function formatPercentileRank(rank: number | null, priceCohortN: number): string {
+  if (rank === null || priceCohortN < 2) return "N/A";
+  const pct = Math.round(rank * 100);
+  return pct === 0 ? "0th percentile (lowest)" : `${ordinal(pct)} percentile`;
+}
+
+const humanize = (s: string) =>
+  s
+    .replace(/[_-]+/g, " ")
+    .trim()
+    .replace(/\b\w/g, (c) => c.toUpperCase());
+
+const AMOUNT_BASIS_LABEL: Record<AmountBasis, string> = {
+  negotiated_dollar: "Negotiated rate",
+  v3_allowed_median: "Median allowed amount",
+  v2_estimated_amount: "Estimated allowed amount",
+  discounted_cash: "Discounted cash price",
+  gross_charge: "Gross charge (list price)",
+  deidentified_min: "Lowest negotiated rate (any payer)",
+  deidentified_max: "Highest negotiated rate (any payer)",
+};
+export const formatAmountBasis = (b: string) => AMOUNT_BASIS_LABEL[b as AmountBasis] ?? humanize(b);
+
+const LOB_LABEL: Record<string, string> = {
+  commercial: "Commercial",
+  medicare_advantage: "Medicare Advantage",
+  medicaid: "Medicaid",
+  medicaid_managed_care: "Medicaid",
+  exchange: "Marketplace",
+  self_pay: "Self-pay",
+  other: "Other",
+};
+export const formatLob = (lob: string) => LOB_LABEL[lob] ?? humanize(lob);
+
+export function formatPayer(payerCanonical: string, lineOfBusiness?: string): string {
+  if (payerCanonical === "self_pay") return "Self-Pay / Uninsured";
+  if (payerCanonical === "hospital_standard") return "Hospital standard charges";
+  const name = humanize(payerCanonical);
+  return lineOfBusiness ? `${name} (${formatLob(lineOfBusiness)})` : name;
+}
+
+const SETTING_LABEL: Record<string, string> = {
+  inpatient: "Inpatient",
+  outpatient: "Outpatient",
+  both: "Inpatient or outpatient",
+};
+export const formatSetting = (s: string) => SETTING_LABEL[s] ?? humanize(s);
+
+const BILLING_CLASS_LABEL: Record<string, string> = {
+  facility: "Facility (hospital) fee",
+  professional: "Professional (clinician) fee",
+  both: "Facility + professional",
+  unknown: "Not stated",
+};
+export const formatBillingClass = (c: string) => BILLING_CLASS_LABEL[c] ?? humanize(c);
+
+const RELAXABLE_LABEL: Record<RelaxableField, string> = {
+  setting: "Care setting",
+  billing_class: "Billing class",
+  methodology: "Rate methodology",
+  modifiers: "Billing modifiers",
+  drug_unit: "Drug unit",
+  drug_type: "Drug unit type",
+  code_set_signature: "Code bundle",
+};
+export const formatRelaxableField = (f: string) =>
+  RELAXABLE_LABEL[f as RelaxableField] ?? humanize(f);
+
+export const formatMethodology = (m: string | null) => (m === null ? "Not specified" : humanize(m));
+
+/** Server badges look like `methodology: case rate (requested fee schedule)`. */
+export function formatRelaxedBadge(badge: string): string {
+  const m = /^(\w+): (.*) \(requested (.*)\)$/.exec(badge);
+  if (!m) return badge;
+  const [, dim = "", value = "", requested = ""] = m;
+  const show = (v: string) => (v === "null" ? "not specified" : v);
+  return `${formatRelaxableField(dim)}: ${show(value)} (you asked for ${show(requested)})`;
+}
+
+export function formatQualityScore(q: QualityMeasure | null): string {
+  if (!q || q.score_numeric === null) return "Not rated";
+  const s = q.score_raw ?? String(q.score_numeric);
+  switch (q.score_unit) {
+    case "stars_1_to_5":
+      return `${s} of 5 stars`;
+    case "percent":
+      return `${s}%`;
+    case "rate_per_1000":
+      return `${s} per 1,000`;
+    case "linear_mean_0_100":
+      return `${s} of 100`;
+    default:
+      return `${s} (ratio)`;
+  }
+}
+
+export const formatDirection = (q: Pick<QualityMeasure, "direction">) =>
+  q.direction === "lower_is_better" ? "lower is better" : "higher is better";
+
+export const formatReportingPeriod = (p: string) => p.replace("/", " to ");
+
+export function compareContextLabel(p: CompareParams): string {
+  return [
+    `${p.code_type} ${p.billing_code}`,
+    formatPayer(p.payer_canonical, p.line_of_business),
+    formatAmountBasis(p.amount_basis),
+    formatSetting(p.setting),
+    formatBillingClass(p.billing_class),
+  ].join(" · ");
+}
+
+// ---- Deriving and syncing valid Strict-tier parameters from the catalog ----
+
+/** Bases published by the hospital itself (not per payer), with their canonical payer. */
+const HOSPITAL_BASIS_PAYER: Partial<Record<AmountBasis, string>> = {
+  discounted_cash: "self_pay",
+  gross_charge: "hospital_standard",
+  deidentified_min: "hospital_standard",
+  deidentified_max: "hospital_standard",
+};
+const isPayerSpecificBasis = (b: string) => !(b in HOSPITAL_BASIS_PAYER);
+const isPlanPayer = (p: Payer) =>
+  p.payer_canonical !== "self_pay" && p.payer_canonical !== "hospital_standard";
+
+const pick = <T>(list: readonly T[], ...preferred: (T | null | undefined)[]): T | undefined =>
+  preferred.find((v): v is T => v !== null && v !== undefined && list.includes(v)) ?? list[0];
+
+const FEE_SCHEDULE = ["fee schedule", "fee_schedule"];
+
+function pickMethodology(basis: string, proc: Procedure | undefined, prev?: string | null) {
+  if (!isPayerSpecificBasis(basis)) return null;
+  const methods = (proc?.available_methodologies ?? []).filter((m): m is string => m !== null);
+  return pick(methods, prev, ...FEE_SCHEDULE) ?? null;
+}
+
+function payerForBasis(basis: string, payers: readonly Payer[], prev?: Payer): Payer | undefined {
+  const canonical = HOSPITAL_BASIS_PAYER[basis as AmountBasis];
+  if (canonical) return payers.find((p) => p.payer_canonical === canonical);
+  if (prev && isPlanPayer(prev)) return prev;
+  const plans = payers.filter(isPlanPayer);
+  return plans.find((p) => p.line_of_business === "commercial") ?? plans[0];
+}
+
+function pickMeasure(catalog: CatalogResult) {
+  const best = Math.max(...catalog.measures.map((m) => m.rated_distinct_mrf_count));
+  const top = catalog.measures.filter((m) => m.rated_distinct_mrf_count === best);
+  return (
+    top.find((m) => m.measure_id === "PSI_90") ??
+    top.find((m) => m.measure_id === "COMP_HIP_KNEE") ??
+    top[0]
+  );
+}
+
+const asEnum = <T extends string>(values: readonly string[], allowed: readonly T[]) =>
+  values.filter((v): v is T => (allowed as readonly string[]).includes(v));
+
+/** First CMS-70 procedure with the most price files, else the catalog's first procedure. */
+export function pickInitialProcedure(catalog: CatalogResult): Procedure | undefined {
+  const cms70 = catalog.procedures.filter((p) => p.is_cms70);
+  if (cms70.length === 0) return catalog.procedures[0];
+  return cms70.reduce((best, p) => (p.available_mrf_count > best.available_mrf_count ? p : best));
+}
+
+function paramsFor(
+  proc: Procedure,
+  catalog: Pick<CatalogResult, "payers" | "measures">,
+  prev: CompareParams | null,
+): CompareParams | null {
+  const settings = asEnum(proc.available_settings, SettingSchema.options);
+  const classes = asEnum(proc.available_billing_classes, BillingClassSchema.options);
+  const bases = asEnum(proc.available_amount_bases, AmountBasisSchema.options);
+  const hasCommercialPayer = catalog.payers.some(
+    (p) => isPlanPayer(p) && p.line_of_business === "commercial",
+  );
+  const prevPayer = catalog.payers.find(
+    (p) =>
+      p.payer_canonical === prev?.payer_canonical && p.line_of_business === prev?.line_of_business,
+  );
+  const basis = pick(
+    bases,
+    prev?.amount_basis,
+    hasCommercialPayer ? "negotiated_dollar" : null,
+    "discounted_cash",
+  );
+  if (!basis) return null;
+  const payer = payerForBasis(basis, catalog.payers, prevPayer) ?? catalog.payers[0];
+  const measure =
+    catalog.measures.find(
+      (m) => m.measure_id === prev?.measure_id && m.reporting_period === prev?.reporting_period,
+    ) ?? pickMeasure(catalog as CatalogResult);
+  if (!payer || !measure) return null;
+  return {
+    code_type: proc.code_type,
+    billing_code: proc.billing_code,
+    setting: pick(settings, prev?.setting, "outpatient") ?? "outpatient",
+    billing_class: pick(classes, prev?.billing_class, "facility") ?? "facility",
+    amount_basis: basis,
+    methodology: pickMethodology(basis, proc, prev?.methodology),
+    modifiers: null,
+    drug_unit: null,
+    drug_type: null,
+    payer_canonical: payer.payer_canonical,
+    line_of_business: payer.line_of_business,
+    measure_id: measure.measure_id,
+    reporting_period: measure.reporting_period,
+    tier: "strict",
+    relaxed_dimensions: [],
+  };
+}
+
+/** A valid Strict-tier starting query for any snapshot (synthetic demo or live). */
+export function deriveInitialParams(catalog: CatalogResult): CompareParams | null {
+  const proc = pickInitialProcedure(catalog);
+  return proc ? paramsFor(proc, catalog, null) : null;
+}
+
+/** Switch procedure, keeping every prior choice that the new procedure still offers. */
+export function syncParamsForProcedure(
+  prev: CompareParams,
+  proc: Procedure,
+  catalog: Pick<CatalogResult, "payers" | "measures">,
+): CompareParams {
+  const next = paramsFor(proc, catalog, prev);
+  return next ? { ...next, tier: prev.tier, relaxed_dimensions: prev.relaxed_dimensions } : prev;
+}
+
+/** Switch payer; Self-Pay forces discounted cash (methodology null), plans force a plan basis. */
+export function syncParamsForPayer(
+  prev: CompareParams,
+  payer: Payer,
+  proc: Procedure | undefined,
+): CompareParams {
+  const bases = asEnum(proc?.available_amount_bases ?? [], AmountBasisSchema.options);
+  let basis: AmountBasis = prev.amount_basis;
+  if (payer.payer_canonical === "self_pay") basis = "discounted_cash";
+  else if (payer.payer_canonical === "hospital_standard") {
+    if (isPayerSpecificBasis(basis) || basis === "discounted_cash") {
+      basis =
+        pick(
+          bases.filter((b) => HOSPITAL_BASIS_PAYER[b] === "hospital_standard"),
+          "gross_charge",
+        ) ?? "gross_charge";
+    }
+  } else if (!isPayerSpecificBasis(basis)) {
+    basis = pick(bases.filter(isPayerSpecificBasis), "negotiated_dollar") ?? "negotiated_dollar";
+  }
+  return {
+    ...prev,
+    payer_canonical: payer.payer_canonical,
+    line_of_business: payer.line_of_business,
+    amount_basis: basis,
+    methodology: pickMethodology(
+      basis,
+      proc,
+      basis === prev.amount_basis ? prev.methodology : null,
+    ),
+  };
+}
+
+/** Switch amount basis, moving to the payer that publishes that basis. */
+export function syncParamsForAmountBasis(
+  prev: CompareParams,
+  basis: AmountBasis,
+  proc: Procedure | undefined,
+  payers: readonly Payer[],
+): CompareParams {
+  const prevPayer = payers.find(
+    (p) =>
+      p.payer_canonical === prev.payer_canonical && p.line_of_business === prev.line_of_business,
+  );
+  const payer = payerForBasis(basis, payers, prevPayer);
+  return {
+    ...prev,
+    amount_basis: basis,
+    payer_canonical: payer?.payer_canonical ?? prev.payer_canonical,
+    line_of_business: payer?.line_of_business ?? prev.line_of_business,
+    methodology: pickMethodology(basis, proc, prev.methodology),
+  };
+}
+
+export const insuranceModeFor = (p: Pick<CompareParams, "amount_basis" | "payer_canonical">) =>
+  p.amount_basis === "discounted_cash" || p.payer_canonical === "self_pay" ? "self_pay" : "insured";

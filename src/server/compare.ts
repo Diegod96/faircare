@@ -1,0 +1,349 @@
+import type { DuckDBConnection, DuckDBInstance } from "@duckdb/node-api";
+import { PARQUET_TABLE_COLUMNS } from "../shared/ingest-schemas.js";
+import { computeParetoFrontier } from "../shared/pareto.js";
+import {
+  type CompareQueryInput,
+  CompareQuerySchema,
+  type ComparisonResult,
+  ComparisonResultSchema,
+  type FinancialAidExposure,
+  type FinancialAidPolicy,
+  FinancialAidPolicySchema,
+  type HospitalResult,
+  COMPARABILITY_POLICY_V1 as POLICY,
+  parseAllowedPolicyUrl,
+  QualityMeasureSchema,
+  type VerifiedFinancialAidEntry,
+} from "../shared/schemas.js";
+import { sqlString, toSafeNumber, withConnection } from "./db.js";
+import type { Snapshot } from "./manifest.js";
+
+// code_type + billing_code select candidate rows; every other strict field gates eligibility.
+const GATE_FIELDS = POLICY.strict_match_fields.filter(
+  (f) => f !== "code_type" && f !== "billing_code",
+);
+
+/**
+ * One temp view per snapshot table. Columns from the canonical Phase 2 schema that an older
+ * Parquet file lacks are backfilled as typed NULLs, so every query sees the same shape.
+ */
+export async function createSnapshotViews(conn: DuckDBConnection, snapshot: Snapshot) {
+  for (const [table, file] of Object.entries(snapshot.files) as [
+    keyof Snapshot["files"],
+    string,
+  ][]) {
+    const src = `read_parquet(${sqlString(file)})`;
+    const present = new Set(
+      (await rows<{ column_name: string }>(conn, `DESCRIBE SELECT * FROM ${src}`)).map(
+        (c) => c.column_name,
+      ),
+    );
+    const missing = Object.entries(PARQUET_TABLE_COLUMNS[table])
+      .filter(([col]) => !present.has(col))
+      .map(([col, type]) => `, NULL::${type} AS ${col}`)
+      .join("");
+    await conn.run(`CREATE OR REPLACE TEMP VIEW ${table} AS SELECT *${missing} FROM ${src}`);
+  }
+}
+
+// First failing rule wins, so each excluded row carries exactly one reason. NULL never equals a
+// value but does match NULL (IS DISTINCT FROM); low_volume NULL (negotiated_dollar rows) is kept.
+// Sentinel, missing-amount, low-volume and package rules are never relaxable.
+const candidatesSql = (gateFields: readonly string[]) => `
+WITH candidates AS (
+  SELECT r.rate_id, i.mrf_id, r.amount_usd, ${POLICY.relaxable_fields.join(", ")},
+    CASE
+      WHEN r.sentinel_excluded OR r.amount_usd = ${POLICY.sentinel_amount_usd} THEN 'sentinel_amount'
+      WHEN r.amount_usd IS NULL THEN 'missing_amount'
+      WHEN r.low_volume THEN 'low_volume_allowed_amount'
+      WHEN i.is_package THEN 'package_item'
+      ${gateFields.map((f) => `WHEN ${f} IS DISTINCT FROM $${f} THEN '${f}_mismatch'`).join("\n      ")}
+    END AS reason
+  FROM rates r JOIN items i USING (item_id) JOIN item_codes c USING (item_id)
+  WHERE c.code_type = $code_type AND c.billing_code = $billing_code
+)`;
+
+// Aggregate per distinct eligible MRF in exact DECIMAL(18,3) (preserving half-cent medians so exact
+// ties never split on IEEE-754 rounding) and rank BEFORE fanning out to CCNs.
+const pricesSql = (candidates: string) => `${candidates},
+per_mrf AS (
+  SELECT mrf_id,
+    ((quantile_disc(amount_usd, 0.5 ORDER BY amount_usd ASC)::DECIMAL(18,3)
+      + quantile_disc(amount_usd, 0.5 ORDER BY amount_usd DESC)::DECIMAL(18,3)) / 2)::DECIMAL(18,3) AS mrf_median_usd,
+    min(amount_usd) AS mrf_min_usd,
+    max(amount_usd) AS mrf_max_usd,
+    count(*) AS eligible_row_count
+  FROM candidates WHERE reason IS NULL GROUP BY mrf_id
+),
+ranked AS (
+  SELECT *, percent_rank() OVER (ORDER BY mrf_median_usd) AS price_percentile_rank,
+    count(*) OVER () AS price_cohort_n,
+    quantile_cont(mrf_median_usd::DOUBLE, 0.25) OVER () AS cohort_p25,
+    quantile_cont(mrf_median_usd::DOUBLE, 0.50) OVER () AS cohort_p50,
+    quantile_cont(mrf_median_usd::DOUBLE, 0.75) OVER () AS cohort_p75
+  FROM per_mrf
+),
+ccns AS (
+  SELECT mrf_id, ccn, list(DISTINCT campus_name ORDER BY campus_name) AS campus_names
+  FROM mrf_to_ccn GROUP BY mrf_id, ccn
+)
+SELECT ranked.mrf_id,
+  ranked.mrf_median_usd::DOUBLE AS mrf_median_usd,
+  ranked.mrf_min_usd::DOUBLE AS mrf_min_usd,
+  ranked.mrf_max_usd::DOUBLE AS mrf_max_usd,
+  ranked.eligible_row_count,
+  ranked.price_percentile_rank,
+  ranked.price_cohort_n,
+  ranked.cohort_p25,
+  ranked.cohort_p50,
+  ranked.cohort_p75,
+  ccns.ccn, ccns.campus_names, h.hospital_name, h.health_system, h.lat, h.lon,
+  count(ccns.ccn) OVER (PARTITION BY ranked.mrf_id) > 1 AS shared_mrf_sibling
+FROM ranked LEFT JOIN ccns USING (mrf_id) LEFT JOIN hospitals h USING (ccn)
+ORDER BY ranked.mrf_median_usd, ccns.ccn`;
+
+const excludedSql = (candidates: string) => `${candidates}
+SELECT rate_id, mrf_id, amount_usd::DOUBLE AS amount_usd, reason FROM candidates WHERE reason IS NOT NULL ORDER BY rate_id`;
+
+// Every distinct value an eligible row carries for a relaxed dimension that differs from the request.
+const badgesSql = (candidates: string, dims: readonly string[]) => `${candidates}
+${dims
+  .map(
+    (d) =>
+      `SELECT DISTINCT mrf_id, '${d}' AS dim, ${d}::VARCHAR AS value FROM candidates WHERE reason IS NULL AND ${d} IS DISTINCT FROM $${d}`,
+  )
+  .join("\nUNION ALL\n")}`;
+
+type PriceRow = {
+  mrf_id: string;
+  mrf_median_usd: number;
+  mrf_min_usd: number;
+  mrf_max_usd: number;
+  eligible_row_count: bigint;
+  price_percentile_rank: number;
+  price_cohort_n: bigint;
+  cohort_p25: number;
+  cohort_p50: number;
+  cohort_p75: number;
+  ccn: string | null;
+  campus_names: string[] | null;
+  hospital_name: string | null;
+  health_system: string | null;
+  lat: number | null;
+  lon: number | null;
+  shared_mrf_sibling: boolean;
+};
+
+const coord = (v: number | null, limit: number) =>
+  typeof v === "number" && Number.isFinite(v) && Math.abs(v) <= limit ? v : null;
+
+/** Exposes rooftop coordinates only as a complete, in-range pair; otherwise both are null. */
+function coordinates(p: Pick<PriceRow, "lat" | "lon">) {
+  const latitude = coord(p.lat, 90);
+  const longitude = coord(p.lon, 180);
+  return latitude === null || longitude === null
+    ? { latitude: null, longitude: null }
+    : { latitude, longitude };
+}
+
+/** Runs `sql` binding only the named parameters it references (DuckDB rejects unused ones). */
+export async function rows<T>(
+  conn: DuckDBConnection,
+  sql: string,
+  params: Record<string, string | number | boolean | null> = {},
+): Promise<T[]> {
+  const used = new Set([...sql.matchAll(/\$(\w+)/g)].map((m) => m[1]));
+  const bound = Object.fromEntries(Object.entries(params).filter(([k]) => used.has(k)));
+  return (await conn.runAndReadAll(sql, bound)).getRowObjectsJS() as T[];
+}
+
+export async function runComparison(
+  db: DuckDBInstance,
+  snapshot: Snapshot,
+  queryInput: CompareQueryInput,
+  verifiedFinancialAid: readonly VerifiedFinancialAidEntry[],
+  allowedPolicyHosts: readonly string[],
+  allowedHostsByCcn?: ReadonlyMap<string, readonly string[]>,
+): Promise<ComparisonResult> {
+  const query = CompareQuerySchema.parse(queryInput);
+  const relaxedDims = query.tier === "relaxed" ? [...new Set(query.relaxed_dimensions)] : [];
+  const relaxed = new Set<string>(relaxedDims);
+  const candidates = candidatesSql(GATE_FIELDS.filter((f) => !relaxed.has(f)));
+  const params = {
+    code_type: query.code_type,
+    billing_code: query.billing_code,
+    code_set_signature: `${query.code_type}:${query.billing_code}`,
+    setting: query.setting,
+    billing_class: query.billing_class,
+    amount_basis: query.amount_basis,
+    methodology: query.methodology,
+    modifiers: query.modifiers,
+    drug_unit: query.drug_unit,
+    drug_type: query.drug_type,
+    payer_canonical: query.payer_canonical,
+    line_of_business: query.line_of_business,
+  };
+
+  const [prices, excluded, badges, quality, aidInputs] = await withConnection(db, async (conn) => {
+    await createSnapshotViews(conn, snapshot);
+    return [
+      await rows<PriceRow>(conn, pricesSql(candidates), params),
+      await rows<ComparisonResult["excluded_rows"][number]>(conn, excludedSql(candidates), params),
+      relaxedDims.length
+        ? await rows<{ mrf_id: string; dim: string; value: string | null }>(
+            conn,
+            badgesSql(candidates, relaxedDims),
+            params,
+          )
+        : [],
+      await rows<unknown>(
+        conn,
+        "SELECT * FROM quality_measures WHERE measure_id = $measure_id AND reporting_period = $reporting_period",
+        { measure_id: query.measure_id, reporting_period: query.reporting_period },
+      ),
+      await loadFinancialAidInputs(conn),
+    ] as const;
+  });
+
+  const badgesByMrf = new Map<string, string[]>();
+  for (const b of badges) {
+    const requested = params[b.dim as keyof typeof params];
+    const list = badgesByMrf.get(b.mrf_id) ?? [];
+    list.push(`${b.dim}: ${b.value ?? "null"} (requested ${requested ?? "null"})`);
+    badgesByMrf.set(b.mrf_id, list);
+  }
+  const qualityByCcn = new Map(
+    quality.map((r) => QualityMeasureSchema.parse(r)).map((q) => [q.facility_id, q]),
+  );
+  const resolveAid = createFinancialAidResolver(
+    aidInputs,
+    verifiedFinancialAid,
+    allowedPolicyHosts,
+    allowedHostsByCcn,
+  );
+
+  const cohortN = prices[0] ? toSafeNumber(prices[0].price_cohort_n) : 0;
+  const all: HospitalResult[] = prices.flatMap((p) =>
+    p.ccn === null
+      ? []
+      : [
+          {
+            ccn: p.ccn,
+            hospital_name: p.hospital_name ?? p.ccn,
+            health_system: p.health_system,
+            mrf_id: p.mrf_id,
+            campus_names: p.campus_names ?? [],
+            shared_mrf_sibling: p.shared_mrf_sibling,
+            mrf_median_usd: p.mrf_median_usd,
+            mrf_min_usd: p.mrf_min_usd,
+            mrf_max_usd: p.mrf_max_usd,
+            eligible_row_count: toSafeNumber(p.eligible_row_count),
+            price_percentile_rank:
+              cohortN >= POLICY.min_cohort_for_percentile ? p.price_percentile_rank : null,
+            quality: qualityByCcn.get(p.ccn) ?? null,
+            pareto_nondominated: null,
+            quality_note: null,
+            financial_aid: resolveAid(p.ccn, [p.mrf_id]),
+            relaxed_badges: [...(badgesByMrf.get(p.mrf_id) ?? [])].sort(),
+            ...coordinates(p),
+          },
+        ],
+  );
+  const rated = all.filter((h) => h.quality?.score_numeric != null);
+  computeParetoFrontier(rated);
+
+  return ComparisonResultSchema.parse({
+    snapshot_id: snapshot.snapshot_id,
+    is_synthetic_demo: snapshot.is_synthetic_demo,
+    policy_version: POLICY.version,
+    policy_tier: query.tier,
+    relaxed_dimensions: relaxedDims,
+    price_cohort_n: cohortN,
+    rated_ccn_count: new Set(rated.map((h) => h.ccn)).size,
+    rated_distinct_mrf_count: new Set(rated.map((h) => h.mrf_id)).size,
+    cohort_p25: prices[0]?.cohort_p25 ?? null,
+    cohort_p50: prices[0]?.cohort_p50 ?? null,
+    cohort_p75: prices[0]?.cohort_p75 ?? null,
+    quality_distinguishable: rated.every((h) => h.quality_note === null),
+    hospitals: rated,
+    unrated_hospitals: all.filter((h) => !rated.includes(h)),
+    excluded_rows: excluded,
+  });
+}
+
+export type FinancialAidInputs = {
+  policies: unknown[];
+  mrfPolicyUrls: { mrf_id: string; financial_aid_policy_url: string | null }[];
+};
+
+/** Reads raw financial-aid rows and MRF-declared policy URLs from the snapshot views. */
+export async function loadFinancialAidInputs(conn: DuckDBConnection): Promise<FinancialAidInputs> {
+  return {
+    policies: await rows<unknown>(
+      conn,
+      "SELECT * FROM financial_aid_policies ORDER BY ccn, page_number NULLS LAST",
+    ),
+    mrfPolicyUrls: await rows(
+      conn,
+      "SELECT mrf_id, financial_aid_policy_url FROM mrf_sources WHERE financial_aid_policy_url IS NOT NULL ORDER BY mrf_id",
+    ),
+  };
+}
+
+const aidKey = (v: { ccn: string; pdf_sha256: string; page_number: number }) =>
+  JSON.stringify([v.ccn, v.pdf_sha256, v.page_number]);
+
+/**
+ * Builds the single financial-aid exposure gate shared by /api/compare and /api/provenance.
+ * Disallowed host -> null (render no link). Allowed but not human-verified for this exact
+ * (ccn, pdf_sha256, page_number) -> link only. Verified -> link + verified excerpt/FPL fields.
+ * "html_link" rows (no PDF hash/page) are never verified: link only. Per CCN a verified PDF row
+ * wins over an unverified PDF row, which wins over an html_link row.
+ * A CCN with no policy row falls back to its MRF's declared policy URL as a link only.
+ * When `allowedHostsByCcn` has an entry for a CCN, ONLY those hosts are allowed for it.
+ * OCR draft fields are never exposed.
+ */
+export function createFinancialAidResolver(
+  inputs: FinancialAidInputs,
+  verifiedFinancialAid: readonly VerifiedFinancialAidEntry[],
+  allowedPolicyHosts: readonly string[],
+  allowedHostsByCcn?: ReadonlyMap<string, readonly string[]>,
+): (ccn: string, mrfIds: readonly string[]) => FinancialAidExposure | null {
+  const verified = new Map(verifiedFinancialAid.map((v) => [aidKey(v), v]));
+  const verifiedFor = (row: FinancialAidPolicy) =>
+    row.doc_type === "html_link" || row.pdf_sha256 === null || row.page_number === null
+      ? undefined
+      : verified.get(aidKey({ ...row, pdf_sha256: row.pdf_sha256, page_number: row.page_number }));
+  const rank = (row: FinancialAidPolicy) =>
+    row.doc_type === "html_link" ? 0 : verifiedFor(row) ? 2 : 1;
+  const byCcn = new Map<string, FinancialAidPolicy>();
+  for (const raw of inputs.policies) {
+    const parsed = FinancialAidPolicySchema.safeParse(raw);
+    if (!parsed.success) continue;
+    const row = parsed.data;
+    const prev = byCcn.get(row.ccn);
+    if (!prev || rank(row) > rank(prev)) byCcn.set(row.ccn, row);
+  }
+  const mrfUrls = new Map(inputs.mrfPolicyUrls.map((m) => [m.mrf_id, m.financial_aid_policy_url]));
+  const allowed = (ccn: string, policyUrl: string) =>
+    parseAllowedPolicyUrl(policyUrl, allowedHostsByCcn?.get(ccn) ?? allowedPolicyHosts) !== null;
+
+  return (ccn, mrfIds) => {
+    const row = byCcn.get(ccn);
+    if (!row) {
+      const fallback = mrfIds.map((id) => mrfUrls.get(id)).find((u) => u && allowed(ccn, u));
+      return fallback ? { status: "unverified_draft", policy_url: fallback } : null;
+    }
+    if (!allowed(ccn, row.policy_url)) return null;
+    const v = verifiedFor(row);
+    if (!v) return { status: "unverified_draft", policy_url: row.policy_url };
+    return {
+      status: "verified",
+      policy_url: row.policy_url,
+      page_number: v.page_number,
+      verified_excerpt: v.verified_excerpt,
+      fpl_free_care_max_pct: v.fpl_free_care_max_pct,
+      fpl_discount_max_pct: v.fpl_discount_max_pct,
+    };
+  };
+}

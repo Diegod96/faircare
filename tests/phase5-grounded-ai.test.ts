@@ -1,0 +1,774 @@
+// Phase 5: grounded AI. 100% offline: real ChatAnthropic / ChatOpenAI adapters over mocked fetch
+// transports, the in-process Hono app over the synthetic worked fixture, and static React renders.
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { DuckDBInstance } from "@duckdb/node-api";
+import { ChatAnthropic } from "@langchain/anthropic";
+import { ChatOpenAI } from "@langchain/openai";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { createElement, type ReactElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import {
+  type ChatModelFactory,
+  defaultChatModelFactory,
+  type EnabledAiConfig,
+  getAiStatus,
+  isNonRetryableAiError,
+  readAiConfig,
+} from "../src/server/ai-config.js";
+import { createApp, loadFinancialAidConfig } from "../src/server/app.js";
+import { createDb } from "../src/server/db.js";
+import { TRACING_VARS } from "../src/server/env-guard.js";
+import { loadManifest } from "../src/server/manifest.js";
+import { matchPayer } from "../src/server/query-interpret.js";
+import { buildBriefClaims, hydrateClaimClosure } from "../src/shared/brief-claims.js";
+import type {
+  AiStatus,
+  BriefResponse,
+  CatalogResult,
+  ComparisonResult,
+  QueryInterpretResponse,
+} from "../src/shared/schemas.js";
+import {
+  ApiError,
+  briefQueryKey,
+  type CompareParams,
+  SNAPSHOT_UPDATED_MESSAGE,
+} from "../src/web/api.js";
+import { BriefAndScripts } from "../src/web/components/BriefAndScripts.js";
+import {
+  InterpretConfirmationPanel,
+  SearchControls,
+} from "../src/web/components/SearchControls.js";
+import { deriveInitialParams } from "../src/web/format.js";
+import { buildWorkedFixture, CPT_00100_QUERY } from "./fixtures/worked-comparison/build-fixture.js";
+
+const SNAP = "synthetic-worked-v1";
+const ANTHROPIC_ENV = { FAIRCARE_AI_MODEL: "anthropic:claude-haiku-5-5" };
+const OPENAI_ENV = { FAIRCARE_AI_MODEL: "openai:gpt-5-mini" };
+const INTERNALS = /Fiber|AsyncResult|TaggedError|claim:/;
+const noop = () => {};
+
+// ---------------------------------------------------------------------------------------------
+// Mock transports: replies are shaped like each vendor's real API and served in order.
+// ---------------------------------------------------------------------------------------------
+
+type Reply = { status: number; body: unknown } | "hang";
+
+function scriptedFetch(replies: Reply[]) {
+  let i = 0;
+  return vi.fn((_url: string | URL | Request, init?: RequestInit) => {
+    const r = replies[Math.min(i++, replies.length - 1)] as Reply;
+    if (r === "hang") {
+      return new Promise<Response>((_, reject) =>
+        init?.signal?.addEventListener("abort", () => reject(init.signal?.reason)),
+      );
+    }
+    return Promise.resolve(
+      new Response(JSON.stringify(r.body), {
+        status: r.status,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+  });
+}
+
+const errorReply = (status: number): Reply => ({
+  status,
+  body: { type: "error", error: { type: "api_error", message: `status ${status}` } },
+});
+
+const providers = [
+  {
+    name: "anthropic",
+    env: ANTHROPIC_ENV,
+    label: "Anthropic (claude-haiku-5-5)",
+    host: "api.anthropic.com",
+    make: (fetch: typeof globalThis.fetch) =>
+      new ChatAnthropic({
+        model: "claude-haiku-5-5",
+        apiKey: "test-key",
+        maxRetries: 0,
+        clientOptions: { fetch },
+      }),
+    ok: (tool: string, output: unknown): Reply => ({
+      status: 200,
+      body: {
+        id: "msg_test",
+        type: "message",
+        role: "assistant",
+        model: "claude-haiku-5-5",
+        content:
+          typeof output === "string"
+            ? [{ type: "text", text: output }]
+            : [{ type: "tool_use", id: "toolu_test", name: tool, input: output }],
+        stop_reason: typeof output === "string" ? "end_turn" : "tool_use",
+        usage: { input_tokens: 1, output_tokens: 1 },
+      },
+    }),
+  },
+  {
+    name: "openai",
+    env: OPENAI_ENV,
+    label: "OpenAI (gpt-5-mini)",
+    host: "api.openai.com",
+    make: (fetch: typeof globalThis.fetch) =>
+      new ChatOpenAI({
+        model: "gpt-5-mini",
+        apiKey: "test-key",
+        maxRetries: 0,
+        useResponsesApi: false,
+        configuration: { fetch },
+      }),
+    ok: (_tool: string, output: unknown): Reply => ({
+      status: 200,
+      body: {
+        id: "chatcmpl-test",
+        object: "chat.completion",
+        created: 0,
+        model: "gpt-5-mini",
+        choices: [
+          {
+            index: 0,
+            message: {
+              role: "assistant",
+              content: typeof output === "string" ? output : JSON.stringify(output),
+            },
+            finish_reason: "stop",
+          },
+        ],
+        usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+      },
+    }),
+  },
+];
+const [anthropic] = providers as [(typeof providers)[number], ...typeof providers];
+
+/** Factory spy that hands back a real adapter wired to `fetch`. */
+const factoryFor = (
+  make: (f: typeof globalThis.fetch) => unknown,
+  fetch: typeof globalThis.fetch,
+) => vi.fn<ChatModelFactory>(() => make(fetch) as ReturnType<ChatModelFactory>);
+
+// ---------------------------------------------------------------------------------------------
+// In-process app over the worked fixture
+// ---------------------------------------------------------------------------------------------
+
+let dir: string;
+let db: DuckDBInstance;
+let baseline: BriefResponse;
+let comparison: ComparisonResult;
+let catalog: CatalogResult;
+
+const makeApp = (ai: Parameters<typeof createApp>[0]["ai"]) =>
+  createApp({
+    db,
+    snapshot: loadManifest(dir),
+    financialAid: loadFinancialAidConfig(
+      new URL("../config/financial-aid-verified.json", import.meta.url),
+    ),
+    ai,
+  });
+
+const post = (app: ReturnType<typeof createApp>, path: string, body: unknown) =>
+  app.request(path, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: typeof body === "string" ? body : JSON.stringify(body),
+  });
+
+const briefBody = (insurance_mode: "insured" | "self_pay" = "insured", snapshot_id = SNAP) => ({
+  snapshot_id,
+  comparison_params: CPT_00100_QUERY,
+  insurance_mode,
+});
+
+async function brief(ai: Parameters<typeof makeApp>[0], body = briefBody()) {
+  const res = await post(makeApp(ai), "/api/brief", body);
+  expect(res.status).toBe(200);
+  return (await res.json()) as BriefResponse;
+}
+
+async function interpret(ai: Parameters<typeof makeApp>[0], query: string) {
+  const res = await post(makeApp(ai), "/api/query/interpret", { query, snapshot_id: SNAP });
+  expect(res.status).toBe(200);
+  return (await res.json()) as QueryInterpretResponse;
+}
+
+const ids = (xs: readonly { id: string }[]) => xs.map((x) => x.id);
+
+beforeAll(async () => {
+  dir = await buildWorkedFixture(mkdtempSync(join(tmpdir(), "faircare-ai-")));
+  db = await createDb();
+  const app = makeApp({ env: {} });
+  comparison = (await (
+    await app.request(
+      `/api/compare?${new URLSearchParams(
+        Object.entries(CPT_00100_QUERY).filter(([, v]) => v !== null) as [string, string][],
+      )}`,
+    )
+  ).json()) as ComparisonResult;
+  catalog = (await (await app.request("/api/catalog")).json()) as CatalogResult;
+  baseline = await brief({ env: {} });
+});
+afterAll(() => {
+  vi.unstubAllEnvs();
+  db?.closeSync();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+// ---------------------------------------------------------------------------------------------
+// Config, status, and env guard
+// ---------------------------------------------------------------------------------------------
+
+describe("AI config", () => {
+  it("is off when FAIRCARE_AI_MODEL is unset or blank, and parses provider:model specs", () => {
+    expect(readAiConfig({}).enabled).toBe(false);
+    expect(readAiConfig({ FAIRCARE_AI_MODEL: "  " })).toMatchObject({ enabled: false });
+    expect(readAiConfig({ FAIRCARE_AI_MODEL: "ollama:llama3.2:3b" })).toMatchObject({
+      provider: "ollama",
+      model: "llama3.2:3b",
+      modelSpec: "ollama:llama3.2:3b",
+      is_local: true,
+      disclosure:
+        "AI assistance runs locally with Ollama (llama3.2:3b). Your search stays on this computer.",
+    });
+    expect(readAiConfig({ FAIRCARE_AI_MODEL: "claude-haiku-5-5" })).toMatchObject({
+      provider: "anthropic",
+      modelSpec: "anthropic:claude-haiku-5-5",
+      is_local: false,
+    });
+    expect(readAiConfig({ FAIRCARE_AI_MODEL: "o4-mini" }).provider).toBe("openai");
+    expect(readAiConfig({ FAIRCARE_AI_MODEL: "gemini-2.5-flash" }).modelSpec).toBe(
+      "google-genai:gemini-2.5-flash",
+    );
+    expect(readAiConfig({ FAIRCARE_AI_MODEL: "mystery-model" })).toMatchObject({
+      provider: "custom",
+      modelSpec: "mystery-model",
+    });
+    expect(readAiConfig(OPENAI_ENV).disclosure).toBe(
+      "AI assistance sends your search or comparison labels to OpenAI (gpt-5-mini). Do not enter personal medical details.",
+    );
+    expect(readAiConfig({ FAIRCARE_AI_TIMEOUT_MS: "2500" }).timeoutMs).toBe(2500);
+    expect(readAiConfig({ FAIRCARE_AI_TIMEOUT_MS: "-1" }).timeoutMs).toBe(10_000);
+  });
+
+  it("omits temperature by default and forwards it to initChatModel only when configured", async () => {
+    expect(readAiConfig(OPENAI_ENV).temperature).toBeUndefined();
+    expect(
+      readAiConfig({ ...OPENAI_ENV, FAIRCARE_AI_TEMPERATURE: "" }).temperature,
+    ).toBeUndefined();
+    expect(readAiConfig({ ...OPENAI_ENV, FAIRCARE_AI_TEMPERATURE: "abc" }).temperature).toBe(
+      undefined,
+    );
+    const defaults = (m: unknown) =>
+      (m as { _defaultConfig: Record<string, unknown> })._defaultConfig;
+    const plain = defaults(
+      await defaultChatModelFactory(readAiConfig(OPENAI_ENV) as EnabledAiConfig),
+    );
+    expect(plain).toMatchObject({ model: "gpt-5-mini", modelProvider: "openai", maxRetries: 0 });
+    expect(plain).not.toHaveProperty("temperature");
+    const warm = defaults(
+      await defaultChatModelFactory(
+        readAiConfig({ ...OPENAI_ENV, FAIRCARE_AI_TEMPERATURE: "0.2" }) as EnabledAiConfig,
+      ),
+    );
+    expect(warm).toMatchObject({ temperature: 0.2, maxRetries: 0 });
+  });
+
+  it("public status never carries keys or raw env", () => {
+    const status = getAiStatus({ ...ANTHROPIC_ENV, ANTHROPIC_API_KEY: "sk-ant-secret-123" });
+    expect(Object.keys(status).sort()).toEqual([
+      "disclosure",
+      "enabled",
+      "is_local",
+      "model",
+      "provider",
+    ]);
+    expect(JSON.stringify(status)).not.toContain("secret");
+  });
+
+  it("classifies retryable vs non-retryable errors", () => {
+    const err = (message: string, extra: Record<string, unknown> = {}) =>
+      Object.assign(new Error(message), extra);
+    for (const e of [
+      err("Cannot find package '@langchain/ollama'", { code: "ERR_MODULE_NOT_FOUND" }),
+      err("Unable to import @langchain/google-genai. Please install with `pnpm install`"),
+      err("Anthropic API key not found"),
+      err("invalid x-api-key", { status: 401 }),
+      err("forbidden", { status: 403 }),
+      err("model not found", { status: 404 }),
+      err("Unsupported value: 'temperature'", { status: 400 }),
+      err("Invalid model 'claude-nope'", { status: 400 }),
+    ]) {
+      expect(isNonRetryableAiError(e), e.message).toBe(true);
+    }
+    for (const e of [
+      Object.assign(new Error("signal timed out"), { name: "TimeoutError" }),
+      Object.assign(new Error("aborted"), { name: "AbortError" }),
+      Object.assign(new Error("Invalid option: expected 401 or Unauthorized"), {
+        name: "$ZodError",
+      }),
+      err("rate limited", { status: 429 }),
+      err("overloaded", { status: 529 }),
+      err("upstream", { status: 500 }),
+      err("Failed to parse. Text: oops"),
+    ]) {
+      expect(isNonRetryableAiError(e), e.message).toBe(false);
+    }
+  });
+
+  it("matchPayer breaks ties across multi-word lines of business", () => {
+    const payers = [
+      { payer_canonical: "aetna", line_of_business: "commercial", mrf_count: 5 },
+      { payer_canonical: "aetna", line_of_business: "medicare_advantage", mrf_count: 4 },
+    ];
+    expect(matchPayer("Aetna Medicare Advantage", payers)).toEqual(payers[1]);
+    expect(matchPayer("Aetna Commercial", payers)).toEqual(payers[0]);
+  });
+
+  it("forces all four tracing vars to 'false' when server AI modules load", async () => {
+    vi.stubEnv("FAIRCARE_ENABLE_TRACING", "");
+    for (const v of TRACING_VARS) vi.stubEnv(v, "true");
+    vi.resetModules();
+    await import("../src/server/brief-graph.js");
+    await import("../src/server/query-interpret.js");
+    for (const v of TRACING_VARS) expect(process.env[v]).toBe("false");
+    vi.unstubAllEnvs();
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// AI off: zero LLM calls everywhere
+// ---------------------------------------------------------------------------------------------
+
+describe("FAIRCARE_AI_MODEL unset", () => {
+  it("makes zero LLM calls for /api/health, /api/query/interpret, and /api/brief", async () => {
+    const createChatModel = vi.fn<ChatModelFactory>();
+    const ai = { env: {}, createChatModel };
+    const health = await (await makeApp(ai).request("/api/health")).json();
+    expect(health).toEqual({
+      ok: true,
+      snapshot_id: SNAP,
+      is_synthetic_demo: true,
+      ai: { enabled: false, provider: null, model: null, is_local: false, disclosure: null },
+    });
+
+    const local = await interpret(ai, "anesthesia");
+    expect(local).toMatchObject({
+      mode: "disabled_local",
+      requires_confirmation: true,
+      interpreted_terms: null,
+      fallback_reason: null,
+      disclosure: null,
+    });
+    expect(local.candidates.procedures[0]).toMatchObject({ billing_code: "00100" });
+    const hints = await interpret(ai, "inpatient stay, paying cash");
+    expect(hints.candidates).toMatchObject({
+      setting: "inpatient",
+      amount_basis: "discounted_cash",
+    });
+
+    for (const mode of ["insured", "self_pay"] as const) {
+      const b = await brief(ai, briefBody(mode));
+      expect(b).toMatchObject({ mode: "deterministic_baseline", attempts: 0, disclosure: null });
+      expect(b.script_prompts.every((p) => p.insurance_mode === mode)).toBe(true);
+    }
+    expect(createChatModel).not.toHaveBeenCalled();
+  });
+
+  it("baseline brief is exactly the server-computed deterministic claims", () => {
+    expect(baseline.claims.map((c) => c.text)).toEqual(
+      buildBriefClaims(comparison, CPT_00100_QUERY).map((c) => c.text),
+    );
+    expect(ids(baseline.claims)).toContain("claim:price_low");
+    expect(ids(baseline.claims)).toContain("claim:price_high");
+  });
+
+  it("rejects invalid JSON and mismatched snapshot ids with 400", async () => {
+    const app = makeApp({ env: {} });
+    expect((await post(app, "/api/brief", "{nope")).status).toBe(400);
+    expect((await post(app, "/api/query/interpret", "{nope")).status).toBe(400);
+    const mismatched = {
+      ...briefBody(),
+      comparison_params: { ...CPT_00100_QUERY, snapshot_id: "other" },
+    };
+    expect((await post(app, "/api/brief", mismatched)).status).toBe(400);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// POST /api/query/interpret
+// ---------------------------------------------------------------------------------------------
+
+const TERMS = {
+  procedure_query: "anesthesia",
+  billing_code: "00100",
+  payer_hint: "Synthetic Payer A",
+  setting: "outpatient",
+  self_pay: false,
+};
+
+describe.each(providers)("POST /api/query/interpret via $name", (p) => {
+  it("returns grounded DuckDB candidates that still require confirmation", async () => {
+    const fetch = scriptedFetch([p.ok("query_terms", TERMS)]);
+    const out = await interpret(
+      { env: p.env, createChatModel: factoryFor(p.make, fetch) },
+      "how much is anesthesia 00100 with synthetic payer a",
+    );
+    expect(fetch).toHaveBeenCalledOnce();
+    expect(new URL(String(fetch.mock.calls[0]?.[0])).hostname).toBe(p.host);
+    expect(out).toMatchObject({
+      mode: "ai",
+      requires_confirmation: true,
+      fallback_reason: null,
+      interpreted_terms: TERMS,
+      candidates: {
+        payer: { payer_canonical: "synthetic_payer_a", line_of_business: "commercial" },
+        setting: "outpatient",
+        amount_basis: "negotiated_dollar",
+      },
+    });
+    expect(out.disclosure).toContain(p.label);
+    expect(out.candidates.procedures[0]).toMatchObject({ code_type: "CPT", billing_code: "00100" });
+  });
+
+  it.each([
+    ["timeout", "hang" as const],
+    ["HTTP 500", errorReply(500)],
+    ["malformed output", null],
+  ])("falls back to a raw-term DuckDB lookup after one attempt (%s)", async (_label, reply) => {
+    const fetch = scriptedFetch([reply ?? p.ok("query_terms", "{ procedure_query: [oops")]);
+    const out = await interpret(
+      { env: p.env, createChatModel: factoryFor(p.make, fetch), timeoutMs: 50 },
+      "anesthesia",
+    );
+    expect(fetch).toHaveBeenCalledOnce();
+    expect(out).toMatchObject({
+      mode: "fallback_local",
+      requires_confirmation: true,
+      interpreted_terms: null,
+    });
+    expect(out.fallback_reason).toMatch(/^The AI helper .+ searched your words directly\.$/);
+    expect(out.candidates.procedures[0]).toMatchObject({ billing_code: "00100" });
+  });
+});
+
+describe("POST /api/query/interpret snapshot guard", () => {
+  it("answers 409 for a stale snapshot_id without calling the model", async () => {
+    const createChatModel = vi.fn<ChatModelFactory>();
+    const res = await post(
+      makeApp({ env: ANTHROPIC_ENV, createChatModel }),
+      "/api/query/interpret",
+      {
+        query: "anesthesia",
+        snapshot_id: "old-snapshot",
+      },
+    );
+    expect(res.status).toBe(409);
+    expect(createChatModel).not.toHaveBeenCalled();
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// POST /api/brief (BriefGraph)
+// ---------------------------------------------------------------------------------------------
+
+const SELECTION = {
+  claim_ids: ["claim:price_low", "claim:hospital:990004"],
+  script_prompt_ids: ["script:insured:network_status"],
+};
+
+describe.each(providers)("POST /api/brief via $name", (p) => {
+  it("selects IDs only; every text is server-computed and mandatory claims are restored", async () => {
+    const fetch = scriptedFetch([p.ok("brief_selection", SELECTION)]);
+    const out = await brief({ env: p.env, createChatModel: factoryFor(p.make, fetch) });
+    expect(fetch).toHaveBeenCalledOnce();
+    expect(out).toMatchObject({ mode: "ai", attempts: 1, insurance_mode: "insured" });
+    expect(out.disclosure).toContain(p.label);
+    const known = new Set(baseline.claims.map((c) => c.text));
+    expect(out.claims.every((c) => known.has(c.text))).toBe(true);
+    expect(ids(out.claims)).toEqual(ids(hydrateClaimClosure(baseline.claims, SELECTION.claim_ids)));
+    expect(ids(out.script_prompts)).toEqual(["script:insured:network_status"]);
+  });
+});
+
+describe("BriefGraph selection, retry, and fallback", () => {
+  const run = async (replies: Reply[], body = briefBody()) => {
+    const fetch = scriptedFetch(replies);
+    const out = await brief(
+      { env: ANTHROPIC_ENV, createChatModel: factoryFor(anthropic.make, fetch), timeoutMs: 50 },
+      body,
+    );
+    return { out, fetch };
+  };
+
+  it("one-sided selection is hydrated back to a balanced brief in canonical order", async () => {
+    const { out } = await run([
+      anthropic.ok("brief_selection", { claim_ids: ["claim:price_low"], script_prompt_ids: [] }),
+    ]);
+    const got = ids(out.claims);
+    for (const id of ["claim:price_low", "claim:price_high", "claim:caveat:facility_scope"]) {
+      expect(got).toContain(id);
+    }
+    expect(got.some((id) => id.startsWith("claim:quality_"))).toBe(true);
+    expect(got).toContain("claim:caveat:synthetic_demo");
+    expect(got).toEqual(ids(baseline.claims).filter((id) => got.includes(id)));
+    // No prompts selected -> every approved prompt.
+    expect(ids(out.script_prompts)).toEqual(ids(baseline.script_prompts));
+  });
+
+  it("self-pay always keeps the Good Faith Estimate prompt", async () => {
+    const { out } = await run(
+      [
+        anthropic.ok("brief_selection", {
+          claim_ids: ["claim:price_low"],
+          script_prompt_ids: ["script:self_pay:self_pay_discounts"],
+        }),
+      ],
+      briefBody("self_pay"),
+    );
+    expect(ids(out.script_prompts)).toEqual([
+      "script:self_pay:good_faith_estimate",
+      "script:self_pay:self_pay_discounts",
+    ]);
+  });
+
+  it.each([
+    [
+      "an unknown ID",
+      anthropic.ok("brief_selection", { claim_ids: ["claim:invented"], script_prompt_ids: [] }),
+    ],
+    ["malformed output", anthropic.ok("brief_selection", "{ claim_ids: [oops")],
+    ["HTTP 429", errorReply(429)],
+    ["a timeout", "hang" as const],
+  ])("retries once after %s and succeeds on attempt 2", async (_label, first) => {
+    const { out, fetch } = await run([first, anthropic.ok("brief_selection", SELECTION)]);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(out).toMatchObject({ mode: "ai", attempts: 2 });
+    expect(ids(out.script_prompts)).toEqual(["script:insured:network_status"]);
+  });
+
+  it("stops at 2 attempts on persistent retryable failure and returns the full brief", async () => {
+    const { out, fetch } = await run([errorReply(500)]);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(out).toMatchObject({ mode: "deterministic_fallback", attempts: 2 });
+    expect(ids(out.claims)).toEqual(ids(baseline.claims));
+    expect(ids(out.script_prompts)).toEqual(ids(baseline.script_prompts));
+  });
+
+  it("a 401 falls back on attempt 1 without retrying", async () => {
+    const { out, fetch } = await run([errorReply(401)]);
+    expect(fetch).toHaveBeenCalledOnce();
+    expect(out).toMatchObject({ mode: "deterministic_fallback", attempts: 1 });
+    expect(ids(out.claims)).toEqual(ids(baseline.claims));
+  });
+
+  it.each([
+    [
+      "a missing provider package",
+      Object.assign(new Error("Cannot find package '@langchain/ollama'"), {
+        code: "ERR_MODULE_NOT_FOUND",
+      }),
+    ],
+    ["a missing API key", new Error("Anthropic API key not found")],
+  ])("%s falls back on attempt 1 with the factory called once", async (_label, error) => {
+    const createChatModel = vi.fn<ChatModelFactory>(() => {
+      throw error;
+    });
+    const out = await brief({ env: ANTHROPIC_ENV, createChatModel });
+    expect(createChatModel).toHaveBeenCalledOnce();
+    expect(out).toMatchObject({ mode: "deterministic_fallback", attempts: 1 });
+  });
+
+  it("answers 409 for a stale snapshot_id with zero model calls", async () => {
+    const createChatModel = vi.fn<ChatModelFactory>();
+    const res = await post(
+      makeApp({ env: ANTHROPIC_ENV, createChatModel }),
+      "/api/brief",
+      briefBody("insured", "old-snapshot"),
+    );
+    expect(res.status).toBe(409);
+    expect(createChatModel).not.toHaveBeenCalled();
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// Consumer UI
+// ---------------------------------------------------------------------------------------------
+
+const QUERY = CPT_00100_QUERY as CompareParams;
+const SELF_PAY_QUERY: CompareParams = {
+  ...QUERY,
+  payer_canonical: "self_pay",
+  line_of_business: "self_pay",
+  amount_basis: "discounted_cash",
+  methodology: null,
+};
+
+const render = (el: ReactElement, client = new QueryClient()) =>
+  renderToStaticMarkup(createElement(QueryClientProvider, { client }, el));
+const text = (markup: string) =>
+  markup
+    .replace(/<[^>]*>/g, " ")
+    .replace(/&#x27;/g, "'")
+    .replace(/&quot;/g, '"')
+    .replace(/&amp;/g, "&")
+    .replace(/\s+/g, " ");
+
+describe("plain-language helper disclosure", () => {
+  const controls = (ai: AiStatus) => {
+    const params = deriveInitialParams(catalog) as CompareParams;
+    return text(
+      render(
+        createElement(SearchControls, {
+          search: "",
+          onSearch: noop,
+          cms70Only: false,
+          onCms70Only: noop,
+          procedures: catalog.procedures,
+          searching: false,
+          catalog,
+          selectedProc: catalog.procedures[0],
+          onSelectProc: noop,
+          params,
+          onChange: noop,
+          ai,
+          onApplyInterpreted: noop,
+        }),
+      ),
+    );
+  };
+
+  it("names the remote provider, says when it stays local, and is absent when AI is off", () => {
+    const remote = controls(getAiStatus(ANTHROPIC_ENV));
+    expect(remote).toContain("Plain-language search helper");
+    expect(remote).toContain(
+      "AI assistance sends your search or comparison labels to Anthropic (claude-haiku-5-5)",
+    );
+    const local = controls(getAiStatus({ FAIRCARE_AI_MODEL: "ollama:llama3.2" }));
+    expect(local).toContain("runs locally with Ollama (llama3.2)");
+    expect(local).not.toContain("sends your search");
+    const off = controls(getAiStatus({}));
+    expect(off).toContain("AI assistance is off");
+    expect(off).not.toMatch(/sends your search|Ollama/);
+  });
+});
+
+describe("InterpretConfirmationPanel", () => {
+  it("lists candidates and only applies after an explicit click", async () => {
+    const fetch = scriptedFetch([anthropic.ok("query_terms", TERMS)]);
+    const result = await interpret(
+      { env: ANTHROPIC_ENV, createChatModel: factoryFor(anthropic.make, fetch) },
+      "anesthesia with synthetic payer a",
+    );
+    const twoProcs = {
+      ...result,
+      candidates: { ...result.candidates, procedures: catalog.procedures.slice(0, 2) },
+    };
+    const onApply = vi.fn();
+    const out = render(
+      createElement(InterpretConfirmationPanel, {
+        result: twoProcs,
+        catalog,
+        params: deriveInitialParams(catalog) as CompareParams,
+        selectedProc: catalog.procedures[0],
+        onApply,
+        onDismiss: noop,
+      }),
+    );
+    const t = text(out);
+    expect(t).toContain("Check these suggested filters");
+    expect(t).toContain("Choose the closest match");
+    expect(out).toContain("<select");
+    for (const p of twoProcs.candidates.procedures) expect(t).toContain(p.billing_code);
+    expect(t).toContain("Apply these filters");
+    expect(t).toContain("Dismiss");
+    expect(t).toContain("Anthropic (claude-haiku-5-5)");
+    expect(out).not.toMatch(INTERNALS);
+    expect(out).not.toContain(SNAP);
+    expect(onApply).not.toHaveBeenCalled();
+
+    const fallback = text(
+      render(
+        createElement(InterpretConfirmationPanel, {
+          result: {
+            ...result,
+            mode: "fallback_local",
+            fallback_reason: "The AI helper took too long, so we searched your words directly.",
+          },
+          catalog,
+          params: deriveInitialParams(catalog) as CompareParams,
+          selectedProc: catalog.procedures[0],
+          onApply,
+          onDismiss: noop,
+        }),
+      ),
+    );
+    expect(fallback).toContain("took too long");
+  });
+});
+
+describe("BriefAndScripts with POST /api/brief", () => {
+  const view = (query: CompareParams, client: QueryClient) =>
+    render(createElement(BriefAndScripts, { comparison, query, onRefreshSnapshot: noop }), client);
+
+  it("renders the server brief with its disclosure and no internals", async () => {
+    const fetch = scriptedFetch([anthropic.ok("brief_selection", SELECTION)]);
+    const server = await brief({
+      env: ANTHROPIC_ENV,
+      createChatModel: factoryFor(anthropic.make, fetch),
+    });
+    const client = new QueryClient();
+    client.setQueryData(briefQueryKey(QUERY, SNAP, "insured"), { data: server, elapsedMs: 1 });
+    const out = view(QUERY, client);
+    const t = text(out);
+    expect(t).toContain("In-network status");
+    expect(t).not.toContain("Prior authorization"); // the model narrowed the approved scripts
+    expect(t).toContain("Anthropic (claude-haiku-5-5)");
+    expect(t).toContain("Lowest median");
+    expect(t).toContain("Highest median");
+    expect(out).not.toMatch(INTERNALS);
+    expect(out).not.toContain(SNAP);
+  });
+
+  it("shows self-pay scripts for a self-pay brief", async () => {
+    const server = await brief({ env: {} }, briefBody("self_pay"));
+    const client = new QueryClient();
+    client.setQueryData(briefQueryKey(SELF_PAY_QUERY, SNAP, "self_pay"), {
+      data: server,
+      elapsedMs: 1,
+    });
+    const t = text(view(SELF_PAY_QUERY, client));
+    expect(t).toContain("Good Faith Estimate");
+    expect(t).not.toContain("In-network status");
+  });
+
+  it.each([
+    [409, "Refresh"],
+    [500, "Retry"],
+  ])("HTTP %i shows an isolated %s while the baseline brief stays visible", (status, action) => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, retryOnMount: false } },
+    });
+    const query = client
+      .getQueryCache()
+      .build(client, { queryKey: briefQueryKey(QUERY, SNAP, "insured") });
+    query.setState({
+      ...query.state,
+      status: "error",
+      error: new ApiError(status, status === 409 ? SNAPSHOT_UPDATED_MESSAGE : "Server problem."),
+      errorUpdatedAt: 1,
+    });
+    const out = view(QUERY, client);
+    const t = text(out);
+    expect(out).toContain('role="alert"');
+    expect(t).toContain(action);
+    if (status === 409) expect(t).toContain(SNAPSHOT_UPDATED_MESSAGE);
+    expect(t).toContain("Lowest median");
+    expect(t).toContain("Questions to ask when you call");
+    expect(out).not.toMatch(INTERNALS);
+  });
+});
