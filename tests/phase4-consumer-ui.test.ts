@@ -1,0 +1,774 @@
+// Phase 4: consumer UI. 100% offline: static React renders (react-dom/server) and a mocked
+// `fetch` routed into the in-process Hono app. Synthetic data only; no proprietary code text.
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { DuckDBInstance } from "@duckdb/node-api";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { createElement, type ReactElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { createApp, loadFinancialAidConfig } from "../src/server/app.js";
+import { createDb } from "../src/server/db.js";
+import { loadManifest } from "../src/server/manifest.js";
+import { computeParetoFrontier } from "../src/shared/pareto.js";
+import type {
+  CatalogResult,
+  ComparisonResult,
+  FinancialAidExposure,
+  HospitalResult,
+  QualityMeasure,
+} from "../src/shared/schemas.js";
+import { App, ComparisonView, PayerSwitchBanner, SummaryChips } from "../src/web/App.js";
+import {
+  ApiError,
+  buildCompareUrl,
+  type CompareParams,
+  compareQueryKey,
+  fetchCatalog,
+  fetchComparison,
+  friendlyError,
+  SNAPSHOT_UPDATED_MESSAGE,
+} from "../src/web/api.js";
+import { DiagnosticsDrawer } from "../src/web/components/DiagnosticsDrawer.js";
+import { FinancialAidGate, HospitalList } from "../src/web/components/HospitalList.js";
+import { ParetoChart } from "../src/web/components/ParetoChart.js";
+import { SearchControls } from "../src/web/components/SearchControls.js";
+import {
+  deriveInitialParams,
+  formatPercentileRank,
+  syncParamsForPayer,
+  syncParamsForProcedure,
+} from "../src/web/format.js";
+import { buildWorkedFixture, CPT_00100_QUERY } from "./fixtures/worked-comparison/build-fixture.js";
+
+const PERIOD = "2023-07-01/2025-06-30";
+const SNAP = "synthetic-ui-snap-42";
+const POLICY_URL = "https://policies.synthetic-health.example/aid.pdf";
+const noop = () => {};
+
+const html = (el: ReactElement) =>
+  renderToStaticMarkup(
+    createElement(
+      QueryClientProvider,
+      { client: new QueryClient({ defaultOptions: { queries: { retry: false } } }) },
+      el,
+    ),
+  );
+/** Visible text only (tags stripped), for assertions about what a patient reads. */
+const text = (markup: string) =>
+  markup
+    .replace(/<[^>]*>/g, " ")
+    .replace(/&#x27;/g, "'")
+    .replace(/&quot;/g, '"')
+    .replace(/&amp;/g, "&")
+    .replace(/\s+/g, " ");
+const count = (s: string, needle: string) => s.split(needle).length - 1;
+
+const quality = (score: number, lo: number | null, hi: number | null): QualityMeasure => ({
+  facility_id: "x",
+  measure_id: "PSI_90",
+  measure_label: "Synthetic patient safety composite",
+  score_raw: String(score),
+  score_numeric: score,
+  score_unit: "ratio",
+  scope: "hospital_wide",
+  direction: "lower_is_better",
+  reporting_period: PERIOD,
+  compared_to_national: null,
+  lower_estimate: lo,
+  higher_estimate: hi,
+  denominator: null,
+  footnote: null,
+});
+
+const hospital = (ccn: string, median: number, over: Partial<HospitalResult> = {}) =>
+  ({
+    ccn,
+    hospital_name: `Synthetic Hospital ${ccn}`,
+    health_system: "Synthetic Health",
+    mrf_id: `M${ccn}`,
+    campus_names: [`Synthetic Campus ${ccn}`],
+    shared_mrf_sibling: false,
+    mrf_median_usd: median,
+    mrf_min_usd: median - 100,
+    mrf_max_usd: median + 100,
+    eligible_row_count: 2,
+    price_percentile_rank: null,
+    quality: null,
+    pareto_nondominated: null,
+    quality_note: null,
+    financial_aid: null,
+    relaxed_badges: [],
+    ...over,
+  }) satisfies HospitalResult;
+
+const comparison = (over: Partial<ComparisonResult> = {}): ComparisonResult => ({
+  snapshot_id: SNAP,
+  is_synthetic_demo: true,
+  policy_version: "v1",
+  policy_tier: "strict",
+  relaxed_dimensions: [],
+  price_cohort_n: 0,
+  rated_ccn_count: 0,
+  rated_distinct_mrf_count: 0,
+  cohort_p25: null,
+  cohort_p50: null,
+  cohort_p75: null,
+  quality_distinguishable: true,
+  hospitals: [],
+  unrated_hospitals: [],
+  excluded_rows: [],
+  ...over,
+});
+
+/** Rated cohort with the real CI-aware frontier; `overlap` makes A and B's intervals overlap. */
+function ratedComparison(overlap: boolean, over: Partial<ComparisonResult> = {}) {
+  const rated = [
+    hospital("990101", 1000, { quality: quality(0.8, 0.7, 0.9), price_percentile_rank: 0 }),
+    hospital("990102", 1500, {
+      quality: overlap ? quality(0.85, 0.75, 0.95) : quality(0.5, 0.4, 0.6),
+      price_percentile_rank: 0.5,
+    }),
+    hospital("990103", 2000, { quality: quality(1.0, 0.95, 1.05), price_percentile_rank: 1 }),
+  ];
+  computeParetoFrontier(rated);
+  return comparison({
+    price_cohort_n: 3,
+    rated_ccn_count: 3,
+    rated_distinct_mrf_count: 3,
+    cohort_p50: 1500,
+    quality_distinguishable: rated.every((h) => h.quality_note === null),
+    hospitals: rated,
+    ...over,
+  });
+}
+
+const IBX: CompareParams = {
+  ...CPT_00100_QUERY,
+  payer_canonical: "independence_blue_cross",
+  line_of_business: "commercial",
+  methodology: "fee schedule",
+};
+const SELF_PAY: CompareParams = {
+  ...IBX,
+  payer_canonical: "self_pay",
+  line_of_business: "self_pay",
+  amount_basis: "discounted_cash",
+  methodology: null,
+};
+
+// ---------------------------------------------------------------------------------------------
+// Worked fixture over the in-process API (fetch is mocked into Hono's app.request)
+// ---------------------------------------------------------------------------------------------
+
+let dir: string;
+let db: DuckDBInstance;
+let app: ReturnType<typeof createApp>;
+const appFetch = (input: RequestInfo | URL, init?: RequestInit) =>
+  Promise.resolve(app.request(String(input), init));
+
+beforeAll(async () => {
+  dir = await buildWorkedFixture(mkdtempSync(join(tmpdir(), "faircare-ui-")));
+  db = await createDb();
+  app = createApp({
+    db,
+    snapshot: loadManifest(dir),
+    financialAid: loadFinancialAidConfig(
+      new URL("../config/financial-aid-verified.json", import.meta.url),
+    ),
+  });
+});
+afterAll(() => {
+  vi.unstubAllGlobals();
+  db?.closeSync();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+describe("catalog available_methodologies + derived worked query", () => {
+  it("GET /api/catalog returns available_methodologies on the worked fixture", async () => {
+    vi.stubGlobal("fetch", vi.fn(appFetch));
+    const { data } = await fetchCatalog({ q: "00100", cms70_only: false });
+    expect(data.procedures[0]).toMatchObject({
+      code_type: "CPT",
+      billing_code: "00100",
+      available_methodologies: ["fee_schedule"],
+    });
+  });
+
+  it("derives the worked Strict query from the synthetic catalog and it compares end to end", async () => {
+    vi.stubGlobal("fetch", vi.fn(appFetch));
+    const { data: catalog } = await fetchCatalog({ q: "", cms70_only: false });
+    const params = deriveInitialParams(catalog);
+    expect(params).toEqual(CPT_00100_QUERY);
+    const res = await fetchComparison(params as CompareParams, undefined, catalog.snapshot_id);
+    expect(res.data).toMatchObject({ price_cohort_n: 5, rated_ccn_count: 5, cohort_p50: 1100 });
+    expect(res.query).toBe(params);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// api.ts
+// ---------------------------------------------------------------------------------------------
+
+describe("compareQueryKey / buildCompareUrl", () => {
+  it("includes every comparison context dimension and changes with each one", () => {
+    const key = compareQueryKey(IBX);
+    for (const v of [
+      "CPT",
+      "00100",
+      "outpatient",
+      "facility",
+      "negotiated_dollar",
+      "fee schedule",
+      "independence_blue_cross",
+      "commercial",
+      "PSI_90",
+      PERIOD,
+      "strict",
+    ]) {
+      expect(key).toContain(v);
+    }
+    const variants: Partial<CompareParams>[] = [
+      { tier: "relaxed", relaxed_dimensions: ["methodology"] },
+      { payer_canonical: "self_pay" },
+      { measure_id: "COMP_HIP_KNEE" },
+      { methodology: null },
+      { methodology: "case rate" },
+      { setting: "inpatient" },
+      { billing_class: "professional" },
+      { amount_basis: "discounted_cash" },
+      { modifiers: "26" },
+      { drug_unit: "1" },
+      { drug_type: "ML" },
+      { line_of_business: "medicare_advantage" },
+      { reporting_period: "2022-07-01/2024-06-30" },
+      { billing_code: "45378" },
+      { code_type: "HCPCS" },
+    ];
+    const base = JSON.stringify(key);
+    for (const v of variants) {
+      expect(JSON.stringify(compareQueryKey({ ...IBX, ...v }))).not.toBe(base);
+    }
+    const relaxed = { ...IBX, tier: "relaxed" as const };
+    expect(
+      JSON.stringify(compareQueryKey({ ...relaxed, relaxed_dimensions: ["methodology"] })),
+    ).not.toBe(
+      JSON.stringify(
+        compareQueryKey({ ...relaxed, relaxed_dimensions: ["methodology", "setting"] }),
+      ),
+    );
+  });
+
+  it("encodes null fields as empty strings and repeats relaxed_dimensions", () => {
+    const url = new URL(
+      buildCompareUrl({
+        ...SELF_PAY,
+        tier: "relaxed",
+        relaxed_dimensions: ["setting", "modifiers"],
+      }),
+      "http://x",
+    );
+    expect(url.searchParams.get("methodology")).toBe("");
+    expect(url.searchParams.get("drug_type")).toBe("");
+    expect(url.searchParams.getAll("relaxed_dimensions")).toEqual(["setting", "modifiers"]);
+    expect(new URL(buildCompareUrl(IBX), "http://x").searchParams.has("relaxed_dimensions")).toBe(
+      false,
+    );
+  });
+});
+
+describe("fetchComparison", () => {
+  it("forwards the AbortSignal and pairs the requested query with its response", async () => {
+    const body = ratedComparison(false);
+    const mock = vi.fn(async (_url: RequestInfo | URL, _init?: RequestInit) => Response.json(body));
+    vi.stubGlobal("fetch", mock);
+    const controller = new AbortController();
+    const res = await fetchComparison(IBX, controller.signal);
+    expect(mock.mock.calls[0]?.[1]?.signal).toBe(controller.signal);
+    expect(String(mock.mock.calls[0]?.[0])).toBe(buildCompareUrl(IBX));
+    expect(res.query).toBe(IBX);
+    expect(res.data).toEqual(body);
+    expect(res.elapsedMs).toBeGreaterThanOrEqual(0);
+
+    // State 4: while Self-Pay loads, the stale result is still labeled with ITS query (IBX).
+    const banner = text(
+      html(
+        createElement(PayerSwitchBanner, { displayedQuery: res.query, requestedQuery: SELF_PAY }),
+      ),
+    );
+    expect(banner).toContain(
+      "Showing previous results for Independence Blue Cross (Commercial) while loading Self-Pay / Uninsured…",
+    );
+  });
+
+  it("maps 409 to the snapshot-refresh message and never leaks internals", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => Response.json({ error: "Snapshot gone" }, { status: 409 })),
+    );
+    await expect(fetchComparison(IBX)).rejects.toThrow(SNAPSHOT_UPDATED_MESSAGE);
+    expect(friendlyError(new ApiError(409, SNAPSHOT_UPDATED_MESSAGE))).toBe(
+      SNAPSHOT_UPDATED_MESSAGE,
+    );
+    for (const leak of [
+      "Fiber #12 died",
+      "AsyncResult.Failure",
+      "TaggedError: Boom",
+      "missing claim:price_low",
+      "Error\n    at foo (bar.ts:1:2)",
+    ]) {
+      expect(friendlyError(new Error(leak))).not.toMatch(
+        /Fiber|AsyncResult|TaggedError|claim:|at foo/,
+      );
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// deriveInitialParams / sync helpers
+// ---------------------------------------------------------------------------------------------
+
+const phlProcedure = (
+  billing_code: string,
+  over: Partial<CatalogResult["procedures"][number]> = {},
+) => ({
+  code_type: "CPT",
+  billing_code,
+  consumer_label: `Synthetic service ${billing_code}`,
+  description: null,
+  is_cms70: true,
+  cms70_category: "radiology",
+  available_mrf_count: 4,
+  available_amount_bases: ["discounted_cash", "gross_charge", "negotiated_dollar"],
+  available_settings: ["inpatient", "outpatient"],
+  available_billing_classes: ["facility", "professional"],
+  available_methodologies: [null, "case rate", "fee schedule"],
+  match_score: 0,
+  ...over,
+});
+
+const phlCatalog = (over: Partial<CatalogResult> = {}): CatalogResult => ({
+  snapshot_id: "phl-like-v1",
+  is_synthetic_demo: false,
+  procedures: [
+    phlProcedure("99001", { is_cms70: false, available_mrf_count: 9 }),
+    phlProcedure("99002", { available_mrf_count: 4 }),
+    phlProcedure("99003", { available_mrf_count: 7 }),
+    phlProcedure("99004", { available_mrf_count: 7 }),
+  ],
+  payers: [
+    { payer_canonical: "hospital_standard", line_of_business: "other", mrf_count: 9 },
+    { payer_canonical: "self_pay", line_of_business: "self_pay", mrf_count: 9 },
+    { payer_canonical: "aetna", line_of_business: "medicare_advantage", mrf_count: 6 },
+    { payer_canonical: "independence_blue_cross", line_of_business: "commercial", mrf_count: 5 },
+  ],
+  measures: [measure("H_STAR_RATING", 5), measure("COMP_HIP_KNEE", 7), measure("PSI_90", 7)],
+  ...over,
+});
+function measure(measure_id: string, n: number): CatalogResult["measures"][number] {
+  return {
+    measure_id,
+    measure_label: `Synthetic ${measure_id}`,
+    reporting_period: PERIOD,
+    scope: "hospital_wide",
+    direction: "lower_is_better",
+    score_unit: "ratio",
+    rated_ccn_count: n,
+    rated_distinct_mrf_count: n,
+  };
+}
+
+describe("deriveInitialParams", () => {
+  it("PHL-like: first CMS-70 procedure with most MRFs, commercial payer, fee schedule, PSI_90", () => {
+    expect(deriveInitialParams(phlCatalog())).toEqual({
+      code_type: "CPT",
+      billing_code: "99003",
+      setting: "outpatient",
+      billing_class: "facility",
+      amount_basis: "negotiated_dollar",
+      methodology: "fee schedule",
+      modifiers: null,
+      drug_unit: null,
+      drug_type: null,
+      payer_canonical: "independence_blue_cross",
+      line_of_business: "commercial",
+      measure_id: "PSI_90",
+      reporting_period: PERIOD,
+      tier: "strict",
+      relaxed_dimensions: [],
+    });
+  });
+
+  it("PHL-like without a commercial payer falls back to discounted cash with methodology null", () => {
+    const catalog = phlCatalog({
+      payers: phlCatalog().payers.filter((p) => p.line_of_business !== "commercial"),
+    });
+    expect(deriveInitialParams(catalog)).toMatchObject({
+      amount_basis: "discounted_cash",
+      payer_canonical: "self_pay",
+      line_of_business: "self_pay",
+      methodology: null,
+      tier: "strict",
+      relaxed_dimensions: [],
+    });
+  });
+
+  it("returns null for an empty catalog", () => {
+    expect(deriveInitialParams(phlCatalog({ procedures: [] }))).toBeNull();
+  });
+
+  it("payer and procedure switches stay valid under Strict", () => {
+    const catalog = phlCatalog();
+    const start = deriveInitialParams(catalog) as CompareParams;
+    const proc = catalog.procedures[2] as CatalogResult["procedures"][number];
+    const selfPay = syncParamsForPayer(start, catalog.payers[1] as never, proc);
+    expect(selfPay).toMatchObject({ amount_basis: "discounted_cash", methodology: null });
+    const back = syncParamsForPayer(selfPay, catalog.payers[3] as never, proc);
+    expect(back).toMatchObject({ amount_basis: "negotiated_dollar", methodology: "fee schedule" });
+
+    const inpatientOnly = phlProcedure("99009", {
+      available_settings: ["inpatient"],
+      available_amount_bases: ["gross_charge"],
+      available_methodologies: [null],
+    });
+    expect(syncParamsForProcedure(start, inpatientOnly, catalog)).toMatchObject({
+      billing_code: "99009",
+      setting: "inpatient",
+      amount_basis: "gross_charge",
+      payer_canonical: "hospital_standard",
+      methodology: null,
+      tier: "strict",
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// The five frozen consumer states
+// ---------------------------------------------------------------------------------------------
+
+const view = (c: ComparisonResult, query: CompareParams = IBX, extra = {}) =>
+  html(
+    createElement(ComparisonView, {
+      comparison: c,
+      query,
+      selectedKey: null,
+      onSelect: noop,
+      onReset: noop,
+      onTryRelaxed: noop,
+      ...extra,
+    }),
+  );
+
+describe("frozen consumer states", () => {
+  it("State 1: zero results offers reset and relaxed exploration", () => {
+    const out = view(comparison({ price_cohort_n: 0 }));
+    expect(out).toContain('data-state="zero-results"');
+    expect(text(out)).toContain("No comparable prices found");
+    expect(text(out)).toContain("Explore relaxed comparability");
+    expect(text(out)).toContain("Reset search");
+    expect(text(out)).toContain("Median N/A");
+    expect(text(out)).not.toContain("Median N/A (single source)");
+  });
+
+  it("State 2: a single price source has percentile N/A and no comparative price claims", () => {
+    const c = comparison({
+      price_cohort_n: 1,
+      cohort_p50: 900,
+      unrated_hospitals: [hospital("993301", 900)],
+    });
+    const out = text(view(c));
+    expect(out).toContain("Only one hospital price file matched");
+    expect(out).toContain("Price rank: N/A");
+    expect(out).toContain("Median N/A (single source)");
+    expect(out).not.toMatch(/Lowest median|Highest median/);
+    expect(formatPercentileRank(0.5, 1)).toBe("N/A");
+  });
+
+  it("State 3: one rated hospital makes Pareto N/A while price percentiles still show", () => {
+    const c = comparison({
+      price_cohort_n: 3,
+      rated_ccn_count: 1,
+      rated_distinct_mrf_count: 1,
+      cohort_p50: 1500,
+      hospitals: [
+        hospital("990101", 1000, { quality: quality(0.8, 0.7, 0.9), price_percentile_rank: 0 }),
+      ],
+      unrated_hospitals: [
+        hospital("993301", 1500, { price_percentile_rank: 0.5 }),
+        hospital("993302", 2000, { price_percentile_rank: 1 }),
+      ],
+    });
+    const out = view(c);
+    expect(out).toContain('data-state="single-rated-hospital"');
+    expect(text(out)).toContain("Price–quality chart N/A");
+    expect(out).not.toContain("<svg");
+    expect(text(out)).toContain("Price rank: 50th percentile");
+    expect(text(out)).toContain("Price rank: 100th percentile");
+  });
+
+  it("State 4: payer switch banner and chips keep the previous payer label", () => {
+    const banner = text(
+      html(createElement(PayerSwitchBanner, { displayedQuery: IBX, requestedQuery: SELF_PAY })),
+    );
+    expect(banner).toContain("Showing previous results for Independence Blue Cross (Commercial)");
+    expect(banner).toContain("while loading Self-Pay / Uninsured");
+    const chips = text(
+      html(createElement(SummaryChips, { comparison: ratedComparison(false), query: IBX })),
+    );
+    expect(chips).toContain("Independence Blue Cross (Commercial) · Negotiated rate");
+    expect(chips).not.toContain("Self-Pay");
+  });
+
+  it("State 5: the offline map has an isolated Retry while results stay visible", () => {
+    const out = view(ratedComparison(false), IBX, { mapInitialStatus: "offline" });
+    expect(out).toContain('data-map-status="offline"');
+    expect(text(out)).toContain("Retry map");
+    expect(text(out)).toContain("Map tiles couldn't load");
+    expect(out).toContain("<svg");
+    expect(text(out)).toContain("Median published rate");
+    expect(text(out)).toContain("Questions to ask when you call");
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// Pareto chart, unrated lane, charity-care gate, tiers, and patient-clean output
+// ---------------------------------------------------------------------------------------------
+
+describe("ParetoChart", () => {
+  const chart = (c: ComparisonResult) =>
+    html(createElement(ParetoChart, { comparison: c, selectedKey: null, onSelect: noop }));
+
+  it("draws price whiskers, CI whiskers, discrete frontier points, and a dashed step guide", () => {
+    const c = ratedComparison(false);
+    expect(c.hospitals.map((h) => h.pareto_nondominated)).toEqual([true, true, false]);
+    const out = chart(c);
+    expect(count(out, 'data-whisker="price"')).toBe(3);
+    expect(count(out, 'data-whisker="quality-ci"')).toBe(3);
+    expect(count(out, 'data-frontier="true"')).toBe(2);
+    expect(count(out, 'data-frontier="false"')).toBe(1);
+    expect(count(out, 'role="button"')).toBe(3);
+    expect(count(out, 'tabindex="0"')).toBe(3);
+    expect(out).toMatch(/data-guide="frontier-step" d="M[\d.]+,[\d.]+H[\d.]+V[\d.]+"/);
+    expect(out).toContain('stroke-dasharray="6 4"');
+  });
+
+  it("overlapping CIs show the exact policy phrase and crown no winner", () => {
+    const c = ratedComparison(true);
+    expect(c.quality_distinguishable).toBe(false);
+    const out = chart(c);
+    expect(text(out)).toContain("insufficient evidence to distinguish under this policy");
+    expect(out).not.toContain("data-guide");
+    expect(out).not.toContain('data-frontier="true"');
+    const list = text(
+      html(
+        createElement(HospitalList, {
+          comparison: c,
+          selectedKey: null,
+          onSelect: noop,
+          onViewSource: noop,
+        }),
+      ),
+    );
+    expect(list).not.toContain("On frontier");
+  });
+});
+
+describe("HospitalList", () => {
+  it("renders the unrated specialty lane separately with its cohort explanation", () => {
+    const c = ratedComparison(false, {
+      price_cohort_n: 4,
+      unrated_hospitals: [hospital("993301", 800, { price_percentile_rank: 0 })],
+    });
+    const out = html(
+      createElement(HospitalList, {
+        comparison: c,
+        selectedKey: null,
+        onSelect: noop,
+        onViewSource: noop,
+      }),
+    );
+    expect(out).toContain('data-lane="unrated"');
+    expect(text(out)).toContain(
+      "counted in the price comparison (4 price files) and price percentiles, but do not have a CMS acute-care rating",
+    );
+    expect(count(out, 'role="radiogroup"')).toBe(2);
+    expect(count(out, 'role="radio"')).toBe(4);
+    expect(count(text(out), "View source")).toBe(4);
+    expect(text(out)).toContain("On frontier");
+  });
+
+  it("Charity-Care gate: drafts link only, verified adds excerpt + FPL, null renders no link", () => {
+    const draft: FinancialAidExposure = { status: "unverified_draft", policy_url: POLICY_URL };
+    const draftOut = html(createElement(FinancialAidGate, { aid: draft }));
+    expect(count(draftOut, "<a ")).toBe(1);
+    expect(draftOut).toContain(`href="${POLICY_URL}"`);
+    expect(draftOut).toContain('rel="noopener noreferrer"');
+    expect(text(draftOut).trim()).toBe("Official financial assistance policy");
+
+    const verified: FinancialAidExposure = {
+      status: "verified",
+      policy_url: POLICY_URL,
+      page_number: 3,
+      verified_excerpt: "Free care is available up to 200% of the Federal Poverty Level.",
+      fpl_free_care_max_pct: 200,
+      fpl_discount_max_pct: 300,
+    };
+    const verifiedOut = text(html(createElement(FinancialAidGate, { aid: verified })));
+    expect(verifiedOut).toContain("Official financial assistance policy");
+    expect(verifiedOut).toContain("Free care is available up to 200%");
+    expect(verifiedOut).toContain("(page 3)");
+    expect(verifiedOut).toContain("Discounted care up to 300% of the Federal Poverty Level");
+
+    const none = html(createElement(FinancialAidGate, { aid: null }));
+    expect(none).not.toContain("<a");
+    expect(text(none)).toContain("No verified link on file");
+  });
+});
+
+describe("Strict vs Relaxed tier badging", () => {
+  it("badges every relaxed dimension in chips and hospital rows", () => {
+    const base = ratedComparison(false);
+    const c = {
+      ...base,
+      policy_tier: "relaxed" as const,
+      relaxed_dimensions: ["methodology" as const, "setting" as const],
+      hospitals: base.hospitals.map((h, i) =>
+        i === 0 ? { ...h, relaxed_badges: ["methodology: case rate (requested fee schedule)"] } : h,
+      ),
+    };
+    const out = text(
+      view(c, { ...IBX, tier: "relaxed", relaxed_dimensions: ["methodology", "setting"] }),
+    );
+    expect(out).toContain("Relaxed comparability");
+    expect(out).toContain("Relaxed: Rate methodology");
+    expect(out).toContain("Relaxed: Care setting");
+    expect(out).toContain("Relaxed · Rate methodology: case rate (you asked for fee schedule)");
+    expect(text(view(ratedComparison(false)))).toContain("Strict comparability");
+  });
+});
+
+describe("patient-clean output", () => {
+  it("cards carry no internals, snapshot_id stays in diagnostics, caveat sits beside prices", () => {
+    const c = ratedComparison(false, {
+      unrated_hospitals: [
+        hospital("993301", 800, {
+          financial_aid: { status: "unverified_draft", policy_url: POLICY_URL },
+        }),
+      ],
+      excluded_rows: [
+        { rate_id: "R1", mrf_id: "M1", amount_usd: 1, reason: "sentinel_amount" },
+        { rate_id: "R2", mrf_id: "M1", amount_usd: 2, reason: "sentinel_amount" },
+      ],
+    });
+    const out = view(c);
+    expect(out).not.toMatch(/Fiber|AsyncResult|TaggedError|claim:/);
+    expect(out).not.toContain(SNAP);
+    expect(text(out)).toContain("hospital-published facility rates");
+    expect(text(out)).toContain("radiologist reading, anesthesiologist");
+
+    const drawer = html(
+      createElement(DiagnosticsDrawer, {
+        comparison: c,
+        catalogSnapshotId: SNAP,
+        timings: { catalogMs: 12, compareMs: 34 },
+      }),
+    );
+    expect(drawer).toMatch(/^<details/);
+    expect(drawer).not.toContain("<details open");
+    expect(text(drawer)).toContain(SNAP);
+    expect(text(drawer)).toContain("sentinel_amount: 2");
+    expect(text(drawer)).toContain("34 ms");
+  });
+
+  it("App shows the synthetic demo banner only for synthetic snapshots", () => {
+    for (const synthetic of [true, false]) {
+      const catalog = { ...phlCatalog(), is_synthetic_demo: synthetic };
+      const params = deriveInitialParams(catalog) as CompareParams;
+      const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity } } });
+      client.setQueryData(["catalog", "", false], { data: catalog, elapsedMs: 5 });
+      client.setQueryData(compareQueryKey(params, catalog.snapshot_id), {
+        data: ratedComparison(false, {
+          is_synthetic_demo: synthetic,
+          snapshot_id: catalog.snapshot_id,
+        }),
+        query: params,
+        elapsedMs: 7,
+      });
+      const out = renderToStaticMarkup(
+        createElement(QueryClientProvider, { client }, createElement(App)),
+      );
+      expect(text(out).includes("Synthetic Demo Data")).toBe(synthetic);
+      expect(out).toContain("FairCare");
+      expect(out).not.toMatch(/Fiber|AsyncResult|TaggedError|claim:/);
+      // snapshot_id appears only inside the collapsed diagnostics drawer.
+      const [beforeDrawer] = out.split('data-testid="diagnostics"');
+      expect(beforeDrawer).not.toContain(catalog.snapshot_id);
+    }
+  });
+
+  it("handles review edge cases: empty search notice, non-negative chart axis, billing caveat, SyntaxError", () => {
+    // S3: SearchControls surfaces an explicit message when search matches 0 procedures.
+    const catalog = phlCatalog();
+    const params = deriveInitialParams(catalog) as CompareParams;
+    const controls = text(
+      html(
+        createElement(SearchControls, {
+          search: "zzzzzz",
+          onSearch: noop,
+          cms70Only: false,
+          onCms70Only: noop,
+          procedures: [],
+          searching: false,
+          catalog,
+          selectedProc: catalog.procedures[0],
+          onSelectProc: noop,
+          params,
+          onChange: noop,
+        }),
+      ),
+    );
+    expect(controls).toContain("No procedures match your search");
+
+    // S5: Wide price spread (>12.5x) clamps the X axis to >= $0 (no negative dollar ticks).
+    const wide = ratedComparison(false, {
+      hospitals: [
+        hospital("990101", 200, {
+          mrf_min_usd: 200,
+          mrf_max_usd: 200,
+          quality: quality(0.7, 0.6, 0.8),
+        }),
+        hospital("990102", 4000, {
+          mrf_min_usd: 4000,
+          mrf_max_usd: 4000,
+          quality: quality(1.2, 1.0, 1.4),
+        }),
+      ],
+    });
+    const chart = html(
+      createElement(ParetoChart, { comparison: wide, selectedKey: null, onSelect: noop }),
+    );
+    expect(chart).not.toMatch(/-\$[0-9]/);
+
+    // S6: Professional billing class adjusts the caveat away from facility-only phrasing.
+    const prof = text(
+      html(
+        createElement(HospitalList, {
+          comparison: wide,
+          billingClass: "professional",
+          selectedKey: null,
+          onSelect: noop,
+          onViewSource: noop,
+        }),
+      ),
+    );
+    expect(prof).toContain("hospital-published professional fees");
+
+    // S7: SyntaxError from non-JSON response never leaks parser internals.
+    const syntax = friendlyError(
+      new SyntaxError("Unexpected token '<', \"<html>\" is not valid JSON"),
+    );
+    expect(syntax).not.toContain("Unexpected token");
+    expect(syntax).toContain("Something went wrong");
+  });
+});
