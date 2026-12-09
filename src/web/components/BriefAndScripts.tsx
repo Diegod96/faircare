@@ -70,10 +70,14 @@ function ClaimList({ claims }: { claims: BriefClaim[] }) {
 export function BriefAndScripts({
   comparison,
   query,
+  insuranceMode,
+  onInsuranceModeChange,
   onRefreshSnapshot,
 }: {
   comparison: ComparisonResult;
   query: CompareParams;
+  insuranceMode?: InsuranceMode;
+  onInsuranceModeChange?: (mode: InsuranceMode) => void;
   onRefreshSnapshot?: () => void;
 }) {
   const derived = insuranceModeFor(query);
@@ -83,7 +87,11 @@ export function BriefAndScripts({
     setPrevDerived(derived);
     setOverride(null);
   }
-  const mode = override ?? derived;
+  const mode = insuranceMode ?? override ?? derived;
+  const selectMode = (next: InsuranceMode) => {
+    if (onInsuranceModeChange) onInsuranceModeChange(next);
+    else setOverride(next);
+  };
   const brief = useQuery({
     queryKey: briefQueryKey(query, comparison.snapshot_id, mode),
     queryFn: ({ signal }) =>
@@ -167,7 +175,7 @@ export function BriefAndScripts({
                 key={m}
                 type="button"
                 aria-pressed={mode === m}
-                onClick={() => setOverride(m)}
+                onClick={() => selectMode(m)}
                 className={`rounded-md px-3 py-1 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 ${
                   mode === m
                     ? "bg-teal-700 text-white dark:bg-teal-500 dark:text-slate-950"

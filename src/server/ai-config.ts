@@ -1,5 +1,4 @@
 import "./env-guard.js"; // MUST stay first: disables LangSmith tracing before LangChain loads.
-import { initChatModel } from "langchain/chat_models/universal";
 import type { z } from "zod";
 import type { AiStatus } from "../shared/schemas.js";
 
@@ -99,10 +98,30 @@ export function getAiStatus(env: NodeJS.ProcessEnv = process.env): AiStatus {
   return { enabled, provider, model, is_local, disclosure };
 }
 
+/** Env vars that carry each hosted provider's API key; local/custom providers are not listed. */
+const PROVIDER_KEY_VARS: Record<string, readonly string[]> = {
+  anthropic: ["ANTHROPIC_API_KEY"],
+  openai: ["OPENAI_API_KEY"],
+  google: ["GOOGLE_API_KEY", "GEMINI_API_KEY"],
+  "google-genai": ["GOOGLE_API_KEY", "GEMINI_API_KEY"],
+};
+
+/** False only when a hosted provider has no non-blank API key; local/custom providers pass. */
+export function hasProviderApiKey(
+  config: EnabledAiConfig,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  const vars = PROVIDER_KEY_VARS[config.provider];
+  if (!vars) return true;
+  return vars.some((name) => Boolean(env[name]?.trim()));
+}
+
 /** Vendor-agnostic model via LangChain's `initChatModel`; one attempt per call (no SDK retries). */
 export async function defaultChatModelFactory(
   config: EnabledAiConfig,
 ): Promise<StructuredChatModel> {
+  // Lazy: zero-key and AI-off requests never load LangChain's universal provider loader.
+  const { initChatModel } = await import("langchain/chat_models/universal");
   return initChatModel(config.modelSpec, {
     maxRetries: 0,
     ...(config.temperature !== undefined ? { temperature: config.temperature } : {}),
@@ -110,7 +129,7 @@ export async function defaultChatModelFactory(
 }
 
 const NON_RETRYABLE =
-  /Cannot find (package|module)|Please install|Unable to import|Unable to infer model provider|Unsupported \{ modelProvider|Unsupported model|Invalid model|API key|authentication|Unauthorized|not configured|\b40[134]\b/i;
+  /Cannot find (package|module)|Please install|Unable to import|Unable to infer model provider|Unsupported \{ modelProvider|Unsupported model|Invalid model|API key|Missing credentials|authentication|Unauthorized|not configured|\b40[134]\b/i;
 
 /** True when retrying cannot help: missing provider package, auth/key problems, or bad config. */
 export function isNonRetryableAiError(err: unknown): boolean {

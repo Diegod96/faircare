@@ -8,7 +8,7 @@ import { createWriteStream, mkdirSync, renameSync, rmSync } from "node:fs";
 import { dirname } from "node:path";
 import { finished } from "node:stream/promises";
 
-export const FAIRCARE_USER_AGENT = "FairCare/0.1.0 (+https://github.com/Diegod96/faircare)";
+export const FAIRCARE_USER_AGENT = "FairCare/0.2.0 (+https://github.com/Diegod96/faircare)";
 
 export type ExpectedKind = "csv" | "json" | "text";
 

@@ -6,19 +6,202 @@ import { formatDirection, formatQualityScore, formatUsd, formatUsdCompact } from
 export const hospitalKey = (h: Pick<HospitalResult, "mrf_id" | "ccn">) => `${h.mrf_id}:${h.ccn}`;
 
 const W = 640;
-const H = 340;
-const M = { l: 64, r: 20, t: 16, b: 52 };
+const H = 360;
+const M = { l: 56, r: 24, t: 40, b: 46 };
 
 type Rated = HospitalResult & { quality: QualityMeasure & { score_numeric: number } };
+type Scale = "linear" | "log";
 
 const ticks = (lo: number, hi: number, n = 4) =>
   Array.from({ length: n + 1 }, (_, i) => lo + ((hi - lo) * i) / n);
+
+const yAxisTicks = (lo: number, hi: number, unit: QualityMeasure["score_unit"]) => {
+  if (unit === "stars_1_to_5") {
+    const start = Math.max(1, Math.ceil(lo));
+    const end = Math.min(5, Math.floor(hi));
+    if (end >= start) {
+      return Array.from({ length: end - start + 1 }, (_, i) => start + i);
+    }
+  }
+  return ticks(lo, hi);
+};
+
+/** 1–2–5 ticks per decade inside [10^lo, 10^hi]: denser on narrow spreads, thinner on wide ones. */
+export function logTicks(lo: number, hi: number): number[] {
+  const series = (steps: number[]) => {
+    const out: number[] = [];
+    for (let e = Math.floor(lo); e <= Math.ceil(hi); e++) {
+      for (const s of steps) {
+        const v = s * 10 ** e;
+        const lv = Math.log10(v);
+        if (lv >= lo - 1e-9 && lv <= hi + 1e-9) out.push(v);
+      }
+    }
+    return out;
+  };
+  if (hi - lo > 7) {
+    const stride = Math.max(1, Math.ceil((hi - lo) / 7));
+    const out: number[] = [];
+    for (let e = Math.ceil(lo); e <= Math.floor(hi); e += stride) {
+      out.push(10 ** e);
+    }
+    if (out.length >= 2) return out;
+  }
+  const base = series([1, 2, 5]);
+  const options =
+    base.length < 3 ? [series([1, 1.5, 2, 3, 4, 5, 7]), base] : [base, series([1, 3]), series([1])];
+  const nice = options.find((o) => o.length >= 2 && o.length <= 8);
+  if (nice) return nice;
+  const minV = 10 ** lo;
+  const maxV = 10 ** hi;
+  const seen = new Set<number>();
+  const out: number[] = [];
+  for (const lv of ticks(lo, hi, 4)) {
+    const raw = 10 ** lv;
+    const rounded =
+      [2, 3, 4]
+        .map((p) => Number(raw.toPrecision(p)))
+        .find((v) => v >= minV - 1e-9 && v <= maxV + 1e-9 && !seen.has(v)) ?? raw;
+    if (!seen.has(rounded)) {
+      seen.add(rounded);
+      out.push(rounded);
+    }
+  }
+  return out;
+}
+
+/** Accessible per-hospital colors, cycled deterministically in cohort order. */
+const PALETTE = [
+  {
+    fill: "fill-teal-600 dark:fill-teal-400",
+    stroke: "stroke-teal-600 dark:stroke-teal-400",
+    bg: "bg-teal-600 dark:bg-teal-400",
+  },
+  {
+    fill: "fill-blue-600 dark:fill-blue-400",
+    stroke: "stroke-blue-600 dark:stroke-blue-400",
+    bg: "bg-blue-600 dark:bg-blue-400",
+  },
+  {
+    fill: "fill-violet-600 dark:fill-violet-400",
+    stroke: "stroke-violet-600 dark:stroke-violet-400",
+    bg: "bg-violet-600 dark:bg-violet-400",
+  },
+  {
+    fill: "fill-amber-600 dark:fill-amber-400",
+    stroke: "stroke-amber-600 dark:stroke-amber-400",
+    bg: "bg-amber-600 dark:bg-amber-400",
+  },
+  {
+    fill: "fill-rose-600 dark:fill-rose-400",
+    stroke: "stroke-rose-600 dark:stroke-rose-400",
+    bg: "bg-rose-600 dark:bg-rose-400",
+  },
+  {
+    fill: "fill-cyan-700 dark:fill-cyan-300",
+    stroke: "stroke-cyan-700 dark:stroke-cyan-300",
+    bg: "bg-cyan-700 dark:bg-cyan-300",
+  },
+] as const;
+
+const KNOWN_SHORT_NAMES: Record<string, string> = {
+  "TEMPLE UNIVERSITY HOSPITAL": "Temple",
+  "MAIN LINE HOSPITAL LANKENAU": "Lankenau",
+  "PENNSYLVANIA HOSPITAL": "Penn Hosp.",
+  "THOMAS JEFFERSON UNIVERSITY HOSPITAL": "Jefferson",
+  "COOPER UNIVERSITY HOSPITAL": "Cooper",
+  "HOSPITAL OF THE UNIVERSITY OF PENNSYLVANIA": "HUP",
+};
+const GENERIC_WORDS = new Set(
+  "HOSPITAL HOSPITALS UNIVERSITY MEDICAL CENTER CENTRE HEALTH SYSTEM SYSTEMS INC LLC OF THE AND AT FOR CAMPUS REGIONAL COMMUNITY".split(
+    " ",
+  ),
+);
+const titleCase = (w: string) => (w.length > 1 ? w[0] + w.slice(1).toLowerCase() : w);
+const clip = (s: string, n = 18) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
+
+/**
+ * Short, unique chart labels: known CMS names map to their common short form; anything else drops
+ * generic words (Hospital, University, …) and grows word by word until no two labels collide.
+ */
+export function shortHospitalLabels(names: readonly string[]): string[] {
+  const parsed = names.map((name) => {
+    const norm = name.trim().replace(/\s+/g, " ").toUpperCase();
+    const allCaps = name === name.toUpperCase();
+    const words = name.trim().split(/\s+/);
+    const cased = allCaps ? words.map(titleCase) : words;
+    const core = cased.filter((w) => !GENERIC_WORDS.has(w.toUpperCase().replace(/[.,]/g, "")));
+    return { known: KNOWN_SHORT_NAMES[norm], core: core.length ? core : cased, full: cased };
+  });
+  const labels = parsed.map((p) => p.known ?? clip(p.core.slice(0, 2).join(" ")));
+  for (let pass = 3; pass <= 4; pass++) {
+    const dupes = labels.filter((l, i) => labels.indexOf(l) !== i);
+    if (dupes.length === 0) break;
+    labels.forEach((l, i) => {
+      const p = parsed[i];
+      if (!p || p.known || !dupes.includes(l)) return;
+      const words = pass === 4 ? p.full : p.core;
+      labels[i] = clip(words.slice(0, pass === 4 ? words.length : pass).join(" "), 24);
+    });
+  }
+  const seen = new Map<string, number>();
+  return labels.map((l) => {
+    const n = (seen.get(l) ?? 0) + 1;
+    seen.set(l, n);
+    return n === 1 ? l : `${l} (${n})`;
+  });
+}
+
+type Box = { x0: number; y0: number; x1: number; y1: number };
+const overlaps = (a: Box, b: Box) => a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1;
+const LABEL_H = 12;
+const labelWidth = (s: string) => s.length * 6.5 + 6;
 
 function Notice({ children }: { children: ReactNode }) {
   return (
     <p className="rounded-lg border border-slate-200 bg-slate-100 p-4 text-sm text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200">
       {children}
     </p>
+  );
+}
+
+const PILL =
+  "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 disabled:cursor-not-allowed disabled:opacity-50";
+const PILL_ON =
+  "border-teal-600 bg-teal-50 text-teal-900 dark:border-teal-400 dark:bg-teal-950 dark:text-teal-100";
+const PILL_OFF =
+  "border-slate-300 bg-white text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800";
+
+function TogglePill(props: { label: string; pressed: boolean; onToggle: () => void }) {
+  return (
+    <button
+      type="button"
+      aria-pressed={props.pressed}
+      onClick={props.onToggle}
+      className={`${PILL} ${props.pressed ? PILL_ON : PILL_OFF}`}
+    >
+      <span
+        aria-hidden="true"
+        className={`inline-flex size-3.5 items-center justify-center rounded-sm border ${
+          props.pressed
+            ? "border-teal-600 bg-teal-600 text-white dark:border-teal-400 dark:bg-teal-400 dark:text-slate-950"
+            : "border-slate-400 dark:border-slate-500"
+        }`}
+      >
+        {props.pressed && (
+          <svg viewBox="0 0 12 12" className="size-2.5" fill="none" aria-hidden="true">
+            <path
+              d="M2.5 6.5l2.5 2.5 4.5-5"
+              stroke="currentColor"
+              strokeWidth={2}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          </svg>
+        )}
+      </span>
+      {props.label}
+    </button>
   );
 }
 
@@ -30,7 +213,11 @@ export function ParetoChart(props: {
 }) {
   const { comparison: c, selectedKey, onSelect } = props;
   const [showGuide, setShowGuide] = useState(true);
+  const [showLabels, setShowLabels] = useState(true);
+  const [showRanges, setShowRanges] = useState(true);
+  const [scaleChoice, setScaleChoice] = useState<Scale>("linear");
   const [focusedKey, setFocusedKey] = useState<string | null>(null);
+  const [hoveredKey, setHoveredKey] = useState<string | null>(null);
   const rated = c.hospitals.filter((h): h is Rated => h.quality?.score_numeric != null);
 
   if (c.price_cohort_n === 0) {
@@ -55,7 +242,7 @@ export function ParetoChart(props: {
 
   const q0 = (rated[0] as Rated).quality;
   const lowerBetter = q0.direction === "lower_is_better";
-  const xs = rated.flatMap((h) => [h.mrf_min_usd, h.mrf_max_usd]);
+  const xs = rated.flatMap((h) => [h.mrf_min_usd, h.mrf_median_usd, h.mrf_max_usd]);
   const ys = rated.flatMap((h) =>
     [h.quality.score_numeric, h.quality.lower_estimate, h.quality.higher_estimate].filter(
       (v): v is number => v !== null,
@@ -66,10 +253,26 @@ export function ParetoChart(props: {
     return [lo - d * 0.08, hi + d * 0.08] as const;
   };
   const minX = Math.min(...xs);
-  const [x0Raw, x1] = pad(minX, Math.max(...xs));
-  const x0 = minX >= 0 ? Math.max(0, x0Raw) : x0Raw;
-  const [y0, y1] = pad(Math.min(...ys), Math.max(...ys));
-  const x = (v: number) => M.l + ((v - x0) / (x1 - x0)) * (W - M.l - M.r);
+  const maxX = Math.max(...xs);
+  const logAllowed = minX > 0;
+  const scale: Scale = logAllowed ? scaleChoice : "linear";
+  const plotW = W - M.l - M.r;
+
+  let x: (v: number) => number;
+  let xTicks: number[];
+  if (scale === "log") {
+    const [lx0, lx1] = pad(Math.log10(minX), Math.log10(maxX));
+    x = (v) => M.l + ((Math.log10(v) - lx0) / (lx1 - lx0)) * plotW;
+    xTicks = logTicks(lx0, lx1);
+  } else {
+    const [x0Raw, x1] = pad(minX, maxX);
+    const x0 = minX >= 0 ? Math.max(0, x0Raw) : x0Raw;
+    x = (v) => M.l + ((v - x0) / (x1 - x0)) * plotW;
+    xTicks = ticks(x0, x1);
+  }
+  const minY = Math.min(...ys);
+  const [y0Raw, y1] = pad(minY, Math.max(...ys));
+  const y0 = minY >= 0 ? Math.max(0, y0Raw) : y0Raw;
   const y = (v: number) => {
     const t = (v - y0) / (y1 - y0);
     return H - M.b - (lowerBetter ? 1 - t : t) * (H - M.t - M.b);
@@ -79,15 +282,119 @@ export function ParetoChart(props: {
   const frontier = rated
     .filter((h) => h.pareto_nondominated === true)
     .sort((a, b) => a.mrf_median_usd - b.mrf_median_usd);
+  const canGuide = distinguishable && frontier.length > 1;
+  const emphasis = canGuide && showGuide;
   const guide = frontier
     .map((h, i) => {
       const px = x(h.mrf_median_usd).toFixed(1);
       const py = y(h.quality.score_numeric).toFixed(1);
-      return i === 0 ? `M${px},${py}` : `H${px}V${py}`;
+      return `${i === 0 ? "M" : "L"}${px},${py}`;
     })
     .join("");
-  const summaryKey = focusedKey ?? selectedKey;
-  const summary = rated.find((h) => hospitalKey(h) === summaryKey);
+
+  const keys = rated.map(hospitalKey);
+  const shortNames = shortHospitalLabels(rated.map((h) => h.hospital_name));
+  const pointerKey = hoveredKey ?? focusedKey;
+  const activeKey = [pointerKey, selectedKey].find((k) => k !== null && keys.includes(k)) ?? null;
+  const summary = rated.find((h) => hospitalKey(h) === activeKey);
+
+  const points = rated.map((h, i) => {
+    const key = keys[i] as string;
+    const onFrontier = distinguishable && h.pareto_nondominated === true;
+    const active = key === activeKey;
+    let opacity = 1;
+    let r = 5.5;
+    let whisker = 0.55;
+    if (emphasis) {
+      r = onFrontier ? 6 : 4.5;
+      whisker = onFrontier ? 0.55 : 0.18;
+      opacity = onFrontier ? 1 : 0.28;
+      if (activeKey !== null && !active) {
+        opacity = onFrontier ? 0.7 : 0.22;
+        whisker = onFrontier ? 0.35 : 0.12;
+      }
+    }
+    if (active) {
+      opacity = 1;
+      r = 6.5;
+      whisker = 0.95;
+    }
+    return {
+      h,
+      key,
+      index: i,
+      name: shortNames[i] as string,
+      color: PALETTE[i % PALETTE.length] as (typeof PALETTE)[number],
+      onFrontier,
+      active,
+      opacity,
+      r,
+      whisker,
+      cx: x(h.mrf_median_usd),
+      cy: y(h.quality.score_numeric),
+    };
+  });
+  // Keep focusable SVG markers in a stable DOM order so hover/focus never moves a focused node.
+  const staticOrdered = [...points].sort(
+    (a, b) => Number(a.onFrontier) - Number(b.onFrontier) || a.index - b.index,
+  );
+  const activePoint = points.find((p) => p.active) ?? null;
+
+  // Direct labels: active first, then frontier by price, then the rest; first free candidate wins.
+  const labelled = showLabels
+    ? points
+        .filter((p) => p.active || !emphasis || p.onFrontier)
+        .sort(
+          (a, b) =>
+            Number(b.active) - Number(a.active) ||
+            Number(b.onFrontier) - Number(a.onFrontier) ||
+            a.h.mrf_median_usd - b.h.mrf_median_usd,
+        )
+    : [];
+  const placed: Box[] = [];
+  const dots: Box[] = points.map((p) => ({
+    x0: p.cx - p.r - 1,
+    y0: p.cy - p.r - 1,
+    x1: p.cx + p.r + 1,
+    y1: p.cy + p.r + 1,
+  }));
+  const labels = labelled.map((p) => {
+    const w = labelWidth(p.name);
+    const d = p.r + 4;
+    const candidates = [
+      { x: p.cx + d, y: p.cy - d, anchor: "start" as const },
+      { x: p.cx - d, y: p.cy - d, anchor: "end" as const },
+      { x: p.cx + d, y: p.cy + d + LABEL_H - 2, anchor: "start" as const },
+      { x: p.cx - d, y: p.cy + d + LABEL_H - 2, anchor: "end" as const },
+      { x: p.cx, y: p.cy - d - 2, anchor: "middle" as const },
+      { x: p.cx, y: p.cy + d + LABEL_H, anchor: "middle" as const },
+    ].map((cand) => {
+      const left =
+        cand.anchor === "start" ? cand.x : cand.anchor === "end" ? cand.x - w : cand.x - w / 2;
+      const box = { x0: left, y0: cand.y - LABEL_H + 2, x1: left + w, y1: cand.y + 2 };
+      const inBounds =
+        box.x0 >= M.l + 2 && box.x1 <= W - 6 && box.y0 >= M.t - 10 && box.y1 <= H - M.b - 2;
+      const hits =
+        placed.filter((b) => overlaps(b, box)).length +
+        dots.filter((b, j) => j !== p.index && overlaps(b, box)).length;
+      return { ...cand, box, inBounds, hits };
+    });
+    const best =
+      candidates.find((cand) => cand.inBounds && cand.hits === 0) ??
+      candidates.filter((cand) => cand.inBounds).sort((a, b) => a.hits - b.hits)[0] ??
+      (candidates[0] as (typeof candidates)[number]);
+    placed.push(best.box);
+    const dim = emphasis && activeKey !== null && !p.active;
+    return { p, x: best.x, y: best.y, anchor: best.anchor, opacity: dim ? 0.6 : 1 };
+  });
+
+  const measureLabel = clip(q0.measure_label, 56);
+  const captionParts = [
+    canGuide && showGuide
+      ? "Dashed line joins the price–quality frontier: no other hospital is both cheaper and better rated."
+      : null,
+    showRanges ? "Bars show each hospital's price range and quality interval." : null,
+  ].filter((part): part is string => part !== null);
 
   return (
     <figure className="space-y-3">
@@ -100,20 +407,86 @@ export function ParetoChart(props: {
           no hospital is shown as the best value.
         </p>
       )}
+      <div className="flex flex-wrap items-center gap-2">
+        {canGuide && (
+          <TogglePill
+            label="Pareto line"
+            pressed={showGuide}
+            onToggle={() => setShowGuide((v) => !v)}
+          />
+        )}
+        <TogglePill label="Labels" pressed={showLabels} onToggle={() => setShowLabels((v) => !v)} />
+        <TogglePill label="Ranges" pressed={showRanges} onToggle={() => setShowRanges((v) => !v)} />
+        {/* biome-ignore lint/a11y/useSemanticElements: a segmented switch, not a form fieldset. */}
+        <div
+          role="group"
+          aria-label="Price axis scale"
+          className="ml-auto inline-flex overflow-hidden rounded-full border border-slate-300 text-xs font-medium dark:border-slate-700"
+        >
+          {(["linear", "log"] as const).map((s) => (
+            <button
+              key={s}
+              type="button"
+              aria-pressed={scale === s}
+              disabled={s === "log" && !logAllowed}
+              title={
+                s === "log" && !logAllowed ? "Log scale needs every price above $0" : undefined
+              }
+              onClick={() => setScaleChoice(s)}
+              className={`px-3 py-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-teal-600 disabled:cursor-not-allowed disabled:opacity-40 ${
+                scale === s
+                  ? "bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900"
+                  : "bg-white text-slate-700 hover:bg-slate-100 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+              }`}
+            >
+              {s === "linear" ? "Linear" : "Log"}
+            </button>
+          ))}
+        </div>
+      </div>
       <svg viewBox={`0 0 ${W} ${H}`} className="h-auto w-full text-slate-500 dark:text-slate-400">
         <title>{`Price versus ${q0.measure_label} for ${rated.length} rated hospitals`}</title>
-        {ticks(x0, x1).map((t) => (
+        <text x={8} y={18} className="text-xs">
+          <tspan className="fill-slate-800 font-semibold dark:fill-slate-100">
+            {`↑ Better · ${measureLabel}`}
+          </tspan>
+          <tspan className="fill-current">{` (${formatDirection(q0)})`}</tspan>
+        </text>
+        {yAxisTicks(y0, y1, q0.score_unit).map((t) => (
+          <g key={`y${t}`}>
+            <line
+              x1={M.l}
+              x2={W - M.r}
+              y1={y(t)}
+              y2={y(t)}
+              strokeDasharray="2 5"
+              className="stroke-slate-300 dark:stroke-slate-700"
+            />
+            <text x={M.l - 8} y={y(t) + 4} textAnchor="end" className="fill-current text-[11px]">
+              {Number(t.toPrecision(3))}
+            </text>
+          </g>
+        ))}
+        <line
+          x1={M.l}
+          x2={W - M.r}
+          y1={H - M.b}
+          y2={H - M.b}
+          strokeWidth={1.25}
+          className="stroke-slate-500 dark:stroke-slate-400"
+        />
+        {xTicks.map((t) => (
           <g key={`x${t}`}>
             <line
               x1={x(t)}
               x2={x(t)}
-              y1={M.t}
-              y2={H - M.b}
-              className="stroke-slate-200 dark:stroke-slate-800"
+              y1={H - M.b}
+              y2={H - M.b + 4}
+              className="stroke-slate-500 dark:stroke-slate-400"
             />
             <text
               x={x(t)}
-              y={H - M.b + 16}
+              y={H - M.b + 18}
               textAnchor="middle"
               className="fill-current text-[11px]"
             >
@@ -121,78 +494,58 @@ export function ParetoChart(props: {
             </text>
           </g>
         ))}
-        {ticks(y0, y1).map((t) => (
-          <g key={`y${t}`}>
-            <line
-              x1={M.l}
-              x2={W - M.r}
-              y1={y(t)}
-              y2={y(t)}
-              className="stroke-slate-200 dark:stroke-slate-800"
-            />
-            <text x={M.l - 8} y={y(t) + 4} textAnchor="end" className="fill-current text-[11px]">
-              {Number(t.toPrecision(3))}
-            </text>
-          </g>
-        ))}
         <text
           x={(M.l + W - M.r) / 2}
-          y={H - 10}
+          y={H - 8}
           textAnchor="middle"
           className="fill-current text-xs"
         >
-          ← Lower price is better · Published price (USD)
+          {`← Lower price is better · Published price (USD${scale === "log" ? ", log scale" : ""})`}
         </text>
-        <text
-          transform={`translate(14 ${(M.t + H - M.b) / 2}) rotate(-90)`}
-          textAnchor="middle"
-          className="fill-current text-xs"
-        >
-          Better quality ↑ ({formatDirection(q0)})
-        </text>
-        {rated.map((h) => {
-          const cy = y(h.quality.score_numeric);
-          const cx = x(h.mrf_median_usd);
-          const { lower_estimate: lo, higher_estimate: hi } = h.quality;
-          return (
-            <g
-              key={`w${hospitalKey(h)}`}
-              className="stroke-slate-400 dark:stroke-slate-500"
-              strokeWidth={1.5}
-            >
-              <line
-                data-whisker="price"
-                x1={x(h.mrf_min_usd)}
-                x2={x(h.mrf_max_usd)}
-                y1={cy}
-                y2={cy}
-              />
-              <line x1={x(h.mrf_min_usd)} x2={x(h.mrf_min_usd)} y1={cy - 5} y2={cy + 5} />
-              <line x1={x(h.mrf_max_usd)} x2={x(h.mrf_max_usd)} y1={cy - 5} y2={cy + 5} />
-              {lo !== null && hi !== null && (
-                <>
-                  <line data-whisker="quality-ci" x1={cx} x2={cx} y1={y(lo)} y2={y(hi)} />
-                  <line x1={cx - 5} x2={cx + 5} y1={y(lo)} y2={y(lo)} />
-                  <line x1={cx - 5} x2={cx + 5} y1={y(hi)} y2={y(hi)} />
-                </>
-              )}
-            </g>
-          );
-        })}
-        {distinguishable && showGuide && frontier.length > 1 && (
+        {showRanges &&
+          staticOrdered.map(({ h, key, color, whisker, cx, cy }) => {
+            const { lower_estimate: lo, higher_estimate: hi } = h.quality;
+            return (
+              <g
+                key={`w${key}`}
+                className={`${color.stroke} pointer-events-none`}
+                strokeWidth={1.5}
+                opacity={whisker}
+              >
+                <line
+                  data-whisker="price"
+                  x1={x(h.mrf_min_usd)}
+                  x2={x(h.mrf_max_usd)}
+                  y1={cy}
+                  y2={cy}
+                />
+                <line x1={x(h.mrf_min_usd)} x2={x(h.mrf_min_usd)} y1={cy - 4} y2={cy + 4} />
+                <line x1={x(h.mrf_max_usd)} x2={x(h.mrf_max_usd)} y1={cy - 4} y2={cy + 4} />
+                {lo !== null && hi !== null && (
+                  <>
+                    <line data-whisker="quality-ci" x1={cx} x2={cx} y1={y(lo)} y2={y(hi)} />
+                    <line x1={cx - 4} x2={cx + 4} y1={y(lo)} y2={y(lo)} />
+                    <line x1={cx - 4} x2={cx + 4} y1={y(hi)} y2={y(hi)} />
+                  </>
+                )}
+              </g>
+            );
+          })}
+        {canGuide && showGuide && (
           <path
-            data-guide="frontier-step"
+            data-guide="frontier-line"
             d={guide}
             fill="none"
             strokeDasharray="6 4"
-            strokeWidth={2}
-            className="stroke-emerald-600 dark:stroke-emerald-400"
+            strokeWidth={2.25}
+            strokeLinejoin="round"
+            opacity={activeKey !== null ? 0.5 : 0.9}
+            className="pointer-events-none stroke-slate-900 dark:stroke-slate-100"
           />
         )}
-        {rated.map((h) => {
-          const key = hospitalKey(h);
-          const onFrontier = distinguishable && h.pareto_nondominated === true;
+        {staticOrdered.map(({ h, key, color, onFrontier, active, opacity, r, cx, cy }) => {
           const selected = key === selectedKey;
+          const crisp = emphasis && onFrontier;
           return (
             // biome-ignore lint/a11y/useSemanticElements: SVG markers cannot be <button> elements.
             <g
@@ -211,7 +564,9 @@ export function ParetoChart(props: {
               className="cursor-pointer outline-none [&:focus-visible>circle:first-child]:stroke-teal-500"
               onClick={() => onSelect(key)}
               onFocus={() => setFocusedKey(key)}
-              onBlur={() => setFocusedKey(null)}
+              onBlur={() => setFocusedKey((prev) => (prev === key ? null : prev))}
+              onMouseEnter={() => setHoveredKey(key)}
+              onMouseLeave={() => setHoveredKey((prev) => (prev === key ? null : prev))}
               onKeyDown={(e) => {
                 if (e.key === "Enter" || e.key === " ") {
                   e.preventDefault();
@@ -220,55 +575,112 @@ export function ParetoChart(props: {
               }}
             >
               <circle
-                cx={x(h.mrf_median_usd)}
-                cy={y(h.quality.score_numeric)}
+                cx={cx}
+                cy={cy}
                 r={13}
-                fill="none"
-                strokeWidth={3}
+                fill="transparent"
+                strokeWidth={2.5}
                 className={selected ? "stroke-teal-600 dark:stroke-teal-400" : "stroke-transparent"}
               />
-              <circle
-                cx={x(h.mrf_median_usd)}
-                cy={y(h.quality.score_numeric)}
-                r={onFrontier ? 8 : 6}
-                strokeWidth={2}
-                className={
-                  onFrontier
-                    ? "fill-emerald-500 stroke-emerald-900 dark:stroke-emerald-100"
-                    : "fill-slate-400 stroke-white dark:fill-slate-500 dark:stroke-slate-900"
-                }
-              />
+              {!active && (
+                <circle
+                  cx={cx}
+                  cy={cy}
+                  r={r}
+                  opacity={opacity}
+                  strokeWidth={crisp ? 1.75 : 1.5}
+                  className={`${color.fill} ${
+                    crisp
+                      ? "stroke-slate-900 dark:stroke-slate-100"
+                      : "stroke-white dark:stroke-slate-900"
+                  }`}
+                />
+              )}
             </g>
           );
         })}
-      </svg>
-      <figcaption className="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-slate-600 dark:text-slate-300">
-        {distinguishable && (
-          <span className="inline-flex items-center gap-1.5">
-            <span className="size-3 rounded-full border-2 border-emerald-900 bg-emerald-500" /> On
-            the price–quality frontier
-          </span>
-        )}
-        <span className="inline-flex items-center gap-1.5">
-          <span className="size-3 rounded-full bg-slate-400" />
-          {distinguishable ? "Higher cost or lower rated" : "Rated hospital"}
-        </span>
-        <span>Bars show each hospital's price range and quality interval.</span>
-        {distinguishable && frontier.length > 1 && (
-          <label className="inline-flex items-center gap-1.5">
-            <input
-              type="checkbox"
-              checked={showGuide}
-              onChange={(e) => setShowGuide(e.target.checked)}
+        {activePoint && (
+          <g data-active-overlay={activePoint.key} className="pointer-events-none">
+            <circle
+              cx={activePoint.cx}
+              cy={activePoint.cy}
+              r={activePoint.r + 3.5}
+              fill="none"
+              strokeWidth={2}
+              opacity={0.6}
+              className="stroke-teal-500 dark:stroke-teal-300"
             />
-            Show frontier guide
-          </label>
+            <circle
+              cx={activePoint.cx}
+              cy={activePoint.cy}
+              r={activePoint.r}
+              opacity={activePoint.opacity}
+              strokeWidth={1.75}
+              className={`${activePoint.color.fill} stroke-slate-900 dark:stroke-slate-100`}
+            />
+          </g>
         )}
-      </figcaption>
+        {labels.map(({ p, x: lx, y: ly, anchor, opacity }) => (
+          <text
+            key={`l${p.key}`}
+            data-label={p.key}
+            x={lx}
+            y={ly}
+            textAnchor={anchor}
+            opacity={opacity}
+            paintOrder="stroke"
+            strokeWidth={3}
+            strokeLinejoin="round"
+            className="pointer-events-none fill-slate-800 stroke-white text-[11px] font-medium dark:fill-slate-100 dark:stroke-slate-900"
+          >
+            {p.name}
+          </text>
+        ))}
+      </svg>
+      <ul className="flex flex-wrap gap-2" aria-label="Hospitals in chart">
+        {points.map((p) => {
+          const selected = p.key === selectedKey;
+          const muted = emphasis && !p.onFrontier && !p.active;
+          return (
+            <li key={`p${p.key}`}>
+              <button
+                type="button"
+                aria-pressed={selected}
+                title={p.h.hospital_name}
+                onClick={() => onSelect(p.key)}
+                onMouseEnter={() => setHoveredKey(p.key)}
+                onMouseLeave={() => setHoveredKey((prev) => (prev === p.key ? null : prev))}
+                onFocus={() => setFocusedKey(p.key)}
+                onBlur={() => setFocusedKey((prev) => (prev === p.key ? null : prev))}
+                className={`${PILL} ${
+                  selected
+                    ? PILL_ON
+                    : muted
+                      ? "border-slate-200 bg-white text-slate-500 hover:border-slate-300 hover:bg-slate-100 hover:text-slate-700 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400 dark:hover:border-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                      : PILL_OFF
+                }`}
+              >
+                <span aria-hidden="true" className={`size-2.5 rounded-full ${p.color.bg}`} />
+                {p.name}
+                {p.onFrontier && (
+                  <span className="rounded-full bg-slate-900 px-1.5 text-[10px] font-semibold uppercase tracking-wide text-white dark:bg-slate-100 dark:text-slate-900">
+                    Frontier
+                  </span>
+                )}
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+      {captionParts.length > 0 && (
+        <figcaption className="text-xs text-slate-600 dark:text-slate-300">
+          {captionParts.join(" ")}
+        </figcaption>
+      )}
       <p aria-live="polite" className="text-sm text-slate-700 dark:text-slate-200">
         {summary
           ? `${summary.hospital_name}: median published rate ${formatUsd(summary.mrf_median_usd)} (range ${formatUsd(summary.mrf_min_usd)}–${formatUsd(summary.mrf_max_usd)}); ${summary.quality.measure_label} ${formatQualityScore(summary.quality)}, ${formatDirection(summary.quality)}.`
-          : "Select a marker (Tab, then Enter) to see a hospital's details."}
+          : "Hover or select a hospital (Tab, then Enter) to see its details."}
       </p>
     </figure>
   );

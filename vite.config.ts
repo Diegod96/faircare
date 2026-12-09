@@ -8,5 +8,5 @@ export default defineConfig({
   build: { outDir: "../../dist/web", emptyOutDir: true },
   // MapLibre v6 spawns its worker with { type: "module" }, so emit the worker bundle as ESM.
   worker: { format: "es" },
-  server: { proxy: { "/api": `http://localhost:${process.env.PORT ?? 8787}` } },
+  server: { proxy: { "/api/": `http://localhost:${process.env.PORT ?? 8787}` } },
 });
