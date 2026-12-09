@@ -1,5 +1,6 @@
-// v0.2 guards: hospitals.phl.json shape (incl. CHOP and Bryn Mawr), content-based MRF format
-// sniffing that rejects binary archives, and the CI workflow. 100% offline: temp files only.
+// v0.2 guards: hospitals.phl.json shape (incl. CHOP, Bryn Mawr, St. Christopher's, Roxborough),
+// LICENSE, content-based MRF format sniffing that rejects binary archives, and the CI workflow.
+// 100% offline: temp files only.
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,8 +19,8 @@ const byCcn = (ccn: string) => {
 };
 
 describe("hospitals.phl.json", () => {
-  it("lists 16 hospitals across 7 health systems with unique 6-digit CCNs", () => {
-    expect(config.hospitals).toHaveLength(16);
+  it("lists 26 hospitals across 10 health systems with unique 6-digit CCNs", () => {
+    expect(config.hospitals).toHaveLength(26);
     expect(new Set(config.hospitals.map((h) => h.health_system))).toEqual(
       new Set([
         "Penn Medicine",
@@ -29,6 +30,9 @@ describe("hospitals.phl.json", () => {
         "Main Line Health",
         "Redeemer Health",
         "Cooper University Health Care",
+        "Virtua Health",
+        "Tower Health",
+        "Prime Healthcare",
       ]),
     );
     const ccns = config.hospitals.map((h) => h.ccn);
@@ -75,6 +79,40 @@ describe("hospitals.phl.json", () => {
     expect(brynMawr.mrf_url_source).toBe("live_cms_hpt");
     expect(new URL(brynMawr.mrf_url).pathname).toMatch(/\.xlsx$/i);
     expect(new URL(brynMawr.mrf_url).host).toBe(new URL(brynMawr.cms_hpt_url).host);
+  });
+
+  it("includes St. Christopher's Hospital for Children (393307) as Tower Health's unrated specialty hospital", () => {
+    const stChris = byCcn("393307");
+    expect(stChris.health_system).toBe("Tower Health");
+    expect(stChris.is_unrated_specialty).toBe(true);
+    expect(stChris.type_2_npis).toContain("1194368167");
+    expect(new URL(stChris.mrf_url).host).toBe("towerhealth.org");
+  });
+
+  it("keeps Roxborough Memorial Hospital's (390304) live JSON MRF URL under Prime Healthcare", () => {
+    const rox = byCcn("390304");
+    expect(rox.health_system).toBe("Prime Healthcare");
+    expect(rox.is_unrated_specialty).toBe(false);
+    expect(rox.mrf_url_source).toBe("live_cms_hpt");
+    expect(new URL(rox.mrf_url).pathname).toMatch(/\.json$/i);
+    expect(new URL(rox.mrf_url).host).toBe("roxboroughmemorial.com");
+  });
+
+  it("every policy_url_hint host is in that hospital's allowed_policy_hosts", () => {
+    for (const h of config.hospitals) {
+      if (h.policy_url_hint === null) continue;
+      expect(h.allowed_policy_hosts).toContain(new URL(h.policy_url_hint).host);
+    }
+  });
+});
+
+describe("LICENSE", () => {
+  it("is the MIT license for 2026 Diego Delgado, matching package.json", () => {
+    const license = readFileSync(join(repoRoot, "LICENSE"), "utf8");
+    expect(license).toMatch(/^MIT License/);
+    expect(license).toContain("Copyright (c) 2026 Diego Delgado");
+    const pkg = JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8"));
+    expect(pkg.license).toBe("MIT");
   });
 });
 
