@@ -1,4 +1,4 @@
-import type { KeyboardEvent } from "react";
+import type { KeyboardEvent, Ref } from "react";
 import type { BillingClass } from "../../shared/ingest-schemas.js";
 import type {
   ComparisonResult,
@@ -89,6 +89,8 @@ function HospitalRows(props: {
   rated: boolean;
   selectedKey: string | null;
   sourceKey?: string | null;
+  sourcePanelId?: string;
+  sourceTriggerRef?: Ref<HTMLButtonElement>;
   onSelect: (key: string) => void;
   onViewSource: (h: HospitalResult) => void;
 }) {
@@ -104,6 +106,7 @@ function HospitalRows(props: {
       {rows.map((h, i) => {
         const key = hospitalKey(h);
         const checked = key === selectedKey;
+        const sourceExpanded = key === props.sourceKey;
         const badge = paretoBadge(h, c.quality_distinguishable);
         return (
           <div
@@ -175,7 +178,9 @@ function HospitalRows(props: {
               <button
                 type="button"
                 className="btn-secondary"
-                aria-expanded={props.sourceKey === key}
+                ref={sourceExpanded ? props.sourceTriggerRef : undefined}
+                aria-expanded={sourceExpanded}
+                aria-controls={sourceExpanded ? props.sourcePanelId : undefined}
                 onClick={() => props.onViewSource(h)}
               >
                 View source
@@ -205,6 +210,8 @@ export function HospitalList(props: {
   billingClass?: BillingClass;
   selectedKey: string | null;
   sourceKey?: string | null;
+  sourcePanelId?: string;
+  sourceTriggerRef?: Ref<HTMLButtonElement>;
   onSelect: (key: string) => void;
   onViewSource: (h: HospitalResult) => void;
 }) {
@@ -213,6 +220,8 @@ export function HospitalList(props: {
     comparison: c,
     selectedKey: props.selectedKey,
     sourceKey: props.sourceKey,
+    sourcePanelId: props.sourcePanelId,
+    sourceTriggerRef: props.sourceTriggerRef,
     onSelect: props.onSelect,
     onViewSource: props.onViewSource,
   };

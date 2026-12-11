@@ -732,6 +732,29 @@ describe("ParetoChart", () => {
 });
 
 describe("HospitalList", () => {
+  it("associates the expanded hospital button with the inline source panel", () => {
+    const rated = hospital("990101", 800, { quality: quality(1, null, null) });
+    const unrated = hospital("993301", 800, { mrf_id: rated.mrf_id });
+    const cohort = ratedComparison(false, { hospitals: [rated], unrated_hospitals: [unrated] });
+    const props = { comparison: cohort, query: IBX, selectedKey: null, onSelect: noop };
+
+    for (const sourceFor of [rated, unrated]) {
+      const out = html(createElement(ComparisonView, { ...props, sourceFor }));
+      const panelId = out.match(/<section id="([^"]+)" aria-label="Price source"/)?.[1];
+      expect(panelId).toBeTruthy();
+      expect(out).toContain(`aria-expanded="true" aria-controls="${panelId}">View source`);
+      expect(count(out, 'aria-expanded="true"')).toBe(1);
+      expect(out).toContain('aria-expanded="false">View source');
+      expect(text(out)).toContain(`Source for ${sourceFor.hospital_name}`);
+      expect(out).toContain('id="hospitals-heading" tabindex="-1"');
+      expect(out).not.toContain('role="dialog"');
+    }
+
+    const collapsed = html(createElement(ComparisonView, props));
+    expect(count(collapsed, 'aria-expanded="false">View source')).toBe(2);
+    expect(collapsed).not.toContain('aria-label="Price source"');
+  });
+
   it("renders the unrated specialty lane separately with its cohort explanation", () => {
     const c = ratedComparison(false, {
       price_cohort_n: 4,

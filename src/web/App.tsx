@@ -1,5 +1,5 @@
 import { keepPreviousData, skipToken, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import type { ComparisonResult, HospitalResult, InsuranceMode } from "../shared/schemas.js";
 import {
   briefQueryKey,
@@ -232,13 +232,24 @@ export function ComparisonView(props: {
   onInsuranceModeChange?: (mode: InsuranceMode) => void;
   mapInitialStatus?: MapStatus;
 }) {
-  const { comparison: c, query } = props;
+  const { comparison: c, query, sourceFor, onCloseSource } = props;
+  const hospitalsHeadingRef = useRef<HTMLHeadingElement>(null);
+  const sourceTriggerRef = useRef<HTMLButtonElement>(null);
   const sourceRef = useRef<HTMLElement>(null);
+  const sourcePanelId = useId();
   useEffect(() => {
-    if (props.sourceFor) {
+    if (sourceFor) {
       sourceRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
     }
-  }, [props.sourceFor]);
+  }, [sourceFor]);
+
+  const closeSource = () => {
+    onCloseSource?.();
+    const trigger = sourceTriggerRef.current;
+    const focusTarget = trigger?.isConnected ? trigger : hospitalsHeadingRef.current;
+    focusTarget?.focus();
+  };
+
   return (
     <div className="space-y-6">
       <div className="space-y-2">
@@ -267,30 +278,42 @@ export function ComparisonView(props: {
             />
           </div>
           <section aria-labelledby="hospitals-heading" className="space-y-3">
-            <h2 id="hospitals-heading" className="text-lg font-semibold">
+            <h2
+              id="hospitals-heading"
+              ref={hospitalsHeadingRef}
+              tabIndex={-1}
+              className="text-lg font-semibold"
+            >
               Hospitals
             </h2>
             <HospitalList
               comparison={c}
               billingClass={query.billing_class}
               selectedKey={props.selectedKey}
-              sourceKey={props.sourceFor ? hospitalKey(props.sourceFor) : null}
+              sourceKey={sourceFor ? hospitalKey(sourceFor) : null}
+              sourcePanelId={sourcePanelId}
+              sourceTriggerRef={sourceTriggerRef}
               onSelect={props.onSelect}
               onViewSource={props.onViewSource ?? (() => {})}
             />
-            {props.sourceFor && (
-              <section ref={sourceRef} aria-label="Price source" className="card space-y-2">
+            {sourceFor && (
+              <section
+                id={sourcePanelId}
+                ref={sourceRef}
+                aria-label="Price source"
+                className="card space-y-2"
+              >
                 <div className="flex items-center justify-between gap-2">
-                  <h3 className="font-semibold">Source for {props.sourceFor.hospital_name}</h3>
-                  <button type="button" className="btn-secondary" onClick={props.onCloseSource}>
+                  <h3 className="font-semibold">Source for {sourceFor.hospital_name}</h3>
+                  <button type="button" className="btn-secondary" onClick={closeSource}>
                     Close
                   </button>
                 </div>
                 <ProvenancePanel
                   params={{
                     snapshot_id: c.snapshot_id,
-                    mrf_id: props.sourceFor.mrf_id,
-                    ccn: props.sourceFor.ccn,
+                    mrf_id: sourceFor.mrf_id,
+                    ccn: sourceFor.ccn,
                     code_type: query.code_type,
                     billing_code: query.billing_code,
                   }}
