@@ -1,11 +1,7 @@
-import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
-  copyFileSync,
-  type Dirent,
   lstatSync,
   mkdirSync,
-  readdirSync,
   readFileSync,
   realpathSync,
   rmdirSync,
@@ -13,13 +9,17 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
-import { parseArgs, promisify } from "node:util";
+import { pathToFileURL } from "node:url";
+import { parseArgs } from "node:util";
 import { createDb } from "../server/db.js";
 import { assertSafeSnapshotsRoot, loadManifest, type Snapshot } from "../server/manifest.js";
 import { HospitalsConfigSchema } from "../shared/ingest-schemas.js";
 import { FinancialAidConfigSchema, ShoppableCms70ConfigSchema } from "../shared/schemas.js";
-import type { CharityCareOptions, CharityCareSummary } from "./charity-care.js";
+import {
+  type CharityCareOptions,
+  type CharityCareSummary,
+  runCharityCareIngest,
+} from "./charity-care.js";
 import { type IngestOptions, type IngestSummary, runIngest } from "./ingest.js";
 import { coverageFailures, readRefreshCoverage } from "./refresh-coverage.js";
 import { type Cms70CohortGateReport, evaluateCms70CohortGate } from "./report-cohorts.js";
@@ -33,7 +33,10 @@ const isFsError = (error: unknown, code: string) =>
   (error as NodeJS.ErrnoException | undefined)?.code === code;
 const readJson = (path: string): unknown => JSON.parse(readFileSync(path, "utf8"));
 
-type PolicyReport = Pick<CharityCareSummary, "snapshot_id" | "financial_aid_rows" | "hospitals">;
+type PolicyReport = Pick<
+  CharityCareSummary,
+  "snapshot_id" | "financial_aid_rows" | "hospitals" | "parser_version"
+>;
 type PriceReport = Pick<IngestSummary, "snapshot_id" | "cms" | "pecos">;
 
 type RefreshOptions = {
@@ -91,58 +94,9 @@ function clearStagedSnapshots(stageDir: string) {
   rmSync(join(stageDir, MANIFEST_FILE), { force: true });
 }
 
-// Compatibility with the legacy CLI's local PDF cache. The staged copy is isolated from live data.
-function seedPolicyCache(dataDir: string, stageDir: string) {
-  const source = join(dataDir, "charity-care-cache");
-  const dest = join(stageDir, "charity-care-cache");
-  realDirectory(dest);
-  let entries: Dirent[];
-  try {
-    entries = readdirSync(source, { withFileTypes: true });
-  } catch (error) {
-    if (isFsError(error, "ENOENT")) return;
-    throw error;
-  }
-  for (const entry of entries) {
-    if (entry.isFile() && /^[a-f0-9]{64}_[A-Za-z0-9._-]+\.json$/.test(entry.name)) {
-      copyFileSync(join(source, entry.name), join(dest, entry.name));
-    }
-  }
-}
-
-async function runPoliciesWithoutCredentials(options: CharityCareOptions): Promise<PolicyReport> {
-  const env = { ...process.env };
-  delete env.LLAMA_CLOUD_API_KEY;
-  const args = [
-    "--import",
-    "tsx",
-    fileURLToPath(new URL("./charity-care.ts", import.meta.url)),
-    "--data-dir",
-    options.dataDir ?? DEFAULT_DATA_DIR,
-    "--snapshot-id",
-    options.snapshotId ?? "",
-    "--config",
-    options.configPath ?? "config/hospitals.phl.json",
-    "--verified",
-    options.verifiedPath ?? "config/financial-aid-verified.json",
-  ];
-  try {
-    const { stdout } = await promisify(execFile)(process.execPath, args, { env });
-    const separator = "[SUMMARY]\n";
-    const boundary = stdout.lastIndexOf(separator);
-    if (boundary === -1) throw new Error("Policy CLI output is missing its JSON summary");
-    options.log?.(stdout.slice(0, boundary).trimEnd());
-    return JSON.parse(stdout.slice(boundary + separator.length)) as PolicyReport;
-  } catch (error) {
-    const output = error as { stdout?: string; stderr?: string };
-    if (output.stdout?.trim()) options.log?.(output.stdout.trimEnd());
-    throw new Error(output.stderr?.trim() || message(error), { cause: error });
-  }
-}
-
 const defaultSteps: RefreshSteps = {
   prices: runIngest,
-  policies: runPoliciesWithoutCredentials,
+  policies: runCharityCareIngest,
   gate: evaluateCms70CohortGate,
 };
 
@@ -223,7 +177,6 @@ export async function runRefresh(
     realDirectory(workDir);
     stageDir = workDir;
     clearStagedSnapshots(stageDir);
-    seedPolicyCache(dataDir, stageDir);
     realDirectory(join(stageDir, "mrf-cache"));
     const stageLog = (line: string) => log(`[staging] ${line.replaceAll("\n", "\n[staging] ")}`);
 
@@ -232,6 +185,7 @@ export async function runRefresh(
       dataDir: stageDir,
       configPath,
       aliasesPath: options.aliasesPath,
+      allowPartial: false,
       snapshotId: `${id}-prices`,
       log: stageLog,
       now,
@@ -256,8 +210,10 @@ export async function runRefresh(
       dataDir: stageDir,
       configPath,
       verifiedPath,
+      parsePdfs: false,
       snapshotId: id,
       log: stageLog,
+      now,
     });
     const byCcn = new Map(report.policy.hospitals.map((hospital) => [hospital.ccn, hospital]));
     const policyFailures = config.hospitals.flatMap(({ ccn }) => {

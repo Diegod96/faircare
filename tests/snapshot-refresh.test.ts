@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -22,6 +23,8 @@ type Steps = NonNullable<Parameters<typeof runRefresh>[1]>;
 type FixtureOptions = NonNullable<Parameters<typeof buildWorkedFixture>[1]>;
 const NOW = new Date("2026-12-11T00:00:00.000Z");
 const POLICY_HOST = "policies.synthetic-health.example";
+const INGEST_REPORT = '{"status":"published","partial":false}\n';
+const NO_POLICIES = { financial_aid_policies: { ...TABLES.financial_aid_policies, rows: [] } };
 const HOSPITAL = {
   health_system: "Synthetic Riverside Health",
   ccn: "990001",
@@ -64,22 +67,44 @@ const options = () => ({
   now: () => NOW,
   log: () => undefined,
 });
-const writeConfig = (ccn = HOSPITAL.ccn) =>
+const writeConfig = (ccn = HOSPITAL.ccn, policyUrl: string | null = null) =>
   writeFileSync(
     configPath,
     JSON.stringify({
       region: "fixture",
       verified_on: "2026-12-01",
-      hospitals: [{ ...HOSPITAL, ccn }],
+      hospitals: [{ ...HOSPITAL, ccn, policy_url_hint: policyUrl }],
+    }),
+  );
+
+const writeVerified = (pdfSha256: unknown, pageNumber: unknown = 2) =>
+  writeFileSync(
+    verifiedPath,
+    JSON.stringify({
+      allowed_policy_hosts: [POLICY_HOST],
+      entries: [
+        {
+          ccn: HOSPITAL.ccn,
+          pdf_sha256: pdfSha256,
+          page_number: pageNumber,
+          verified_excerpt: "Reviewed fixture text",
+          fpl_free_care_max_pct: 250,
+          fpl_discount_max_pct: 400,
+          verified_by: "Fixture reviewer",
+          verified_at: "2026-12-01",
+        },
+      ],
     }),
   );
 
 function stagedSteps(finalFixture?: FixtureOptions): Required<Steps> {
   return {
-    prices: async ({ dataDir = "", snapshotId = "" }) => {
+    prices: async ({ dataDir = "", snapshotId = "", allowPartial }) => {
       expect(dataDir).toBe(join(dir, ".refresh-stage"));
+      expect(allowPartial).toBe(false);
       expect(readFileSync(manifestPath, "utf8")).toBe(previous);
-      await snapshot(dataDir, snapshotId);
+      await snapshot(dataDir, snapshotId, { tableOverrides: NO_POLICIES });
+      writeFileSync(join(dataDir, "snapshots", snapshotId, "ingest-report.json"), INGEST_REPORT);
       return {
         snapshot_id: snapshotId,
         cms: { status: "ok", datasets: [], hospitals_missing_from_cms: [] },
@@ -90,9 +115,10 @@ function stagedSteps(finalFixture?: FixtureOptions): Required<Steps> {
       expect(loadManifest(dataDir).snapshot_id).toBe(`${snapshotId}-prices`);
       expect(readFileSync(manifestPath, "utf8")).toBe(previous);
       await snapshot(dataDir, snapshotId, finalFixture);
-      writeFileSync(join(dataDir, "snapshots", snapshotId, "ingest-report.json"), "{}");
+      writeFileSync(join(dataDir, "snapshots", snapshotId, "ingest-report.json"), INGEST_REPORT);
       return {
         snapshot_id: snapshotId,
+        parser_version: null,
         financial_aid_rows: TABLES.financial_aid_policies.rows.length,
         hospitals: [
           {
@@ -123,32 +149,19 @@ beforeEach(async () => {
   manifestPath = join(dir, "manifest.json");
   configPath = join(dir, "hospitals.json");
   verifiedPath = join(dir, "verified.json");
-  const [ccn, , hash, page] =
+  const [, , hash, page] =
     TABLES.financial_aid_policies.rows.find(([ccn]) => ccn === HOSPITAL.ccn) ?? [];
-  writeFileSync(
-    verifiedPath,
-    JSON.stringify({
-      allowed_policy_hosts: [POLICY_HOST],
-      entries: [
-        {
-          ccn,
-          pdf_sha256: hash,
-          page_number: page,
-          verified_excerpt: "Reviewed fixture text",
-          fpl_free_care_max_pct: 250,
-          fpl_discount_max_pct: 400,
-          verified_by: "Fixture reviewer",
-          verified_at: "2026-12-01",
-        },
-      ],
-    }),
-  );
+  writeVerified(hash, page);
   writeConfig();
   await snapshot(dir, "known-good");
   previous = readFileSync(manifestPath, "utf8");
 });
 
-afterEach(() => rmSync(dir, { recursive: true, force: true }));
+afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
+  rmSync(dir, { recursive: true, force: true });
+});
 
 describe("scheduled refresh", () => {
   it("activates only the enriched candidate and preserves the previous manifest and snapshot", async () => {
@@ -344,7 +357,56 @@ describe("scheduled refresh", () => {
     expect(readFileSync(manifestPath, "utf8")).toBe(previous);
   });
 
-  it("runs the real policy CLI on an offline no-URL fixture and reports on-disk status", async () => {
+  it.each([
+    { outcome: "unparsed_pdf", verified: false },
+    { outcome: "verified_pdf", verified: true },
+  ])(
+    "activates a $outcome through the policy API without OCR and preserves the ingest report",
+    async ({ outcome, verified }) => {
+      const pdf = "%PDF-1.4\n% synthetic refresh fixture\n%%EOF\n";
+      const hash = createHash("sha256").update(pdf).digest("hex");
+      const policyUrl = `https://${POLICY_HOST}/refresh.pdf`;
+      writeConfig(HOSPITAL.ccn, policyUrl);
+      if (verified) writeVerified(hash);
+      await snapshot(dir, "without-reviewed-policy", { tableOverrides: NO_POLICIES });
+      previous = readFileSync(manifestPath, "utf8");
+
+      vi.stubEnv("LLAMA_CLOUD_API_KEY", "");
+      const fetchPolicy = vi.fn<typeof fetch>(
+        async () => new Response(pdf, { headers: { "content-type": "application/pdf" } }),
+      );
+      vi.stubGlobal("fetch", fetchPolicy);
+      const { prices, gate } = stagedSteps();
+      const result = await runRefresh(options(), { prices, gate });
+      expect(result).toMatchObject({
+        status: "activated",
+        previous_coverage: { hospitals_with_verified_policies: 0 },
+        policy: {
+          parser_version: null,
+          hospitals: [
+            { outcome, verified_match: verified, pdf_sha256: hash, policy_url: policyUrl },
+          ],
+        },
+        coverage: {
+          hospitals: expect.arrayContaining([
+            expect.objectContaining({
+              ccn: HOSPITAL.ccn,
+              financial_aid: true,
+              financial_aid_verified: verified,
+            }),
+          ]),
+        },
+      });
+      expect(fetchPolicy).toHaveBeenCalledTimes(1);
+      expect(fetchPolicy.mock.calls[0]?.[0]).toBe(policyUrl);
+      expect(
+        readFileSync(join(dir, "snapshots", result.run_id, "ingest-report.json"), "utf8"),
+      ).toBe(INGEST_REPORT);
+      expect(existsSync(join(dir, ".refresh-stage", "charity-care-cache"))).toBe(false);
+    },
+  );
+
+  it("runs the policy API on an offline no-URL fixture and reports on-disk status", async () => {
     const steps = stagedSteps();
     const result = await runRefresh(options(), { prices: steps.prices, gate: steps.gate });
     expect(result.policy?.hospitals).toMatchObject([{ ccn: "990001", outcome: "no_policy_url" }]);
