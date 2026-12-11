@@ -1,0 +1,289 @@
+import { execFile } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { promisify } from "node:util";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { runRefresh } from "../src/cli/refresh.js";
+import { evaluateCms70CohortGate } from "../src/cli/report-cohorts.js";
+import { loadManifest, publishManifest } from "../src/server/manifest.js";
+import { ManifestSchema } from "../src/shared/schemas.js";
+import { buildWorkedFixture, TABLES } from "./fixtures/worked-comparison/build-fixture.js";
+
+type Steps = NonNullable<Parameters<typeof runRefresh>[1]>;
+type FixtureOptions = NonNullable<Parameters<typeof buildWorkedFixture>[1]>;
+const NOW = new Date("2026-12-11T00:00:00.000Z");
+const HOSPITAL = {
+  health_system: "Synthetic Riverside Health",
+  ccn: "990001",
+  hospital_name: "Synthetic Riverside Medical Center",
+  campus_names: ["Riverside Main Campus"],
+  address: "1 Fixture Road",
+  city: "Philadelphia",
+  state: "PA",
+  zip_code: "19104",
+  lat: 39.9612,
+  lon: -75.1983,
+  coordinates_source: "fixture",
+  cms_hpt_url: "https://synthetic-health.example/cms-hpt.txt",
+  mrf_url: "https://synthetic-health.example/riverside.json",
+  mrf_url_source: "live_cms_hpt",
+  type_2_npis: ["1234567890"],
+  allowed_policy_hosts: ["synthetic-health.example"],
+  policy_url_hint: null,
+};
+
+async function snapshot(dataDir: string, snapshotId: string, opts: FixtureOptions = {}) {
+  await buildWorkedFixture(dataDir, { ...opts, snapshotId });
+  const manifest = ManifestSchema.parse(
+    JSON.parse(readFileSync(join(dataDir, "manifest.json"), "utf8")),
+  );
+  // The data are synthetic. Set the production flag solely to exercise the activation path.
+  publishManifest(dataDir, { ...manifest, is_synthetic_demo: false });
+}
+
+let dir: string;
+let manifestPath: string;
+let configPath: string;
+let previous: string;
+
+const options = () => ({ dataDir: dir, configPath, now: () => NOW, log: () => undefined });
+const writeConfig = (ccn = HOSPITAL.ccn) =>
+  writeFileSync(
+    configPath,
+    JSON.stringify({
+      region: "fixture",
+      verified_on: "2026-12-01",
+      hospitals: [{ ...HOSPITAL, ccn }],
+    }),
+  );
+
+function stagedSteps(finalFixture?: FixtureOptions): Required<Steps> {
+  return {
+    prices: async ({ dataDir = "", snapshotId = "" }) => {
+      expect(dataDir).toBe(join(dir, ".refresh-stage"));
+      expect(readFileSync(manifestPath, "utf8")).toBe(previous);
+      await snapshot(dataDir, snapshotId);
+      return {
+        snapshot_id: snapshotId,
+        cms: { status: "ok", datasets: [], hospitals_missing_from_cms: [] },
+        pecos: { status: "ok", dataset_id: "fixture", hospitals: [] },
+      };
+    },
+    policies: async ({ dataDir = "", snapshotId = "" }) => {
+      expect(loadManifest(dataDir).snapshot_id).toBe(`${snapshotId}-prices`);
+      expect(readFileSync(manifestPath, "utf8")).toBe(previous);
+      await snapshot(dataDir, snapshotId, finalFixture);
+      writeFileSync(join(dataDir, "snapshots", snapshotId, "ingest-report.json"), "{}");
+      return {
+        snapshot_id: snapshotId,
+        financial_aid_rows: TABLES.financial_aid_policies.rows.length,
+        hospitals: [
+          {
+            ccn: HOSPITAL.ccn,
+            outcome: "html_link",
+            url_source: "policy_url_hint",
+            requested_url: "https://synthetic-health.example/policies",
+            policy_url: "https://synthetic-health.example/policies",
+            pdf_sha256: null,
+            rows: 1,
+            verified_match: false,
+            error: null,
+          },
+        ],
+      };
+    },
+    gate: async (...args) => {
+      const report = await evaluateCms70CohortGate(...args);
+      return { ...report, passed: true, failure_reasons: [] };
+    },
+  };
+}
+
+beforeEach(async () => {
+  dir = mkdtempSync(join(tmpdir(), "faircare-refresh-"));
+  // macOS resolves the /var symlink when the runner canonicalizes the data root.
+  dir = realpathSync(dir);
+  manifestPath = join(dir, "manifest.json");
+  configPath = join(dir, "hospitals.json");
+  writeConfig();
+  await snapshot(dir, "known-good");
+  previous = readFileSync(manifestPath, "utf8");
+});
+
+afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+describe("scheduled refresh", () => {
+  it("activates only the enriched candidate and preserves the previous manifest and snapshot", async () => {
+    const result = await runRefresh(options(), stagedSteps());
+    expect(result).toMatchObject({
+      status: "activated",
+      previous_snapshot_id: "known-good",
+      cohort_gate: { passed: true },
+      active: { snapshot_id: result.run_id, age_seconds: 864000 },
+      coverage: {
+        mrf_source_dates: expect.arrayContaining([{ mrf_id: "M1", last_updated_on: "2026-11-01" }]),
+      },
+    });
+    expect(loadManifest(dir).snapshot_id).toBe(result.run_id);
+    const backup = readFileSync(result.rollback_manifest ?? "", "utf8");
+    expect(backup).toBe(previous);
+    expect(existsSync(join(dir, "snapshots", "known-good", "rates.parquet"))).toBe(true);
+    expect(existsSync(join(dir, "snapshots", result.run_id, "ingest-report.json"))).toBe(true);
+    expect(existsSync(join(dir, ".refresh-stage", "snapshots"))).toBe(false);
+    expect(existsSync(join(dir, ".refresh.lock"))).toBe(false);
+    publishManifest(dir, ManifestSchema.parse(JSON.parse(backup)));
+    expect(loadManifest(dir).snapshot_id).toBe("known-good");
+  });
+
+  it("reports a price failure and releases the lock for the next refresh", async () => {
+    const prices = vi.fn().mockRejectedValue(new Error("MRF download failed"));
+    const policies = vi.fn();
+    const result = await runRefresh(options(), { prices, policies });
+    expect(result).toMatchObject({
+      status: "failed",
+      stage: "prices",
+      error: "MRF download failed",
+    });
+    expect(policies).not.toHaveBeenCalled();
+    expect(readFileSync(manifestPath, "utf8")).toBe(previous);
+    expect((await runRefresh(options(), stagedSteps())).status).toBe("activated");
+  });
+
+  it("treats a per-hospital policy failure as fatal even if policy ingestion publishes in staging", async () => {
+    const steps = stagedSteps();
+    const gate = vi.fn();
+    const result = await runRefresh(options(), {
+      ...steps,
+      gate,
+      policies: async (opts) => {
+        const report = await steps.policies(opts);
+        return {
+          ...report,
+          hospitals: report.hospitals.map((h) => ({
+            ...h,
+            outcome: "failed",
+            error: "cache miss",
+          })),
+        };
+      },
+    });
+    expect(result).toMatchObject({
+      status: "failed",
+      stage: "policies",
+      error: "990001: failed (cache miss)",
+    });
+    expect(gate).not.toHaveBeenCalled();
+    expect(readFileSync(manifestPath, "utf8")).toBe(previous);
+  });
+
+  it("uses the actual CMS-70 gate and refuses to activate a failing candidate", async () => {
+    const result = await runRefresh(options(), { ...stagedSteps(), gate: evaluateCms70CohortGate });
+    expect(result).toMatchObject({
+      status: "failed",
+      stage: "cohort-gate",
+      cohort_gate: { passed: false },
+    });
+    expect(readFileSync(manifestPath, "utf8")).toBe(previous);
+  });
+
+  it("blocks per-hospital quality and policy regressions after the gate passes", async () => {
+    const result = await runRefresh(
+      options(),
+      stagedSteps({
+        tableOverrides: {
+          financial_aid_policies: { ...TABLES.financial_aid_policies, rows: [] },
+          quality_measures: {
+            ...TABLES.quality_measures,
+            rows: TABLES.quality_measures.rows.filter(([ccn]) => ccn !== HOSPITAL.ccn),
+          },
+        },
+      }),
+    );
+    expect(result).toMatchObject({
+      status: "failed",
+      stage: "coverage",
+      cohort_gate: { passed: true },
+    });
+    expect(result.error).toContain("990001: lost cms_quality coverage");
+    expect(result.error).toContain("990001: lost financial_aid coverage");
+    expect(readFileSync(manifestPath, "utf8")).toBe(previous);
+  });
+
+  it("requires a real price mapping for each configured hospital even when aggregate thresholds pass", async () => {
+    writeConfig("990099");
+    const steps = stagedSteps();
+    const result = await runRefresh(options(), {
+      ...steps,
+      policies: async (opts) => {
+        const report = await steps.policies(opts);
+        return { ...report, hospitals: report.hospitals.map((h) => ({ ...h, ccn: "990099" })) };
+      },
+    });
+    expect(result).toMatchObject({
+      status: "failed",
+      stage: "coverage",
+      error: "990099: missing price coverage for Synthetic Riverside Health",
+    });
+    expect(readFileSync(manifestPath, "utf8")).toBe(previous);
+  });
+
+  it("keeps the live manifest when another publisher changes it during staging", async () => {
+    const steps = stagedSteps();
+    const result = await runRefresh(options(), {
+      ...steps,
+      gate: async (...args) => {
+        await snapshot(dir, "outside-refresh");
+        return steps.gate(...args);
+      },
+    });
+    expect(result).toMatchObject({
+      status: "failed",
+      stage: "activate",
+      error: expect.stringContaining("manifest changed"),
+    });
+    expect(loadManifest(dir).snapshot_id).toBe("outside-refresh");
+  });
+
+  it("skips an overlapping refresh without touching the held lock or live snapshot", async () => {
+    const lock = join(dir, ".refresh.lock");
+    mkdirSync(lock);
+    writeFileSync(join(lock, "owner.json"), "another refresh");
+    const prices = vi.fn();
+    expect(await runRefresh(options(), { prices })).toMatchObject({
+      status: "locked",
+      stage: "lock",
+    });
+    expect(prices).not.toHaveBeenCalled();
+    expect(readFileSync(join(lock, "owner.json"), "utf8")).toBe("another refresh");
+    expect(readFileSync(manifestPath, "utf8")).toBe(previous);
+  });
+
+  it("runs the real policy CLI on an offline no-URL fixture and reports on-disk status", async () => {
+    const steps = stagedSteps();
+    const result = await runRefresh(options(), { prices: steps.prices, gate: steps.gate });
+    expect(result.policy?.hospitals).toMatchObject([{ ccn: "990001", outcome: "no_policy_url" }]);
+    // No policy URL was discovered for the configured CCN, which previously had a policy.
+    expect(result).toMatchObject({ status: "failed", stage: "coverage" });
+    const { stdout } = await promisify(execFile)(process.execPath, [
+      "--import",
+      "tsx",
+      "src/cli/refresh.ts",
+      "--status",
+      "--data-dir",
+      dir,
+    ]);
+    expect(JSON.parse(stdout)).toMatchObject({
+      data_dir: dir,
+      active: { snapshot_id: "known-good" },
+    });
+  });
+});
