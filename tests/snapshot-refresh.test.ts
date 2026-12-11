@@ -253,6 +253,7 @@ describe("scheduled refresh", () => {
     const policyColumn = Object.keys(TABLES.mrf_sources.columns).indexOf(
       "financial_aid_policy_url",
     );
+    const hashColumn = Object.keys(TABLES.financial_aid_policies.columns).indexOf("pdf_sha256");
     const result = await runRefresh(
       options(),
       stagedSteps({
@@ -265,12 +266,11 @@ describe("scheduled refresh", () => {
           },
           financial_aid_policies: {
             ...TABLES.financial_aid_policies,
-            rows: TABLES.financial_aid_policies.rows.map(([ccn, url, hash, ...rest]) => [
-              ccn,
-              url,
-              ccn === HOSPITAL.ccn ? "a".repeat(64) : hash,
-              ...rest,
-            ]),
+            rows: TABLES.financial_aid_policies.rows.map((row) =>
+              row.map((value, i) =>
+                row[0] === HOSPITAL.ccn && i === hashColumn ? "a".repeat(64) : value,
+              ),
+            ),
           },
         },
       }),
