@@ -36,9 +36,13 @@ import { logTicks, ParetoChart, shortHospitalLabels } from "../src/web/component
 import { SearchControls } from "../src/web/components/SearchControls.js";
 import {
   deriveInitialParams,
+  drugBillingOptions,
   formatPayer,
   formatPercentileRank,
   formatReportingPeriod,
+  isReadyToCompare,
+  syncParamsForAmountBasis,
+  syncParamsForDrugBilling,
   syncParamsForPayer,
   syncParamsForProcedure,
 } from "../src/web/format.js";
@@ -209,6 +213,35 @@ describe("catalog available_methodologies + derived worked query", () => {
     expect(res.data).toMatchObject({ price_cohort_n: 5, rated_ccn_count: 5, cohort_p50: 1100 });
     expect(res.query).toBe(params);
   });
+
+  it("compares each published NDC pair in its own strict cohort", async () => {
+    vi.stubGlobal("fetch", vi.fn(appFetch));
+    const { data: catalog } = await fetchCatalog({ q: "00002-0800-01", cms70_only: false });
+    const proc = catalog.procedures.find((p) => p.code_type === "NDC");
+    if (!proc) throw new Error("Missing worked NDC procedure");
+    const pending = syncParamsForProcedure(CPT_00100_QUERY, proc, catalog);
+    expect(isReadyToCompare(pending)).toBe(false);
+    const pairs = drugBillingOptions(proc, pending).map(({ drug_unit, drug_type }) => ({
+      drug_unit,
+      drug_type,
+    }));
+    expect(pairs).toEqual([
+      { drug_unit: "1", drug_type: "ML" },
+      { drug_unit: "10", drug_type: "ML" },
+    ]);
+    for (const [index, pair] of pairs.entries()) {
+      const params = { ...pending, ...pair };
+      const request = new URL(buildCompareUrl(params), "http://localhost").searchParams;
+      expect(request.get("drug_unit")).toBe(pair.drug_unit);
+      expect(request.get("drug_type")).toBe(pair.drug_type);
+      const res = await fetchComparison(params, undefined, catalog.snapshot_id);
+      expect(res.data).toMatchObject({ policy_tier: "strict", price_cohort_n: 1 });
+      expect(res.data.hospitals.map((h) => h.mrf_median_usd)).toEqual([index === 0 ? 50 : 45]);
+      expect(res.data.excluded_rows).toEqual([
+        expect.objectContaining({ reason: "drug_unit_mismatch" }),
+      ]);
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -348,6 +381,7 @@ const phlProcedure = (
   available_settings: ["inpatient", "outpatient"],
   available_billing_classes: ["facility", "professional"],
   available_methodologies: [null, "case rate", "fee schedule"],
+  available_drug_billing: [],
   match_score: 0,
   ...over,
 });
@@ -444,6 +478,91 @@ describe("deriveInitialParams", () => {
       methodology: null,
       tier: "strict",
     });
+  });
+});
+
+describe("drug billing selection", () => {
+  it("uses the exact context and clears choices when the context changes", () => {
+    const catalog = phlCatalog();
+    const context = {
+      payer_canonical: "independence_blue_cross",
+      line_of_business: "commercial",
+      billing_class: "facility",
+      amount_basis: "negotiated_dollar",
+      setting: "outpatient",
+      methodology: "fee schedule",
+      modifiers: null,
+    };
+    const proc = phlProcedure("00002-0800-01", {
+      code_type: "NDC",
+      available_drug_billing: [
+        { ...context, drug_unit: "1", drug_type: "ML" },
+        { ...context, drug_unit: null, drug_type: null },
+        { ...context, line_of_business: "exchange", drug_unit: "10", drug_type: "UN" },
+        { ...context, setting: "inpatient", drug_unit: "5", drug_type: "ML" },
+        {
+          ...context,
+          payer_canonical: "self_pay",
+          line_of_business: "self_pay",
+          amount_basis: "discounted_cash",
+          methodology: null,
+          drug_unit: "2",
+          drug_type: "GR",
+        },
+      ],
+    });
+    const initial = deriveInitialParams(catalog);
+    if (!initial) throw new Error("Missing initial comparison");
+    const pending = syncParamsForProcedure(initial, proc, catalog);
+    expect(isReadyToCompare(pending)).toBe(false);
+    const options = drugBillingOptions(proc, pending);
+    expect(options.map(({ drug_unit, drug_type }) => [drug_unit, drug_type])).toEqual([
+      ["1", "ML"],
+      [null, null],
+    ]);
+    const shown = html(
+      createElement(SearchControls, {
+        search: "",
+        onSearch: noop,
+        cms70Only: false,
+        onCms70Only: noop,
+        procedures: [proc],
+        searching: false,
+        catalog,
+        selectedProc: proc,
+        onSelectProc: noop,
+        params: pending,
+        onChange: noop,
+      }),
+    );
+    expect(text(shown)).toContain("Choose the billing unit and type to compare prices");
+    expect(shown).toContain("Unit and type not reported");
+    const selected = { ...pending, drug_unit: "1", drug_type: "ML" };
+    expect(isReadyToCompare({ ...pending, drug_unit: null, drug_type: null })).toBe(true);
+    const exchange = syncParamsForPayer(
+      selected,
+      { ...context, line_of_business: "exchange", mrf_count: 1 },
+      proc,
+    );
+    expect(exchange).toMatchObject({ drug_unit: "10", drug_type: "UN" });
+    const cash = syncParamsForAmountBasis(exchange, "discounted_cash", proc, catalog.payers);
+    expect(cash).toMatchObject({ drug_unit: "2", drug_type: "GR" });
+    expect(syncParamsForDrugBilling({ ...selected, setting: "inpatient" }, proc)).toMatchObject({
+      drug_unit: "5",
+      drug_type: "ML",
+    });
+    const other = phlProcedure("00100");
+    expect(syncParamsForProcedure(selected, other, catalog)).toMatchObject({
+      code_type: "CPT",
+      billing_code: "00100",
+      drug_unit: null,
+      drug_type: null,
+      tier: "strict",
+      relaxed_dimensions: [],
+    });
+    expect(
+      syncParamsForPayer(selected, { ...context, payer_canonical: "aetna", mrf_count: 1 }, proc),
+    ).toMatchObject({ drug_unit: null, drug_type: null });
   });
 });
 

@@ -8,22 +8,22 @@ import {
   type QueryInterpretResponse,
   type RelaxableField,
 } from "../../shared/schemas.js";
+import { friendlyError, interpretQueryApi, SNAPSHOT_UPDATED_MESSAGE } from "../api.js";
 import {
-  type CompareParams,
-  friendlyError,
-  interpretQueryApi,
-  SNAPSHOT_UPDATED_MESSAGE,
-} from "../api.js";
-import {
+  drugBillingOptions,
   formatAmountBasis,
   formatBillingClass,
+  formatDrugBilling,
   formatMethodology,
   formatPayer,
   formatRelaxableField,
   formatReportingPeriod,
   formatSetting,
+  isReadyToCompare,
   type Procedure,
+  type SearchParams,
   syncParamsForAmountBasis,
+  syncParamsForDrugBilling,
   syncParamsForPayer,
   syncParamsForProcedure,
 } from "../format.js";
@@ -45,7 +45,7 @@ function Field(props: { label: string; children: (id: string) => ReactNode }) {
   );
 }
 
-type ApplyInterpreted = (proc: Procedure | undefined, params: CompareParams) => void;
+type ApplyInterpreted = (proc: Procedure | undefined, params: SearchParams) => void;
 
 const MODE_NOTE: Record<QueryInterpretResponse["mode"], string> = {
   ai: "Suggested by the AI helper from your words. Prices and ratings still come only from the price files.",
@@ -57,7 +57,7 @@ const MODE_NOTE: Record<QueryInterpretResponse["mode"], string> = {
 export function InterpretConfirmationPanel(props: {
   result: QueryInterpretResponse;
   catalog: CatalogResult;
-  params: CompareParams;
+  params: SearchParams;
   selectedProc: Procedure | undefined;
   onApply: ApplyInterpreted;
   onDismiss: () => void;
@@ -75,7 +75,9 @@ export function InterpretConfirmationPanel(props: {
     if (payer) next = syncParamsForPayer(next, payer, proc);
     else if (amount_basis)
       next = syncParamsForAmountBasis(next, amount_basis, proc, catalog.payers);
-    if (settingOk) next = { ...next, setting };
+    if (settingOk && setting !== next.setting) {
+      next = syncParamsForDrugBilling({ ...next, setting }, proc);
+    }
     props.onApply(candidate, next);
   };
   const keep = "Keep your current choice";
@@ -152,7 +154,7 @@ function PlainLanguageHelper(props: {
   ai: AiStatus | null | undefined;
   snapshotId: string | undefined;
   catalog: CatalogResult;
-  params: CompareParams;
+  params: SearchParams;
   selectedProc: Procedure | undefined;
   onApply: ApplyInterpreted;
   onRefreshSnapshot?: () => void;
@@ -248,8 +250,8 @@ export function SearchControls(props: {
   catalog: CatalogResult;
   selectedProc: Procedure | undefined;
   onSelectProc: (p: Procedure) => void;
-  params: CompareParams;
-  onChange: (p: CompareParams) => void;
+  params: SearchParams;
+  onChange: (p: SearchParams) => void;
   /** Enables the plain-language helper; called only after the patient clicks Apply. */
   onApplyInterpreted?: ApplyInterpreted;
   ai?: AiStatus | null;
@@ -263,6 +265,11 @@ export function SearchControls(props: {
   const hospitalBasis = ["discounted_cash", "gross_charge", "deidentified_min", "deidentified_max"];
   const methods = withCurrent(proc?.available_methodologies ?? [], p.methodology);
   const relaxed = p.tier === "relaxed";
+  const showDrugBilling = proc?.code_type === "NDC" || !!proc?.available_drug_billing.length;
+  const drugOptions = drugBillingOptions(proc, p);
+  const drugKey = (pair: Pick<SearchParams, "drug_unit" | "drug_type">) =>
+    JSON.stringify([pair.drug_unit, pair.drug_type]);
+  const drugChoiceNeeded = !isReadyToCompare(p);
 
   const setTier = (on: boolean) =>
     onChange({
@@ -393,7 +400,11 @@ export function SearchControls(props: {
               id={id}
               className="input"
               value={p.setting}
-              onChange={(e) => onChange({ ...p, setting: e.target.value as Setting })}
+              onChange={(e) =>
+                onChange(
+                  syncParamsForDrugBilling({ ...p, setting: e.target.value as Setting }, proc),
+                )
+              }
             >
               {withCurrent(proc?.available_settings ?? [], p.setting).map((s) => (
                 <option key={s} value={s}>
@@ -409,7 +420,14 @@ export function SearchControls(props: {
               id={id}
               className="input"
               value={p.billing_class}
-              onChange={(e) => onChange({ ...p, billing_class: e.target.value as BillingClass })}
+              onChange={(e) =>
+                onChange(
+                  syncParamsForDrugBilling(
+                    { ...p, billing_class: e.target.value as BillingClass },
+                    proc,
+                  ),
+                )
+              }
             >
               {withCurrent(proc?.available_billing_classes ?? [], p.billing_class).map((b) => (
                 <option key={b} value={b}>
@@ -426,7 +444,11 @@ export function SearchControls(props: {
               className="input"
               value={p.methodology ?? ""}
               disabled={hospitalBasis.includes(p.amount_basis)}
-              onChange={(e) => onChange({ ...p, methodology: e.target.value || null })}
+              onChange={(e) =>
+                onChange(
+                  syncParamsForDrugBilling({ ...p, methodology: e.target.value || null }, proc),
+                )
+              }
             >
               {methods.map((m) => (
                 <option key={m ?? ""} value={m ?? ""}>
@@ -436,6 +458,51 @@ export function SearchControls(props: {
             </select>
           )}
         </Field>
+        {showDrugBilling && (
+          <Field label="Drug billing unit and type">
+            {(id) => (
+              <>
+                <select
+                  id={id}
+                  className="input"
+                  value={drugChoiceNeeded || drugOptions.length === 0 ? "" : drugKey(p)}
+                  disabled={drugOptions.length === 0}
+                  aria-describedby={drugChoiceNeeded ? `${id}-help` : undefined}
+                  onChange={(e) => {
+                    const option = drugOptions.find((pair) => drugKey(pair) === e.target.value);
+                    if (option) {
+                      const { drug_unit, drug_type } = option;
+                      onChange({ ...p, drug_unit, drug_type });
+                    }
+                  }}
+                >
+                  {drugOptions.length === 0 && (
+                    <option value="">No options for these filters</option>
+                  )}
+                  {drugOptions.length > 1 && (
+                    <option value="" disabled>
+                      Choose a billing unit and type
+                    </option>
+                  )}
+                  {drugOptions.map((pair) => (
+                    <option key={drugKey(pair)} value={drugKey(pair)}>
+                      {formatDrugBilling(pair)}
+                    </option>
+                  ))}
+                </select>
+                {drugChoiceNeeded && (
+                  <p
+                    id={`${id}-help`}
+                    role="status"
+                    className="text-xs text-slate-600 dark:text-slate-300"
+                  >
+                    Choose the billing unit and type to compare prices.
+                  </p>
+                )}
+              </>
+            )}
+          </Field>
+        )}
         <Field label="CMS quality measure">
           {(id) => (
             <select
