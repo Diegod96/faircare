@@ -7,9 +7,11 @@ pnpm exec tsx src/cli/ingest.ts --data-dir data/raw/phl --json
 pnpm exec tsx src/cli/ingest.ts --data-dir data/raw/phl --allow-partial --json
 ```
 
-Partial mode requires usable MRFs for at least 80% of the selected hospitals, rounded up. To set an explicit floor for a run, pass `--min-successful-hospitals <count>` with `--allow-partial`. The floor must be at least one and cannot exceed the number selected. Each successful hospital needs a linked billing code and at least one usable dollar rate. Placeholder amounts, low-volume rates and package items do not qualify. Hospitals sharing a usable MRF each count as covered. A failed hospital is omitted from the published tables and appears in the report.
+The operational default for a partial bootstrap is usable MRFs for at least 80% of the selected hospitals, rounded up. This puts a limit on how many unavailable sources can be omitted from an initial snapshot. The same floor applies to later partial runs. To set a different floor, pass `--min-successful-hospitals <count>` with `--allow-partial`. The floor must be at least one and cannot exceed the number selected. Each successful hospital needs a linked billing code and at least one usable dollar rate. Placeholder amounts, low-volume rates and package items do not qualify. Hospitals sharing a usable MRF each count as covered. A failed hospital is omitted from the published tables and appears in the report.
 
-Both modes preserve every CCN that has usable price coverage in the active real snapshot. If a failed hospital or narrower selection would remove one of those CCNs, the manifest stays on the previous snapshot. This safeguard also applies when using `--ccns` or `--primary-per-system`, so use a separate `--data-dir` under `data/raw/` for a smaller smoke run. The synthetic demo is exempt from the active CCN baseline.
+Unfiltered strict runs and all partial-mode runs preserve every CCN with usable price coverage in the active real snapshot. If the candidate would remove any of those CCNs, the manifest stays on the previous snapshot. The synthetic demo is exempt from the active CCN baseline.
+
+In strict mode, `--ccns` and `--primary-per-system` still publish the specified scope when every selected hospital succeeds. That snapshot replaces the active manifest, so the CLI warns when the selection omits active CCNs and records them in `coverage.missing_active_ccns`. Use a separate `--data-dir` under `data/raw/` for a smaller smoke run if you want to keep the existing directory's active snapshot.
 
 ## Read the run report
 
@@ -23,7 +25,7 @@ Both modes preserve every CCN that has usable price coverage in the active real 
 | `hospitals` | Each selected CCN's `succeeded` or `failed` outcome. Failures include a stage and error, and download failures include the number of attempts. Successes include the MRF ID and cache outcome. |
 | `coverage` | Selected, succeeded and failed counts, the minimum required, the previous active snapshot ID, and any active CCNs that the candidate would drop. This field is `null` if setup failed before coverage could be assessed. |
 
-The snapshot directory contains `ingest-report.json` with the publication outcome and hospital coverage. FairCare stages this report with the Parquet files before it switches `manifest.json`. Capture the CLI output if you need to keep the report from a blocked run.
+Read `snapshots/<snapshot_id>/ingest-report.json` after the command exits to see whether the ingest published partial results and which selected hospitals failed. FairCare stages this report with the Parquet files before switching `manifest.json`. Capture the CLI output if you need to keep the report from a blocked run.
 
 ## Retry and recover
 

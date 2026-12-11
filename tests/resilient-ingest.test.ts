@@ -26,7 +26,7 @@ const ok = (ccn: string) => new Response(csv(String(Number(ccn) - 989900)));
 const notFound = () => new Response("not found", { status: 404 });
 const unavailable = () => new Response("temporarily unavailable", { status: 503 });
 
-function harness(count = 2, { shared = false } = {}) {
+function harness(count = 2, { shared = false, sameSystem = false } = {}) {
   const dataDir = mkdtempSync(join(root, "data-"));
   const configPath = join(dataDir, "hospitals.json");
   const selected = ccns.slice(0, count);
@@ -37,7 +37,7 @@ function harness(count = 2, { shared = false } = {}) {
       verified_on: "2026-12-06",
       hospitals: selected.map((ccn) => ({
         ccn,
-        health_system: `System ${ccn}`,
+        health_system: sameSystem ? "Synthetic System" : `System ${ccn}`,
         hospital_name: `Synthetic Hospital ${ccn}`,
         campus_names: [`Synthetic Campus ${ccn}`],
         address: "1 Synthetic Way",
@@ -64,6 +64,7 @@ function harness(count = 2, { shared = false } = {}) {
     if (!route) throw new Error(`Unexpected offline fetch to ${input}`);
     return route();
   });
+  const log = vi.fn<(line: string) => void>();
   const run = (snapshotId: string, options: IngestOptions = {}) =>
     runIngest({
       configPath,
@@ -73,13 +74,13 @@ function harness(count = 2, { shared = false } = {}) {
       fetchImpl,
       skipCms: true,
       skipPecos: true,
-      log: () => {},
+      log,
       ...options,
     });
   const manifestPath = join(dataDir, "manifest.json");
   const requests = (ccn: string) =>
     fetchImpl.mock.calls.filter(([input]) => input === mrfUrl(ccn)).length;
-  return { dataDir, configPath, manifestPath, routes, run, requests };
+  return { dataDir, configPath, manifestPath, routes, run, requests, log };
 }
 
 describe("resilient hospital ingest", () => {
@@ -192,12 +193,66 @@ describe("resilient hospital ingest", () => {
     ).rejects.toMatchObject({
       report: { coverage: { active_snapshot_id: "active", missing_active_ccns: [ccns[1]] } },
     });
-    await expect(run("narrow-drop", { ccns: [ccns[0]] })).rejects.toMatchObject({
-      report: { coverage: { active_snapshot_id: "active", missing_active_ccns: [ccns[1]] } },
-    });
+    await expect(run("narrow-drop", { ccns: [ccns[0]], allowPartial: true })).rejects.toMatchObject(
+      {
+        report: { coverage: { active_snapshot_id: "active", missing_active_ccns: [ccns[1]] } },
+      },
+    );
     expect(readFileSync(manifestPath, "utf8")).toBe(activeManifest);
     expect(readdirSync(join(dataDir, "snapshots"))).toEqual(["active"]);
   });
+
+  it("blocks implicit coverage loss in an unfiltered strict run with a narrower config", async () => {
+    const { dataDir, configPath, run } = harness();
+    await run("active");
+    const config = JSON.parse(readFileSync(configPath, "utf8"));
+    writeFileSync(
+      configPath,
+      JSON.stringify({ ...config, hospitals: config.hospitals.slice(0, 1) }),
+    );
+
+    await expect(run("narrow-config")).rejects.toMatchObject({
+      report: { coverage: { selected: 1, succeeded: 1, missing_active_ccns: [ccns[1]] } },
+    });
+    expect(loadManifest(dataDir).snapshot_id).toBe("active");
+  });
+
+  it.each<{ flag: string; selection: IngestOptions }>([
+    { flag: "--ccns", selection: { ccns: [ccns[0]] } },
+    { flag: "--primary-per-system", selection: { primaryPerSystem: true } },
+  ])(
+    "preserves strict scoped publication with $flag and reports omitted coverage",
+    async ({ selection }) => {
+      const { dataDir, routes, run, requests, log } = harness(2, { sameSystem: true });
+      await run("active");
+      routes.set(ccns[1], notFound);
+
+      const scoped = await run("scoped", selection);
+      expect(scoped).toMatchObject({
+        status: "published",
+        partial: false,
+        coverage: {
+          active_snapshot_id: "active",
+          selected: 1,
+          failed: 0,
+          missing_active_ccns: [ccns[1]],
+        },
+        table_rows: { hospitals: 1, mrf_to_ccn: 1 },
+      });
+      expect(requests(ccns[1])).toBe(1);
+      expect(log).toHaveBeenCalledWith(
+        expect.stringContaining(
+          `Explicit hospital selection omits active hospital CCNs ${ccns[1]}`,
+        ),
+      );
+      expect(loadManifest(dataDir).snapshot_id).toBe("scoped");
+      const reportPath = join(dataDir, "snapshots", "scoped", "ingest-report.json");
+      expect(JSON.parse(readFileSync(reportPath, "utf8"))).toMatchObject({
+        partial: false,
+        coverage: { missing_active_ccns: [ccns[1]] },
+      });
+    },
+  );
 
   it("caps transient retries per shared URL and reports every affected hospital", async () => {
     const { manifestPath, routes, run, requests } = harness(2, { shared: true });

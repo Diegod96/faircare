@@ -1118,9 +1118,14 @@ async function runLockedIngest(
       );
     }
     if (coverage.missing_active_ccns.length > 0) {
-      throw new Error(
-        `Coverage would drop active hospital CCNs ${coverage.missing_active_ccns.join(", ")}; no snapshot published`,
-      );
+      const omitted = coverage.missing_active_ccns.join(", ");
+      const explicitlyScoped = options.primaryPerSystem || Boolean(options.ccns?.length);
+      if (options.allowPartial || !explicitlyScoped) {
+        throw new Error(
+          `Coverage would drop active hospital CCNs ${omitted}. No snapshot published.`,
+        );
+      }
+      log(`[WARN] Explicit hospital selection omits active hospital CCNs ${omitted}`);
     }
     if (processed.length < minimum) {
       throw new Error(
@@ -1299,7 +1304,10 @@ const USAGE = `Usage: pnpm ingest:phl [options]
   --allow-partial         allow publication with failed hospitals if coverage checks pass
   --min-successful-hospitals <count>
                           minimum usable hospitals in partial mode (default: ceil(80%))
-  --json                  emit one JSON run report to stdout and progress to stderr`;
+  --json                  emit one JSON run report to stdout and progress to stderr
+
+Strict runs with an explicit hospital selection publish that scope when all selected hospitals succeed.
+Full strict runs and partial-mode runs preserve active hospital price coverage.`;
 
 export function parseCliArgs(argv: readonly string[]): (IngestOptions & { json?: boolean }) | null {
   const args = argv[0] === "--" ? argv.slice(1) : [...argv];
