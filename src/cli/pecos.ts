@@ -119,6 +119,7 @@ export async function loadPecosIndex(
  * - `390111` / `39009F` -> exact
  * - `390115A` (campus suffix) -> `390115`, suffixed
  * - `39T111` / `39S174` (rehab/psych distinct-part unit) -> `390111` / `390174`, unit
+ * - `39S142A` / `39T142A` (short-term hospital unit with a campus suffix) -> `390142`, unit
  * Unrecognized shapes are returned unchanged as exact, so they can only match verbatim.
  */
 export function normalizeBaseCcn(pecosCcn: string): {
@@ -128,8 +129,14 @@ export function normalizeBaseCcn(pecosCcn: string): {
   const ccn = pecosCcn.trim().toUpperCase();
   const suffixed = /^(\d{6})[A-Z]$/.exec(ccn);
   if (suffixed?.[1]) return { baseCcn: suffixed[1], kind: "suffixed" };
-  if (/^\d{2}[STUMWRZ]\d{3}$/.test(ccn)) {
-    return { baseCcn: `${ccn.slice(0, 2)}0${ccn.slice(3)}`, kind: "unit" };
+  const unitDigits = ccn.slice(3, 6);
+  const unitNumber = Number(unitDigits);
+  // CMS SOM §§2779A and 2779C specify the short-term hospital range and S/T unit codes.
+  // The Nov 2026 PECOS Hospital Enrollments release shows these unit codes with an A suffix.
+  const isShortTermUnitCampus =
+    /^\d{2}[ST]\d{3}A$/.test(ccn) && unitNumber >= 1 && unitNumber <= 879;
+  if (isShortTermUnitCampus || /^\d{2}[STUMWRZ]\d{3}$/.test(ccn)) {
+    return { baseCcn: `${ccn.slice(0, 2)}0${unitDigits}`, kind: "unit" };
   }
   return { baseCcn: ccn, kind: "exact" };
 }
