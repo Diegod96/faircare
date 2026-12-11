@@ -20,4 +20,6 @@ Each run generates its own snapshot in `data/raw/browser-*` from the worked Duck
 
 Both viewport projects check procedure search by description and code, cash and insurance switching, fixture prices and cohort counts, the chart's single-source fallback, keyboard selection across the chart, hospital list, and offline map, and source disclosure. Mobile coverage uses emulation. Live tiles and physical devices are outside this suite.
 
+The source tests check keyboard focus after closing a disclosure, including a switch between the two Valley hospitals that share a price file. A simulated detached trigger checks the fallback to the Hospitals heading. The NDC test checks that unresolved billing units suppress comparison requests, that 1 ML and 10 ML return separate strict fixture results, and that switching to cash, restoring the payer, and returning to CPT clears the drug billing selection.
+
 The separate Browser regressions workflow uploads screenshots, traces, and the HTML report on failure. Locally, open a saved trace with `pnpm exec playwright show-trace <path-to-trace.zip>`. Browser artifacts are gitignored. `pnpm test` runs the separate Vitest suite with its existing offline guard.
