@@ -6,14 +6,18 @@ This checklist tracks work after v0.2.0. Each numbered item has its own feature 
 
 ### 01. Philadelphia hospital coverage · `feature/phl-coverage`
 
-- [ ] Report which configured hospitals appear in the snapshot, have usable prices and have CMS quality data. Identify missing hospitals by CCN.
+[Coverage report](coverage.md) · [PR #27](https://github.com/Diegod96/faircare/pull/27). The December 7 snapshot has seven priced hospitals, six with numeric quality measures. Full ingestion is a separate check.
+
+- [x] Report which configured hospitals appear in the snapshot, have usable prices and have CMS quality data. Identify missing hospitals by CCN.
 - [ ] Run ingestion for all 26 hospitals across 10 systems. Record the snapshot ID, successful and failed sources, PECOS verification and CMS joins. Resolve missing sources or list them explicitly.
 - [ ] Run the strict CMS-70 comparison report on that snapshot. Record passing services for cash and commercial comparisons.
 
 ### 02. Financial assistance · `feature/financial-aid-coverage`
 
-- [ ] Match public PDFs to existing human-reviewed entries by hospital, file hash and page without requiring a paid parser. Keep changed or unverified documents out of verified results.
-- [ ] Check all nine reviewed hospital entries against the current sources. Record matches, failures and reasons for link-only or missing results.
+[Policy import](financial-aid.md) · [PR #25](https://github.com/Diegod96/faircare/pull/25). All nine reviewed entries matched on December 11, 2026. Four had price mappings in the seven-hospital snapshot and returned the reviewed excerpts through the comparison API on an enriched copy.
+
+- [x] Match public PDFs to existing human-reviewed entries by hospital, file hash and page without requiring a paid parser. Keep changed or unverified documents out of verified results.
+- [x] Check all nine reviewed hospital entries against the current sources. Record matches, failures and reasons for link-only or missing results.
 - [ ] Verify the comparison API and UI show verified excerpts only for exact matches on the refreshed snapshot.
 
 ## Reliable updates
@@ -33,13 +37,34 @@ This checklist tracks work after v0.2.0. Each numbered item has its own feature 
 
 ### 05. Browser regression tests · `feature/browser-regressions`
 
-- [ ] Exercise search, insurance and cash selection, comparison, source disclosures, keyboard navigation, the chart and map fallback using synthetic data.
-- [ ] Run desktop and mobile browser checks locally and in CI without live hospital, map or model requests.
+[Browser tests](browser-tests.md) · [PR #26](https://github.com/Diegod96/faircare/pull/26). Three synthetic journeys passed in desktop Chromium and Pixel 7 emulation.
+
+- [x] Exercise search, insurance and cash selection, comparison, source disclosures, keyboard navigation, the chart and map fallback using synthetic data.
+- [x] Run desktop and mobile browser checks locally and in CI without live hospital, map or model requests.
 
 ### 06. Deployment package · `feature/deployment-package`
 
-- [ ] Package the built UI and API for a non-root runtime. Exclude secrets and local data, label the demo and support a read-only real snapshot.
-- [ ] Smoke-test startup, health, the UI and API. Verify the selected snapshot and document configuration and rollback before choosing a host.
+[Container runbook](deployment.md) · [PR #24](https://github.com/Diegod96/faircare/pull/24). The demo and the read-only seven-hospital snapshot passed on Linux arm64 and emulated amd64.
+
+- [x] Package the built UI and API for a non-root runtime. Exclude secrets and local data, label the demo and support a read-only real snapshot.
+- [x] Smoke-test startup, health, the UI and API. Verify the selected snapshot and document configuration and rollback before choosing a host.
+
+## Follow-up work from verification
+
+### 07. Drug billing units · `feature/drug-billing-units`
+
+- [ ] Offer valid unit and type pairs for the selected drug. Clear stale choices and require a choice when more than one pair is available.
+- [ ] Verify strict comparisons for the synthetic NDC on desktop and mobile.
+
+### 08. Source panel keyboard focus · `feature/source-focus`
+
+- [ ] Return focus to the initiating hospital after Close, including after switching rows. Provide a safe fallback when the trigger disappears.
+- [ ] Cover keyboard activation and focus restoration in both browser projects.
+
+### 09. Provider identifiers · `feature/pecos-unit-ids`
+
+- [ ] Check the relationship between PECOS unit 39S142A and hospital 390142 against CMS records. Preserve genuine conflicts and ambiguous provider mappings.
+- [ ] Add regression tests for supported forms and confirm the result against the source records.
 
 ## Integration and release
 
@@ -49,7 +74,7 @@ This checklist tracks work after v0.2.0. Each numbered item has its own feature 
 
 ## Product backlog
 
-These ideas are outside the current six workstreams.
+These ideas are outside the current workstreams.
 
 - [ ] Expand beyond Greater Philadelphia after the current coverage checks pass.
 - [ ] Add distance filtering with a clear location privacy model.

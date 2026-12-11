@@ -1,15 +1,15 @@
 # FairCare
 
-Local-first **Hospital Procedure Price vs. Clinical Quality Navigator** built for the **CMS Hospital Price Transparency v3.0** (`cms-hpt.txt`) era, covering **26 Greater Philadelphia hospitals across 10 health systems** (Penn Medicine, Jefferson Health, Temple Health, CHOP, Main Line Health, Redeemer Health, Cooper, Virtua Health, Tower Health, Prime Healthcare) and joining published hospital negotiated/cash prices to CMS Hospital Compare quality ratings and public charity-care policies.
+Local-first **Hospital Procedure Price vs. Clinical Quality Navigator** built for the **CMS Hospital Price Transparency v3.0** (`cms-hpt.txt`) era, configured for **26 Greater Philadelphia hospitals across 10 health systems** (Penn Medicine, Jefferson Health, Temple Health, CHOP, Main Line Health, Redeemer Health, Cooper, Virtua Health, Tower Health, Prime Healthcare) and joining published hospital negotiated/cash prices to CMS Hospital Compare quality ratings and public charity-care policies.
 
-See the [development checklist](docs/development-checklist.md) for work after v0.2.0.
+Actual coverage depends on the loaded snapshot. See the [coverage report](docs/coverage.md), [browser tests](docs/browser-tests.md), [container runbook](docs/deployment.md) and [development checklist](docs/development-checklist.md).
 
 ## What It Does
 - **Streaming MRF Ingestion (`pnpm ingest:phl`):** Streams real hospital Machine-Readable Files (v2.x and v3.0 Wide CSV & JSON via `cms-hpt.txt`) into content-addressed ZSTD Parquet snapshots with atomic `manifest.json` swaps and PECOS NPI→CCN validation.
 - **Deterministic Price & Clinical Quality Comparison:** Enforces `COMPARABILITY_POLICY_V1` (Strict comparability by default, explicit badging on opt-in Relaxed dimensions) and joins prices to **CMS Hospital Compare** quality measures (`xubh-q36u`, `ynj2-r877`, `dgck-syfz`) with CI-aware Pareto frontier analysis and separate unrated specialty-hospital tracking.
 - **Consumer Web UI & Interactive Map:** Keyboard-operable comparison table, CI-aware Pareto chart, interactive **MapLibre GL v6** hospital map (OpenFreeMap Positron with isolated offline/blocked-tile fallback + Retry), patient-clean **View source** disclosures, and a strict human-verified charity-care render gate.
 - **Grounded AI Navigation (Optional, Vendor-Agnostic):** Plain-language query interpretation (`POST /api/query/interpret` with explicit user confirmation and raw-term local fallback) and a stateless LangGraph brief builder (`POST /api/brief`) whose LLM may only select precomputed deterministic claim/script IDs — never invent dollar amounts or clinical ratings. Works with zero API keys in deterministic baseline mode.
-- **Charity-Care Policy PDF ETL (`pnpm ingest:charity-care`):** Strictly offline-triggered CLI adapter (`@llamaindex/llama-cloud`) with pre-request HTTPS & `allowed_policy_hosts` validation on every redirect hop, streaming 20 MB cap, `%PDF-` magic-byte check, local `pdf_sha256` caching, and exact-byte uploads. Unverified drafts render link-only until human-verified in `config/financial-aid-verified.json`.
+- **[Financial assistance policies](docs/financial-aid.md)** are checked against human-reviewed hospital IDs, PDF hashes and page numbers. The default import needs no API key. Optional OCR produces drafts for review.
 
 ## What's New in `v0.2.0`
 - **Coverage:** 26 hospitals across 10 health systems in `config/hospitals.phl.json` (adds Virtua Health, Tower Health incl. St. Christopher's, Prime Healthcare's Roxborough Memorial, Doylestown, and three more Jefferson campuses).
@@ -39,11 +39,11 @@ pnpm build && pnpm start                   # serves dist/web + /api on :8787
 ```bash
 pnpm ingest:phl --data-dir data/raw/phl           # stream live Philly MRFs + CMS Hospital Compare
 pnpm report:cohorts --data-dir data/raw/phl       # run the CMS-70 Strict comparability cohort gate
-pnpm ingest:charity-care --data-dir data/raw/phl  # parse allowlisted public charity-care PDFs (requires LLAMA_CLOUD_API_KEY)
+pnpm ingest:charity-care --data-dir data/raw/phl  # match public PDFs to reviewed pages without an API key
 FAIRCARE_DATA_DIR=data/raw/phl pnpm start         # serve the live Philadelphia snapshot
 ```
 
-Copy `.env.example` to `.env` to configure optional grounded AI (`FAIRCARE_AI_MODEL`, provider API keys) or `LLAMA_CLOUD_API_KEY` for the charity-care CLI. When `FAIRCARE_AI_MODEL` is unset, zero LLM calls execute.
+Use `.env.example` as a reference and set the variables in the process environment. Leave `FAIRCARE_AI_MODEL` unset for zero LLM calls. Only optional policy OCR with `--parse-pdfs` or `--force-reparse` needs `LLAMA_CLOUD_API_KEY` on cache misses.
 
 ## Verified Free Public Data Sources (Dec 2026)
 - **CMS Hospital General Information (`xubh-q36u`):** `https://data.cms.gov/provider-data/api/1/datastore/query/xubh-q36u/0`
