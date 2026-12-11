@@ -491,6 +491,53 @@ describe("PECOS ENROLLMENT ID NPI->CCN validator", () => {
     const [ambiguous] = validateNpisAgainstCcn(index, ["1000000006"], "390027");
     expect(ambiguous?.matchedEnrollments).toHaveLength(2);
   });
+
+  it.each([
+    ["39S142A", "390142", "verified_unit_ccn"],
+    ["39T142A", "390142", "verified_unit_ccn"],
+    [" 39s142a ", "390142", "verified_unit_ccn"],
+    ["04S001A", "040001", "verified_unit_ccn"],
+    ["39T879A", "390879", "verified_unit_ccn"],
+    ["39S142A", "390143", "ccn_mismatch"],
+    ["39S142B", "390142", "ccn_mismatch"],
+    ["39S142AA", "390142", "ccn_mismatch"],
+    ["39S1421", "390142", "ccn_mismatch"],
+    ["39SA42A", "390142", "ccn_mismatch"],
+    ["39M142A", "390142", "ccn_mismatch"],
+    ["39U142A", "390142", "ccn_mismatch"],
+    ["39S000A", "390000", "ccn_mismatch"],
+    ["39T880A", "390880", "ccn_mismatch"],
+  ])("validates enrollment %s against %s as %s", async (ccn, expectedCcn, status) => {
+    const main = writeTmp(csv(MAIN_HEADER, [enrollment("O100000000001", "1000000001", ccn)]));
+    const index = await loadPecosIndex(main);
+
+    expect(validateNpisAgainstCcn(index, ["1000000001"], expectedCcn)).toMatchObject([
+      { status, matchedEnrollments: [{ ccn }] },
+    ]);
+  });
+
+  it("checks all enrollments when a campus unit shares an NPI", async () => {
+    const main = writeTmp(
+      csv(MAIN_HEADER, [
+        enrollment("O100000000001", "1000000001", "39S142A"),
+        enrollment("O100000000002", "1000000001", "390142C"),
+        enrollment("O100000000003", "1000000002", "39S142A"),
+        enrollment("O100000000004", "1000000002", "390143"),
+      ]),
+    );
+    const index = await loadPecosIndex(main);
+
+    expect(validateNpisAgainstCcn(index, ["1000000001", "1000000002"], "390142")).toMatchObject([
+      {
+        status: "verified_suffixed_ccn",
+        matchedEnrollments: [{ ccn: "39S142A" }, { ccn: "390142C" }],
+      },
+      {
+        status: "ambiguous_multi_ccn",
+        matchedEnrollments: [{ ccn: "39S142A" }, { ccn: "390143" }],
+      },
+    ]);
+  });
 });
 
 // ---------------------------------------------------------------------------------------------
