@@ -1,0 +1,17 @@
+# Allow only build inputs. Local data, environment files, and Git metadata stay off the builder.
+**
+!package.json
+!pnpm-lock.yaml
+!pnpm-workspace.yaml
+!tsconfig.json
+!tsconfig.server.json
+!vite.config.ts
+!config/financial-aid-verified.json
+!config/hospitals.phl.json
+!config/shoppable-cms70.json
+!src/**/*.ts
+!src/**/*.tsx
+!src/web/index.html
+!src/web/styles.css
+!tests/fixtures/worked-comparison/build-fixture.ts
+**/.env*

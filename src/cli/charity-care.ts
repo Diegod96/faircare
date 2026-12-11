@@ -1,9 +1,7 @@
 /**
- * Phase 6B charity-care ingest: downloads each selected hospital's financial-assistance policy from
- * its allowlisted host only, parses PDFs through a PolicyPdfParser (LlamaCloud by default) behind a
- * local (pdf_sha256, parser_version) cache, and publishes a new immutable snapshot whose
- * financial_aid_policies.parquet carries the result. config/financial-aid-verified.json is only
- * read: OCR output stays a draft and is never exposed to patients.
+ * Downloads allowlisted hospital financial-assistance policies and publishes an immutable snapshot
+ * with evidence for already reviewed PDF pages. Optional OCR uses a local hash/version cache.
+ * The verification config is read-only, and OCR drafts are never exposed to patients.
  *
  * Usage: pnpm ingest:charity-care [--data-dir data/raw/phl] [--ccns 390111,390223]
  */
@@ -258,6 +256,8 @@ function writeParseCache(
 // ---------------------------------------------------------------------------
 
 export type CharityCareOutcome =
+  | "verified_pdf"
+  | "unparsed_pdf"
   | "parsed_pdf"
   | "cached_pdf"
   | "html_link"
@@ -275,6 +275,7 @@ export type CharityCareHospitalResult = {
   pdf_sha256: string | null;
   rows: number;
   verified_match: boolean;
+  hint_error?: string;
   error: string | null;
 };
 
@@ -284,6 +285,7 @@ export type CharityCareOptions = {
   dataDir?: string;
   ccns?: string[];
   snapshotId?: string;
+  parsePdfs?: boolean;
   forceReparse?: boolean;
   parser?: PolicyPdfParser;
   fetchImpl?: typeof fetch;
@@ -294,7 +296,7 @@ export type CharityCareOptions = {
 export type CharityCareSummary = {
   previous_snapshot_id: string;
   snapshot_id: string;
-  parser_version: string;
+  parser_version: string | null;
   financial_aid_rows: number;
   hospitals: CharityCareHospitalResult[];
   gc: { deleted: string[]; kept: string[] };
@@ -312,6 +314,20 @@ function defaultSnapshotId(now: Date, seed: string): string {
   return `charity-${stamp}-${createHash("sha256").update(seed).digest("hex").slice(0, 8)}`;
 }
 
+function policyLinkRow(ccn: string, policy_url: string): FinancialAidPolicyRow {
+  return {
+    ccn,
+    policy_url,
+    pdf_sha256: null,
+    page_number: null,
+    ocr_excerpt: null,
+    ocr_fpl_free_care_max_pct: null,
+    ocr_fpl_discount_max_pct: null,
+    doc_type: "html_link",
+    parser_version: null,
+  };
+}
+
 export async function runCharityCareIngest(
   options: CharityCareOptions = {},
 ): Promise<CharityCareSummary> {
@@ -319,7 +335,10 @@ export async function runCharityCareIngest(
   const now = options.now ?? (() => new Date());
   const dataDir = resolve(options.dataDir ?? "data/raw/phl");
   if (options.snapshotId !== undefined) assertValidSnapshotId(options.snapshotId);
-  const parser = options.parser ?? new LlamaCloudPolicyParser();
+  const parser =
+    options.parser ??
+    (options.parsePdfs || options.forceReparse ? new LlamaCloudPolicyParser() : null);
+  const parserVersion = parser?.parserVersion ?? null;
 
   const hospitalsConfig = HospitalsConfigSchema.parse(
     JSON.parse(readFileSync(options.configPath ?? "config/hospitals.phl.json", "utf8")),
@@ -327,9 +346,6 @@ export async function runCharityCareIngest(
   // Read-only: human verification is never written by this CLI.
   const verifiedConfig = FinancialAidConfigSchema.parse(
     JSON.parse(readFileSync(options.verifiedPath ?? "config/financial-aid-verified.json", "utf8")),
-  );
-  const verifiedKeys = new Set(
-    verifiedConfig.entries.map((e) => JSON.stringify([e.ccn, e.pdf_sha256, e.page_number])),
   );
   const active = loadManifest(dataDir);
   if (
@@ -365,7 +381,7 @@ export async function runCharityCareIngest(
     }
 
     log(
-      `[INFO] Charity-care ingest for ${selected.length} hospital(s) from snapshot ${active.snapshot_id} (parser ${parser.parserVersion})`,
+      `[INFO] Charity-care ingest for ${selected.length} hospital(s) from snapshot ${active.snapshot_id} (${parserVersion ?? "OCR disabled"})`,
     );
     const newRows: FinancialAidPolicyRow[] = [];
     const results: CharityCareHospitalResult[] = [];
@@ -396,69 +412,119 @@ export async function runCharityCareIngest(
         log(`[WARN] ${hospital.ccn}: no financial-aid policy URL`);
         continue;
       }
-      try {
-        const doc = await fetchAllowedPolicyDocument(requestedUrl, hospital.allowed_policy_hosts, {
+      const fetchDocument = (url: string) =>
+        fetchAllowedPolicyDocument(url, hospital.allowed_policy_hosts, {
           fetchImpl: options.fetchImpl,
         });
+      const reviewed = verifiedConfig.entries.filter((entry) => entry.ccn === hospital.ccn);
+      try {
+        let doc = await fetchDocument(requestedUrl);
+        const hint = hospital.policy_url_hint;
+        // An official MRF landing page can have a separately configured, already reviewed PDF.
+        // Keep the landing page unless the hint supplies those exact bytes for this CCN.
+        if (doc.docType === "html_link" && mrfUrl && hint && hint !== mrfUrl && reviewed.length) {
+          try {
+            const hinted = await fetchDocument(hint);
+            if (hinted.docType !== "pdf") throw new Error("Policy hint did not return a PDF");
+            if (!reviewed.some((entry) => entry.pdf_sha256 === hinted.sha256)) {
+              throw new Error(
+                `Policy hint PDF hash is not reviewed for this CCN: ${hinted.sha256}`,
+              );
+            }
+            doc = hinted;
+            result.url_source = "policy_url_hint";
+            result.requested_url = hint;
+          } catch (err) {
+            result.hint_error = errorMessage(err);
+            log(`[WARN] ${hospital.ccn}: policy hint: ${result.hint_error}`);
+          }
+        }
         result.policy_url = doc.finalUrl;
         if (doc.docType === "html_link") {
           replaceCcns.add(hospital.ccn);
-          newRows.push({
-            ccn: hospital.ccn,
-            policy_url: doc.finalUrl,
-            pdf_sha256: null,
-            page_number: null,
-            ocr_excerpt: null,
-            ocr_fpl_free_care_max_pct: null,
-            ocr_fpl_discount_max_pct: null,
-            doc_type: "html_link",
-            parser_version: null,
-          });
+          newRows.push(policyLinkRow(hospital.ccn, doc.finalUrl));
           result.outcome = "html_link";
           result.rows = 1;
           log(`[INFO] ${hospital.ccn}: HTML policy page kept as link only (${doc.finalUrl})`);
           continue;
         }
 
-        result.pdf_sha256 = doc.sha256;
+        const { sha256: pdfSha256, finalUrl } = doc;
+        result.pdf_sha256 = pdfSha256;
+        const reviewedPages = new Set(
+          reviewed
+            .filter((entry) => entry.pdf_sha256 === pdfSha256)
+            .map((entry) => entry.page_number),
+        );
+        const previousRows = existing.filter((row) => row.ccn === hospital.ccn);
+        const pdfRows = new Map<number, FinancialAidPolicyRow>();
         // If the hospital replaced the PDF at this URL, invalidate old rows even if parsing fails.
-        if (existing.some((r) => r.ccn === hospital.ccn && r.pdf_sha256 !== doc.sha256)) {
+        if (previousRows.some((row) => row.pdf_sha256 !== pdfSha256)) {
           replaceCcns.add(hospital.ccn);
         }
-        const cachePath = policyParseCachePath(dataDir, doc.sha256, parser.parserVersion);
-        // --force-reparse still parses each distinct PDF only once per run.
-        let pages =
-          options.forceReparse && !parsedThisRun.has(cachePath)
-            ? null
-            : readParseCache(cachePath, doc.sha256, parser.parserVersion);
-        result.outcome = pages ? "cached_pdf" : "parsed_pdf";
-        if (!pages) {
-          const rawName = basename(new URL(doc.finalUrl).pathname);
-          const filename = /\.pdf$/i.test(rawName) ? rawName : `${doc.sha256}.pdf`;
-          pages = await parser.parsePdf({ bytes: doc.bytes, pdfSha256: doc.sha256, filename });
-          writeParseCache(cachePath, doc.sha256, parser.parserVersion, pages);
-          parsedThisRun.add(cachePath);
-        }
-        replaceCcns.add(hospital.ccn);
-        for (const page of pages) {
-          newRows.push({
-            ccn: hospital.ccn,
-            policy_url: doc.finalUrl,
-            pdf_sha256: doc.sha256,
-            page_number: page.page_number,
-            ocr_excerpt: page.excerpt,
-            ocr_fpl_free_care_max_pct: page.fpl_free_care_max_pct,
-            ocr_fpl_discount_max_pct: page.fpl_discount_max_pct,
-            doc_type: "pdf",
-            parser_version: parser.parserVersion,
-          });
-          if (verifiedKeys.has(JSON.stringify([hospital.ccn, doc.sha256, page.page_number]))) {
-            result.verified_match = true;
+        result.outcome = reviewedPages.size ? "verified_pdf" : "unparsed_pdf";
+        if (parser) {
+          try {
+            const cachePath = policyParseCachePath(dataDir, pdfSha256, parser.parserVersion);
+            // --force-reparse still parses each distinct PDF only once per run.
+            let pages =
+              options.forceReparse && !parsedThisRun.has(cachePath)
+                ? null
+                : readParseCache(cachePath, pdfSha256, parser.parserVersion);
+            const outcome = pages ? "cached_pdf" : "parsed_pdf";
+            if (!pages) {
+              const rawName = basename(new URL(finalUrl).pathname);
+              const filename = /\.pdf$/i.test(rawName) ? rawName : `${pdfSha256}.pdf`;
+              pages = await parser.parsePdf({ bytes: doc.bytes, pdfSha256, filename });
+              writeParseCache(cachePath, pdfSha256, parser.parserVersion, pages);
+              parsedThisRun.add(cachePath);
+            }
+            for (const page of pages) {
+              pdfRows.set(page.page_number, {
+                ...policyLinkRow(hospital.ccn, finalUrl),
+                doc_type: "pdf",
+                pdf_sha256: pdfSha256,
+                page_number: page.page_number,
+                ocr_excerpt: page.excerpt,
+                ocr_fpl_free_care_max_pct: page.fpl_free_care_max_pct,
+                ocr_fpl_discount_max_pct: page.fpl_discount_max_pct,
+                parser_version: parser.parserVersion,
+              });
+            }
+            result.outcome = outcome;
+          } catch (err) {
+            if (err instanceof MissingLlamaCloudApiKeyError || !reviewedPages.size) throw err;
+            result.error = errorMessage(err);
+            log(`[WARN] ${hospital.ccn}: OCR failed: ${result.error}`);
           }
         }
-        result.rows = pages.length;
+        if (!parser || result.error) {
+          for (const row of previousRows) {
+            if (row.pdf_sha256 === pdfSha256 && row.page_number !== null) {
+              pdfRows.set(row.page_number, { ...row, policy_url: finalUrl });
+            }
+          }
+        }
+        // The reviewed page belongs to these exact bytes, even if OCR skipped it or never ran.
+        for (const page of reviewedPages) {
+          if (pdfRows.has(page)) continue;
+          pdfRows.set(page, {
+            ...policyLinkRow(hospital.ccn, finalUrl),
+            doc_type: "pdf",
+            pdf_sha256: pdfSha256,
+            page_number: page,
+          });
+        }
+        // The stored link-only row has no PDF page identity. The summary retains the observed hash.
+        const hospitalRows = pdfRows.size
+          ? [...pdfRows.values()]
+          : [policyLinkRow(hospital.ccn, finalUrl)];
+        replaceCcns.add(hospital.ccn);
+        newRows.push(...hospitalRows);
+        result.verified_match = reviewedPages.size > 0;
+        result.rows = hospitalRows.length;
         log(
-          `[INFO] ${hospital.ccn}: ${result.outcome} ${pages.length} page(s) sha256=${doc.sha256}${result.verified_match ? " (human-verified page present)" : ""}`,
+          `[INFO] ${hospital.ccn}: ${result.outcome} ${result.rows} row(s) sha256=${pdfSha256}${result.verified_match ? " (human-verified page present)" : ""}`,
         );
       } catch (err) {
         if (err instanceof MissingLlamaCloudApiKeyError) throw err;
@@ -484,7 +550,7 @@ export async function runCharityCareIngest(
     const merged = [...existing.filter((r) => !replaceCcns.has(r.ccn)), ...newRows];
     const snapshotId =
       options.snapshotId ??
-      defaultSnapshotId(now(), JSON.stringify([active.snapshot_id, parser.parserVersion, merged]));
+      defaultSnapshotId(now(), JSON.stringify([active.snapshot_id, parserVersion, merged]));
     assertValidSnapshotId(snapshotId);
     const snapshotsRoot = assertSafeSnapshotsRoot(dataDir);
     const stagingDir = join(
@@ -497,6 +563,10 @@ export async function runCharityCareIngest(
       for (const table of Object.keys(active.files) as Table[]) {
         if (table === "financial_aid_policies") continue;
         copyFileSync(active.files[table], join(stagingDir, `${table}.parquet`));
+      }
+      const ingestReport = join(dirname(active.files.mrf_sources), "ingest-report.json");
+      if (existsSync(ingestReport)) {
+        copyFileSync(ingestReport, join(stagingDir, "ingest-report.json"));
       }
       const ndjson = join(stagingDir, "financial_aid_policies.ndjson");
       writeFileSync(ndjson, merged.map((r) => `${JSON.stringify(r)}\n`).join(""));
@@ -526,7 +596,7 @@ export async function runCharityCareIngest(
     return {
       previous_snapshot_id: active.snapshot_id,
       snapshot_id: published,
-      parser_version: parser.parserVersion,
+      parser_version: parserVersion,
       financial_aid_rows: merged.length,
       hospitals: results,
       gc,
@@ -542,8 +612,8 @@ export async function runCharityCareIngest(
 
 const USAGE = `Usage: pnpm ingest:charity-care [options]
 
-Downloads allowlisted hospital financial-assistance policies, parses PDFs with LlamaCloud
-(LLAMA_CLOUD_API_KEY; public policy PDFs only) and publishes a new immutable snapshot.
+Downloads allowlisted hospital financial-assistance policies and publishes existing human-reviewed
+PDF matches in a new immutable snapshot. OCR is optional.
 
 Options:
   --config <path>         hospitals config (default config/hospitals.phl.json)
@@ -551,7 +621,8 @@ Options:
   --data-dir <path>       data root with manifest.json (default data/raw/phl)
   --ccns <csv>            only these CCNs; other CCNs keep their existing rows
   --snapshot-id <id>      default charity-<YYYYMMDDTHHMMSSZ>-<hash>
-  --force-reparse         ignore <data-dir>/charity-care-cache and re-parse every PDF`;
+  --parse-pdfs            draft OCR via LlamaCloud (LLAMA_CLOUD_API_KEY on cache misses)
+  --force-reparse         enable draft OCR and refresh <data-dir>/charity-care-cache`;
 
 export function parseCharityCareArgs(argv: readonly string[]): CharityCareOptions | null {
   const args = argv[0] === "--" ? argv.slice(1) : [...argv];
@@ -565,6 +636,7 @@ export function parseCharityCareArgs(argv: readonly string[]): CharityCareOption
       "data-dir": { type: "string" },
       ccns: { type: "string" },
       "snapshot-id": { type: "string" },
+      "parse-pdfs": { type: "boolean" },
       "force-reparse": { type: "boolean" },
       help: { type: "boolean", short: "h" },
     },
@@ -579,6 +651,7 @@ export function parseCharityCareArgs(argv: readonly string[]): CharityCareOption
       .map((c) => c.trim())
       .filter((c) => c !== ""),
     snapshotId: values["snapshot-id"],
+    parsePdfs: values["parse-pdfs"],
     forceReparse: values["force-reparse"],
   };
 }

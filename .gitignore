@@ -31,3 +31,7 @@ tmp/
 .idea/
 .claude/
 coverage/
+
+# Playwright browser runs
+/playwright-report/
+/test-results/
