@@ -1,22 +1,37 @@
 import type { DuckDBInstance } from "@duckdb/node-api";
-import { createSnapshotViews, rows } from "../server/compare.js";
+import {
+  createFinancialAidResolver,
+  createSnapshotViews,
+  loadFinancialAidInputs,
+  rows,
+} from "../server/compare.js";
 import { withConnection } from "../server/db.js";
 import type { Snapshot } from "../server/manifest.js";
-import type { HospitalEntryConfig } from "../shared/ingest-schemas.js";
-import { COMPARABILITY_POLICY_V1 } from "../shared/schemas.js";
+import type { HospitalEntryConfig, HospitalsConfig } from "../shared/ingest-schemas.js";
+import { COMPARABILITY_POLICY_V1, type FinancialAidConfigSchema } from "../shared/schemas.js";
 
 type HospitalCoverage = {
   ccn: string;
-  health_system: string;
+  health_system: string | null;
   prices: boolean;
   cms_quality: boolean;
   financial_aid: boolean;
+  financial_aid_verified: boolean;
 };
 
-export async function readRefreshCoverage(db: DuckDBInstance, snapshot: Snapshot) {
+type HospitalCoverageRow = Omit<HospitalCoverage, "financial_aid" | "financial_aid_verified"> & {
+  mrf_ids: string[];
+};
+
+export async function readRefreshCoverage(
+  db: DuckDBInstance,
+  snapshot: Snapshot,
+  config: HospitalsConfig,
+  financialAid: ReturnType<typeof FinancialAidConfigSchema.parse>,
+) {
   return withConnection(db, async (conn) => {
     await createSnapshotViews(conn, snapshot);
-    const hospitals = await rows<HospitalCoverage>(
+    const hospitalRows = await rows<HospitalCoverageRow>(
       conn,
       `WITH priced_mrfs AS (
         SELECT DISTINCT i.mrf_id
@@ -33,15 +48,42 @@ export async function readRefreshCoverage(db: DuckDBInstance, snapshot: Snapshot
         (coalesce(h.overall_rating BETWEEN 1 AND 5, false)
           OR EXISTS (SELECT 1 FROM quality_measures q
                      WHERE q.facility_id = h.ccn AND q.score_numeric IS NOT NULL)) AS cms_quality,
-        EXISTS (SELECT 1 FROM financial_aid_policies f
-                WHERE f.ccn = h.ccn AND nullif(trim(f.policy_url), '') IS NOT NULL) AS financial_aid
+        ARRAY(SELECT DISTINCT mrf_id FROM mrf_to_ccn m
+              WHERE m.ccn = h.ccn ORDER BY mrf_id) AS mrf_ids
       FROM hospitals h ORDER BY h.ccn`,
     );
     const mrfDates = await rows<{ mrf_id: string; last_updated_on: string | null }>(
       conn,
       "SELECT mrf_id, last_updated_on FROM mrf_sources ORDER BY mrf_id",
     );
-    return { hospitals, mrf_source_dates: mrfDates };
+    const resolvePolicy = createFinancialAidResolver(
+      await loadFinancialAidInputs(conn),
+      financialAid.entries,
+      financialAid.allowed_policy_hosts,
+      new Map(config.hospitals.map((hospital) => [hospital.ccn, hospital.allowed_policy_hosts])),
+    );
+    const hospitals = hospitalRows.map(({ mrf_ids, ...hospital }) => {
+      const policy = resolvePolicy(hospital.ccn, mrf_ids);
+      return {
+        ...hospital,
+        financial_aid: policy !== null,
+        financial_aid_verified: policy?.status === "verified",
+      };
+    });
+    const priced = hospitals.filter((hospital) => hospital.prices);
+    const counts = {
+      hospitals: hospitals.length,
+      hospitals_with_prices: priced.length,
+      health_systems_with_prices: new Set(
+        priced.flatMap(({ health_system }) => (health_system ? [health_system] : [])),
+      ).size,
+      hospitals_with_cms_quality: hospitals.filter((hospital) => hospital.cms_quality).length,
+      hospitals_with_policy_links: hospitals.filter((hospital) => hospital.financial_aid).length,
+      hospitals_with_verified_policies: hospitals.filter(
+        (hospital) => hospital.financial_aid_verified,
+      ).length,
+    };
+    return { hospitals, counts, mrf_source_dates: mrfDates };
   });
 }
 
@@ -60,7 +102,12 @@ export function coverageFailures(
   }
   for (const hospital of previous) {
     const found = byCcn.get(hospital.ccn);
-    for (const field of ["prices", "cms_quality", "financial_aid"] as const) {
+    for (const field of [
+      "prices",
+      "cms_quality",
+      "financial_aid",
+      "financial_aid_verified",
+    ] as const) {
       if (hospital[field] && !found?.[field]) {
         problems.push(`${hospital.ccn}: lost ${field} coverage from the active snapshot`);
       }

@@ -18,7 +18,7 @@ import { parseArgs, promisify } from "node:util";
 import { createDb } from "../server/db.js";
 import { assertSafeSnapshotsRoot, loadManifest, type Snapshot } from "../server/manifest.js";
 import { HospitalsConfigSchema } from "../shared/ingest-schemas.js";
-import { ShoppableCms70ConfigSchema } from "../shared/schemas.js";
+import { FinancialAidConfigSchema, ShoppableCms70ConfigSchema } from "../shared/schemas.js";
 import type { CharityCareOptions, CharityCareSummary } from "./charity-care.js";
 import { type IngestOptions, type IngestSummary, runIngest } from "./ingest.js";
 import { coverageFailures, readRefreshCoverage } from "./refresh-coverage.js";
@@ -178,6 +178,7 @@ export async function runRefresh(
       "passed" | "summary" | "failure_reasons"
     > | null,
     coverage: null as Awaited<ReturnType<typeof readRefreshCoverage>> | null,
+    previous_coverage: null as Awaited<ReturnType<typeof readRefreshCoverage>>["counts"] | null,
     error: null as string | null,
     warnings: [] as string[],
   };
@@ -213,6 +214,8 @@ export async function runRefresh(
     if (active?.is_synthetic_demo) throw new Error("Choose a separate live data directory");
     const configPath = resolve(options.configPath ?? "config/hospitals.phl.json");
     const config = HospitalsConfigSchema.parse(readJson(configPath));
+    const verifiedPath = resolve(options.verifiedPath ?? "config/financial-aid-verified.json");
+    const financialAid = FinancialAidConfigSchema.parse(readJson(verifiedPath));
     const cms70 = ShoppableCms70ConfigSchema.parse(
       readJson(options.cms70Path ?? "config/shoppable-cms70.json"),
     );
@@ -252,7 +255,7 @@ export async function runRefresh(
     report.policy = await steps.policies({
       dataDir: stageDir,
       configPath,
-      verifiedPath: options.verifiedPath,
+      verifiedPath,
       snapshotId: id,
       log: stageLog,
     });
@@ -284,9 +287,16 @@ export async function runRefresh(
       if (!passed) throw new Error(failure_reasons.join("\n") || "CMS-70 cohort gate failed");
 
       enter("coverage");
-      report.coverage = await readRefreshCoverage(db, candidate);
-      const previousCoverage = active ? (await readRefreshCoverage(db, active)).hospitals : [];
-      const gaps = coverageFailures(config.hospitals, report.coverage.hospitals, previousCoverage);
+      report.coverage = await readRefreshCoverage(db, candidate, config, financialAid);
+      const previousCoverage = active
+        ? await readRefreshCoverage(db, active, config, financialAid)
+        : null;
+      report.previous_coverage = previousCoverage?.counts ?? null;
+      const gaps = coverageFailures(
+        config.hospitals,
+        report.coverage.hospitals,
+        previousCoverage?.hospitals ?? [],
+      );
       if (gaps.length) throw new Error(gaps.join("\n"));
     } finally {
       db.closeSync();

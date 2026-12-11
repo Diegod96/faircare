@@ -21,6 +21,7 @@ import { buildWorkedFixture, TABLES } from "./fixtures/worked-comparison/build-f
 type Steps = NonNullable<Parameters<typeof runRefresh>[1]>;
 type FixtureOptions = NonNullable<Parameters<typeof buildWorkedFixture>[1]>;
 const NOW = new Date("2026-12-11T00:00:00.000Z");
+const POLICY_HOST = "policies.synthetic-health.example";
 const HOSPITAL = {
   health_system: "Synthetic Riverside Health",
   ccn: "990001",
@@ -37,7 +38,7 @@ const HOSPITAL = {
   mrf_url: "https://synthetic-health.example/riverside.json",
   mrf_url_source: "live_cms_hpt",
   type_2_npis: ["1234567890"],
-  allowed_policy_hosts: ["synthetic-health.example"],
+  allowed_policy_hosts: [POLICY_HOST],
   policy_url_hint: null,
 };
 
@@ -53,9 +54,16 @@ async function snapshot(dataDir: string, snapshotId: string, opts: FixtureOption
 let dir: string;
 let manifestPath: string;
 let configPath: string;
+let verifiedPath: string;
 let previous: string;
 
-const options = () => ({ dataDir: dir, configPath, now: () => NOW, log: () => undefined });
+const options = () => ({
+  dataDir: dir,
+  configPath,
+  verifiedPath,
+  now: () => NOW,
+  log: () => undefined,
+});
 const writeConfig = (ccn = HOSPITAL.ccn) =>
   writeFileSync(
     configPath,
@@ -114,6 +122,27 @@ beforeEach(async () => {
   dir = realpathSync(dir);
   manifestPath = join(dir, "manifest.json");
   configPath = join(dir, "hospitals.json");
+  verifiedPath = join(dir, "verified.json");
+  const [ccn, , hash, page] =
+    TABLES.financial_aid_policies.rows.find(([ccn]) => ccn === HOSPITAL.ccn) ?? [];
+  writeFileSync(
+    verifiedPath,
+    JSON.stringify({
+      allowed_policy_hosts: [POLICY_HOST],
+      entries: [
+        {
+          ccn,
+          pdf_sha256: hash,
+          page_number: page,
+          verified_excerpt: "Reviewed fixture text",
+          fpl_free_care_max_pct: 250,
+          fpl_discount_max_pct: 400,
+          verified_by: "Fixture reviewer",
+          verified_at: "2026-12-01",
+        },
+      ],
+    }),
+  );
   writeConfig();
   await snapshot(dir, "known-good");
   previous = readFileSync(manifestPath, "utf8");
@@ -128,8 +157,10 @@ describe("scheduled refresh", () => {
       status: "activated",
       previous_snapshot_id: "known-good",
       cohort_gate: { passed: true },
+      previous_coverage: { hospitals_with_verified_policies: 1 },
       active: { snapshot_id: result.run_id, age_seconds: 864000 },
       coverage: {
+        counts: { hospitals_with_verified_policies: 1 },
         mrf_source_dates: expect.arrayContaining([{ mrf_id: "M1", last_updated_on: "2026-11-01" }]),
       },
     });
@@ -215,6 +246,52 @@ describe("scheduled refresh", () => {
     });
     expect(result.error).toContain("990001: lost cms_quality coverage");
     expect(result.error).toContain("990001: lost financial_aid coverage");
+    expect(readFileSync(manifestPath, "utf8")).toBe(previous);
+  });
+
+  it("rejects a verified policy downgrade and the loss of an MRF-declared policy link", async () => {
+    const policyColumn = Object.keys(TABLES.mrf_sources.columns).indexOf(
+      "financial_aid_policy_url",
+    );
+    const result = await runRefresh(
+      options(),
+      stagedSteps({
+        tableOverrides: {
+          mrf_sources: {
+            ...TABLES.mrf_sources,
+            rows: TABLES.mrf_sources.rows.map((row) =>
+              row[0] === "M5" ? row.map((value, i) => (i === policyColumn ? null : value)) : row,
+            ),
+          },
+          financial_aid_policies: {
+            ...TABLES.financial_aid_policies,
+            rows: TABLES.financial_aid_policies.rows.map(([ccn, url, hash, ...rest]) => [
+              ccn,
+              url,
+              ccn === HOSPITAL.ccn ? "a".repeat(64) : hash,
+              ...rest,
+            ]),
+          },
+        },
+      }),
+    );
+    expect(result).toMatchObject({
+      status: "failed",
+      stage: "coverage",
+      previous_coverage: { hospitals_with_verified_policies: 1 },
+      coverage: {
+        counts: { hospitals_with_verified_policies: 0 },
+        hospitals: expect.arrayContaining([
+          expect.objectContaining({
+            ccn: "990001",
+            financial_aid: true,
+            financial_aid_verified: false,
+          }),
+        ]),
+      },
+    });
+    expect(result.error).toContain("990001: lost financial_aid_verified coverage");
+    expect(result.error).toContain("993301: lost financial_aid coverage");
     expect(readFileSync(manifestPath, "utf8")).toBe(previous);
   });
 
