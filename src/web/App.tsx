@@ -27,8 +27,10 @@ import {
   formatRelaxableField,
   formatUsd,
   insuranceModeFor,
+  isReadyToCompare,
   type Procedure,
   pickInitialProcedure,
+  type SearchParams,
   syncParamsForProcedure,
 } from "./format.js";
 
@@ -333,7 +335,7 @@ export function App() {
   const [searchInput, setSearchInput] = useState("");
   const [search, setSearch] = useState("");
   const [cms70Only, setCms70Only] = useState(false);
-  const [userParams, setUserParams] = useState<CompareParams | null>(null);
+  const [userParams, setUserParams] = useState<SearchParams | null>(null);
   const [userProc, setUserProc] = useState<Procedure | undefined>();
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [sourceFor, setSourceFor] = useState<HospitalResult | null>(null);
@@ -363,22 +365,24 @@ export function App() {
   const snapshotId = catalog?.snapshot_id ?? null;
   const params = userParams ?? (catalog ? deriveInitialParams(catalog) : null);
   const proc = userProc ?? (catalog ? pickInitialProcedure(catalog) : undefined);
+  const readyParams = params && isReadyToCompare(params) ? params : null;
 
   const compare = useQuery({
-    queryKey: params ? compareQueryKey(params, snapshotId) : ["compare", "idle"],
-    queryFn: ({ signal }) => fetchComparison(params as CompareParams, signal, snapshotId),
-    enabled: params !== null,
+    queryKey: readyParams ? compareQueryKey(readyParams, snapshotId) : ["compare", "idle"],
+    queryFn: readyParams
+      ? ({ signal }) => fetchComparison(readyParams, signal, snapshotId)
+      : skipToken,
     placeholderData: keepPreviousData,
     retry: false,
   });
-  const displayed = compare.data;
+  const displayed = readyParams ? compare.data : undefined;
   const isSynthetic = (displayed?.data.is_synthetic_demo ?? catalog?.is_synthetic_demo) === true;
   const switching =
     displayed !== undefined &&
-    params !== null &&
+    readyParams !== null &&
     (compare.isPlaceholderData ||
       (compare.isFetching &&
-        compareQueryKey(displayed.query).join() !== compareQueryKey(params).join()));
+        compareQueryKey(displayed.query).join() !== compareQueryKey(readyParams).join()));
   const refresh = () => queryClient.resetQueries();
   const derivedCoverage = displayed ? insuranceModeFor(displayed.query) : null;
   if (derivedCoverage !== prevDerivedCoverage) {
@@ -394,7 +398,7 @@ export function App() {
         : ["brief", "idle"],
     queryFn: skipToken,
   });
-  const update = (next: CompareParams) => {
+  const update = (next: SearchParams) => {
     setUserParams(next);
     setSourceFor(null);
   };
@@ -473,10 +477,10 @@ export function App() {
             }
           />
         )}
-        {switching && params && (
-          <PayerSwitchBanner displayedQuery={displayed.query} requestedQuery={params} />
+        {switching && readyParams && (
+          <PayerSwitchBanner displayedQuery={displayed.query} requestedQuery={readyParams} />
         )}
-        {compare.isPending && params && (
+        {compare.isPending && readyParams && (
           <p role="status" className="text-sm">
             Loading hospital prices…
           </p>

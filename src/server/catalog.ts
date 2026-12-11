@@ -4,6 +4,7 @@ import {
   CatalogQuerySchema,
   type CatalogResult,
   CatalogResultSchema,
+  COMPARABILITY_POLICY_V1,
   type ShoppableCms70Config,
 } from "../shared/schemas.js";
 import { createSnapshotViews, rows } from "./compare.js";
@@ -24,7 +25,7 @@ const tokenSimilarity = (expr: string) =>
 
 const like = (expr: string, pattern: string) => `${expr} ILIKE ${pattern} ESCAPE '\\'`;
 
-// Ranked with DuckDB core string functions only (lower, ILIKE, jaro_winkler_similarity): no FTS.
+// Rank with DuckDB core string functions, then collect exact drug billing options for the hits.
 const PROCEDURES_SQL = `
 WITH procs AS (
   SELECT c.code_type, c.billing_code, min(nullif(i.description, '')) AS description,
@@ -61,14 +62,40 @@ scored AS (
       WHEN fuzzy >= ${FUZZY_MIN} THEN fuzzy * 0.8
     END AS match_score
   FROM fuzzy
+),
+selected AS (
+  SELECT code_type, billing_code, consumer_label, description, is_cms70, cms70_category,
+    available_mrf_count, available_amount_bases, available_settings, available_billing_classes,
+    available_methodologies, match_score::DOUBLE AS match_score
+  FROM scored
+  WHERE match_score IS NOT NULL AND (NOT $cms70_only OR is_cms70)
+  ORDER BY match_score DESC, is_cms70 DESC, available_mrf_count DESC, billing_code, code_type
+  LIMIT $limit
+),
+drug_options AS (
+  SELECT p.code_type, p.billing_code, i.drug_unit, i.drug_type,
+    struct_pack(payer_canonical := r.payer_canonical, line_of_business := r.line_of_business,
+      amount_basis := r.amount_basis, setting := i.setting, billing_class := r.billing_class,
+      methodology := r.methodology, modifiers := r.modifiers,
+      drug_unit := i.drug_unit, drug_type := i.drug_type) AS billing
+  FROM selected p JOIN item_codes c USING (code_type, billing_code)
+  JOIN items i USING (item_id) JOIN rates r USING (item_id)
+  WHERE i.code_set_signature = p.code_type || ':' || p.billing_code
+    AND NOT coalesce(i.is_package, false) AND NOT coalesce(r.low_volume, false)
+    AND NOT coalesce(r.sentinel_excluded, false) AND r.amount_usd <> ${COMPARABILITY_POLICY_V1.sentinel_amount_usd}
+    AND r.payer_canonical IS NOT NULL AND r.line_of_business IS NOT NULL
+    AND r.amount_basis IS NOT NULL AND i.setting IS NOT NULL AND r.billing_class IS NOT NULL
+    AND i.drug_unit IS DISTINCT FROM '' AND i.drug_type IS DISTINCT FROM ''
+),
+drug_billing AS (
+  SELECT code_type, billing_code, list(DISTINCT billing ORDER BY billing) AS available_drug_billing
+  FROM drug_options
+  GROUP BY code_type, billing_code
+  HAVING code_type = 'NDC' OR bool_or(drug_unit IS NOT NULL OR drug_type IS NOT NULL)
 )
-SELECT code_type, billing_code, consumer_label, description, is_cms70, cms70_category,
-  available_mrf_count, available_amount_bases, available_settings, available_billing_classes,
-  available_methodologies, match_score::DOUBLE AS match_score
-FROM scored
-WHERE match_score IS NOT NULL AND (NOT $cms70_only OR is_cms70)
-ORDER BY match_score DESC, is_cms70 DESC, available_mrf_count DESC, billing_code, code_type
-LIMIT $limit`;
+SELECT p.*, coalesce(d.available_drug_billing, []) AS available_drug_billing
+FROM selected p LEFT JOIN drug_billing d USING (code_type, billing_code)
+ORDER BY match_score DESC, is_cms70 DESC, available_mrf_count DESC, billing_code, code_type`;
 
 const PAYERS_SQL = `
 SELECT r.payer_canonical, r.line_of_business, count(DISTINCT i.mrf_id)::INTEGER AS mrf_count
