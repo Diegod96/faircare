@@ -215,16 +215,6 @@ export async function runRefresh(
       log: stageLog,
       now,
     });
-    const byCcn = new Map(report.policy.hospitals.map((hospital) => [hospital.ccn, hospital]));
-    const policyFailures = config.hospitals.flatMap(({ ccn }) => {
-      const result = byCcn.get(ccn);
-      if (!result) return [`${ccn}: missing policy result`];
-      if (result.error || ["failed", "blocked_url", "blocked_redirect"].includes(result.outcome)) {
-        return [`${ccn}: ${result.outcome}${result.error ? ` (${result.error})` : ""}`];
-      }
-      return [];
-    });
-    if (policyFailures.length) throw new Error(policyFailures.join("\n"));
     const candidate = loadManifest(stageDir);
     if (
       candidate.snapshot_id !== id ||
@@ -236,6 +226,33 @@ export async function runRefresh(
 
     const db = await createDb();
     try {
+      const previousCoverage = active
+        ? await readRefreshCoverage(db, active, config, financialAid)
+        : null;
+      report.previous_coverage = previousCoverage?.counts ?? null;
+      const requiredPolicies = new Set(financialAid.entries.map(({ ccn }) => ccn));
+      for (const hospital of previousCoverage?.hospitals ?? []) {
+        if (hospital.financial_aid) requiredPolicies.add(hospital.ccn);
+      }
+      const byCcn = new Map(report.policy.hospitals.map((hospital) => [hospital.ccn, hospital]));
+      const policyFailures: string[] = [];
+      for (const { ccn } of config.hospitals) {
+        const result = byCcn.get(ccn);
+        if (!result) {
+          policyFailures.push(`${ccn}: missing policy result`);
+          continue;
+        }
+        const required = requiredPolicies.has(ccn);
+        const failed =
+          result.error || ["failed", "blocked_url", "blocked_redirect"].includes(result.outcome);
+        if (failed || (required && result.outcome === "no_policy_url")) {
+          const detail = `${ccn}: ${result.outcome}${result.error ? ` (${result.error})` : ""}`;
+          if (required) policyFailures.push(detail);
+          else report.warnings.push(`Optional policy ${detail}`);
+        }
+      }
+      if (policyFailures.length) throw new Error(policyFailures.join("\n"));
+
       enter("cohort-gate");
       const gate = await steps.gate(db, candidate, cms70);
       const { passed, summary, failure_reasons } = gate;
@@ -244,10 +261,6 @@ export async function runRefresh(
 
       enter("coverage");
       report.coverage = await readRefreshCoverage(db, candidate, config, financialAid);
-      const previousCoverage = active
-        ? await readRefreshCoverage(db, active, config, financialAid)
-        : null;
-      report.previous_coverage = previousCoverage?.counts ?? null;
       const gaps = coverageFailures(
         config.hospitals,
         report.coverage.hospitals,

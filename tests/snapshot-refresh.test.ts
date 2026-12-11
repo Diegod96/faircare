@@ -82,18 +82,20 @@ const writeVerified = (pdfSha256: unknown, pageNumber: unknown = 2) =>
     verifiedPath,
     JSON.stringify({
       allowed_policy_hosts: [POLICY_HOST],
-      entries: [
-        {
-          ccn: HOSPITAL.ccn,
-          pdf_sha256: pdfSha256,
-          page_number: pageNumber,
-          verified_excerpt: "Reviewed fixture text",
-          fpl_free_care_max_pct: 250,
-          fpl_discount_max_pct: 400,
-          verified_by: "Fixture reviewer",
-          verified_at: "2026-12-01",
-        },
-      ],
+      entries: pdfSha256
+        ? [
+            {
+              ccn: HOSPITAL.ccn,
+              pdf_sha256: pdfSha256,
+              page_number: pageNumber,
+              verified_excerpt: "Reviewed fixture text",
+              fpl_free_care_max_pct: 250,
+              fpl_discount_max_pct: 400,
+              verified_by: "Fixture reviewer",
+              verified_at: "2026-12-01",
+            },
+          ]
+        : [],
     }),
   );
 
@@ -202,7 +204,8 @@ describe("scheduled refresh", () => {
     expect((await runRefresh(options(), stagedSteps())).status).toBe("activated");
   });
 
-  it("treats a per-hospital policy failure as fatal even if policy ingestion publishes in staging", async () => {
+  it("treats an unreachable previously exposed policy as fatal even without a reviewed entry", async () => {
+    writeVerified(undefined);
     const steps = stagedSteps();
     const gate = vi.fn();
     const result = await runRefresh(options(), {
@@ -226,6 +229,62 @@ describe("scheduled refresh", () => {
       error: "990001: failed (cache miss)",
     });
     expect(gate).not.toHaveBeenCalled();
+    expect(readFileSync(manifestPath, "utf8")).toBe(previous);
+  });
+
+  it.each([{ reviewed: false }, { reviewed: true }])(
+    "handles an unreachable never-covered policy with reviewed configuration $reviewed",
+    async ({ reviewed }) => {
+      const policyUrl = `https://${POLICY_HOST}/unavailable.pdf`;
+      writeConfig(HOSPITAL.ccn, policyUrl);
+      if (!reviewed) writeVerified(undefined);
+      await snapshot(dir, "without-policy", { tableOverrides: NO_POLICIES });
+      previous = readFileSync(manifestPath, "utf8");
+
+      vi.stubGlobal(
+        "fetch",
+        vi.fn<typeof fetch>(async () => new Response(null, { status: 503 })),
+      );
+      const { prices, gate } = stagedSteps();
+      const result = await runRefresh(options(), { prices, gate });
+      expect(result.policy?.hospitals).toMatchObject([{ ccn: HOSPITAL.ccn, outcome: "failed" }]);
+      if (reviewed) {
+        expect(result).toMatchObject({
+          status: "failed",
+          stage: "policies",
+          error: expect.stringContaining("990001: failed"),
+        });
+        expect(readFileSync(manifestPath, "utf8")).toBe(previous);
+      } else {
+        expect(result).toMatchObject({
+          status: "activated",
+          warnings: [expect.stringContaining("Optional policy 990001: failed")],
+          cohort_gate: { passed: true },
+          coverage: {
+            hospitals: expect.arrayContaining([
+              expect.objectContaining({ ccn: HOSPITAL.ccn, prices: true, financial_aid: false }),
+            ]),
+          },
+        });
+        expect(loadManifest(dir).snapshot_id).toBe(result.run_id);
+      }
+    },
+  );
+
+  it("fails when the policy step omits a configured hospital even when its policy is optional", async () => {
+    writeVerified(undefined);
+    await snapshot(dir, "without-policy", { tableOverrides: NO_POLICIES });
+    previous = readFileSync(manifestPath, "utf8");
+    const steps = stagedSteps({ tableOverrides: NO_POLICIES });
+    const result = await runRefresh(options(), {
+      ...steps,
+      policies: async (opts) => ({ ...(await steps.policies(opts)), hospitals: [] }),
+    });
+    expect(result).toMatchObject({
+      status: "failed",
+      stage: "policies",
+      error: "990001: missing policy result",
+    });
     expect(readFileSync(manifestPath, "utf8")).toBe(previous);
   });
 
@@ -411,7 +470,11 @@ describe("scheduled refresh", () => {
     const result = await runRefresh(options(), { prices: steps.prices, gate: steps.gate });
     expect(result.policy?.hospitals).toMatchObject([{ ccn: "990001", outcome: "no_policy_url" }]);
     // No policy URL was discovered for the configured CCN, which previously had a policy.
-    expect(result).toMatchObject({ status: "failed", stage: "coverage" });
+    expect(result).toMatchObject({
+      status: "failed",
+      stage: "policies",
+      error: "990001: no_policy_url",
+    });
     const { stdout } = await promisify(execFile)(process.execPath, [
       "--import",
       "tsx",
