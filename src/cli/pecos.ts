@@ -233,9 +233,18 @@ export async function discoverPecosCsvUrls(
     const isHttp = url?.protocol === "https:" || url?.protocol === "http:";
     // Inspect malformed links for advertised filenames too, but only download from parsed HTTP(S) URLs.
     const path = url?.pathname ?? downloadUrl?.split(/[?#]/, 1)[0] ?? "";
-    const filename = path.slice(path.lastIndexOf("/") + 1).replaceAll(/%20/gi, " ");
+    // Match the decoded filename but fetch the original URL, including its signed query.
+    const decodedPath = decodeURIComponent(path);
+    const filename = decodedPath.slice(decodedPath.lastIndexOf("/") + 1);
 
-    if (isHttp && MAIN_CSV.test(filename)) mainCsvUrl ??= downloadUrl;
+    if (isHttp && MAIN_CSV.test(filename)) {
+      if (mainCsvUrl && mainCsvUrl !== downloadUrl) {
+        throw new Error(
+          `Dataset ${datasetId} advertises multiple distinct Hospital Enrollments CSVs`,
+        );
+      }
+      mainCsvUrl = downloadUrl;
+    }
     const advertisedByName =
       typeof resource.name === "string" && ADDITIONAL_NPIS_LABEL.test(resource.name);
     if (!advertisedByName && !ADDITIONAL_NPIS_LABEL.test(filename)) continue;
@@ -245,7 +254,13 @@ export async function discoverPecosCsvUrls(
         `Dataset ${datasetId} advertises Hospital Additional NPIs without a usable CSV URL`,
       );
     }
-    additionalNpisCsvUrl ??= downloadUrl;
+    // Choosing a single part could drop a conflicting enrollment and falsely verify a provider.
+    if (additionalNpisCsvUrl && additionalNpisCsvUrl !== downloadUrl) {
+      throw new Error(
+        `Dataset ${datasetId} advertises multiple distinct Hospital Additional NPIs CSVs`,
+      );
+    }
+    additionalNpisCsvUrl = downloadUrl;
   }
   if (!mainCsvUrl) throw new Error(`No Hospital_Enrollments_*.csv in dataset ${datasetId}`);
   return { mainCsvUrl, additionalNpisCsvUrl, datasetId };

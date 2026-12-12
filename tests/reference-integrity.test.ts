@@ -274,11 +274,14 @@ describe("PECOS supplemental file discovery", () => {
     NPI: localNpi,
   });
 
-  it.each(["?download=1", "#csv", "?download=1#csv"])(
-    "uses the supplemental CSV with URL suffix %s to detect the conflicting NPI association",
-    async (suffix) => {
+  it.each(
+    ["?download=1", "#csv", "?download=1#csv"]
+      .map((suffix) => pecosAdditionalUrl + suffix)
+      .concat(`${referenceUrl}/Hospital%5FAdditional%5FNPIs%5Fpart2.csv?download=1`),
+  )(
+    "uses the supplemental CSV %s to detect the conflicting NPI association",
+    async (supplementalUrl) => {
       const { routes, run, fetchImpl } = ingestHarness();
-      const supplementalUrl = pecosAdditionalUrl + suffix;
       routes.set(pecosResourcesUrl, () =>
         Response.json({ data: [{ downloadURL: pecosMainUrl }, { downloadURL: supplementalUrl }] }),
       );
@@ -302,6 +305,42 @@ describe("PECOS supplemental file discovery", () => {
       });
     },
   );
+
+  it.each([true, false])(
+    "blocks multiple distinct supplemental files regardless of order (reversed %s)",
+    async (reverse) => {
+      const { routes, run, dataDir } = ingestHarness();
+      await run("baseline");
+      const manifest = join(dataDir, "manifest.json");
+      const before = readFileSync(manifest, "utf8");
+      const other = `${referenceUrl}/Hospital_Additional_NPIs_part2.csv`;
+      const urls = [pecosAdditionalUrl, other];
+      routes.set(pecosMainUrl, () => new Response(conflictingMain));
+      routes.set(other, () => new Response(conflictingSupplement));
+      const data = [pecosMainUrl, ...(reverse ? urls.reverse() : urls)].map((downloadURL) => ({
+        downloadURL,
+      }));
+      routes.set(pecosResourcesUrl, () => Response.json({ data }));
+      await expect(run("ambiguous-files")).rejects.toThrow(
+        /multiple distinct Hospital Additional NPIs/,
+      );
+      expect(readFileSync(manifest, "utf8")).toBe(before);
+    },
+  );
+
+  it("permits duplicate links but rejects multiple enrollment files or malformed escapes", async () => {
+    const { routes, run } = ingestHarness();
+    const offer = (...urls: string[]) =>
+      routes.set(pecosResourcesUrl, () =>
+        Response.json({ data: urls.map((downloadURL) => ({ downloadURL })) }),
+      );
+    offer(pecosMainUrl, pecosMainUrl, pecosAdditionalUrl, pecosAdditionalUrl);
+    await expect(run("duplicate")).resolves.toMatchObject({ pecos: { status: "ok" } });
+    offer(pecosMainUrl, `${referenceUrl}/Hospital_Enrollments_part2.csv`);
+    await expect(run("multiple-primary")).rejects.toThrow(/multiple distinct Hospital Enrollments/);
+    offer(pecosMainUrl, `${referenceUrl}/Hospital%5FAdditional%5FNPIs%zz.csv`);
+    await expect(run("bad-url")).rejects.toThrow(/PECOS validation failed/);
+  });
 
   it("accepts genuine supplemental absence and recognizes a primary CSV with a query and fragment", async () => {
     const { routes, run } = ingestHarness();
