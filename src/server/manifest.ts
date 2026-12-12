@@ -8,7 +8,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { join, resolve, sep } from "node:path";
+import { join, relative, resolve, sep } from "node:path";
 import { type Manifest, ManifestSchema } from "../shared/schemas.js";
 
 /** A validated manifest whose `files` are canonical absolute paths under `snapshots/<snapshot_id>/`. */
@@ -63,7 +63,11 @@ export function assertSafeSnapshotsRoot(
   return canonicalSnapshotsRoot;
 }
 
-function resolveSnapshotFiles(root: string, manifest: Manifest): Manifest["files"] {
+function resolveSnapshotFiles(
+  root: string,
+  manifest: Manifest,
+  requireRelocatable = false,
+): Manifest["files"] {
   assertValidSnapshotId(manifest.snapshot_id);
   const canonicalRoot = realpathSync(root);
   const canonicalSnapshotsRoot = assertSafeSnapshotsRoot(canonicalRoot);
@@ -101,18 +105,26 @@ function resolveSnapshotFiles(root: string, manifest: Manifest): Manifest["files
       if (!statSync(canonical).isFile()) {
         throw new Error(`${table} path must be a regular file: ${file}`);
       }
+      if (requireRelocatable && (file !== relative(canonicalRoot, abs) || canonical !== abs)) {
+        throw new Error(`${table} must use a relative path without symlinks: ${file}`);
+      }
       return [table, canonical];
     }),
   ) as Manifest["files"];
 }
 
 /** Reads <dataDir>/manifest.json once and resolves every Parquet path to an existing immutable snapshot file. */
-export function loadManifest(dataDir: string): Snapshot {
+export function loadManifest(
+  dataDir: string,
+  { requireRelocatable = false }: { requireRelocatable?: boolean } = {},
+): Snapshot {
   const root = resolve(dataDir);
-  const manifest = ManifestSchema.parse(
-    JSON.parse(readFileSync(join(root, "manifest.json"), "utf8")),
-  );
-  return { ...manifest, files: resolveSnapshotFiles(root, manifest) };
+  const manifestPath = join(root, "manifest.json");
+  if (requireRelocatable && !lstatSync(manifestPath).isFile()) {
+    throw new Error(`Manifest must be a regular file: ${manifestPath}`);
+  }
+  const manifest = ManifestSchema.parse(JSON.parse(readFileSync(manifestPath, "utf8")));
+  return { ...manifest, files: resolveSnapshotFiles(root, manifest, requireRelocatable) };
 }
 
 /** Validates all snapshot files exist under snapshots/<snapshot_id>/ then atomically swaps manifest.json. */
