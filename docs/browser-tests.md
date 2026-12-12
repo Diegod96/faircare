@@ -26,4 +26,8 @@ Both viewport projects check procedure search by description and code, cash and 
 
 The source tests check keyboard focus after closing a disclosure, including a switch between the two Valley hospitals that share a price file. A simulated detached trigger checks the fallback to the Hospitals heading. The NDC test checks that unresolved billing units suppress comparison requests, that 1 ML and 10 ML return separate strict fixture results, and that switching to cash, restoring the payer, and returning to CPT clears the drug billing selection.
 
+Additional cases delay comparison responses and check that the previous results cannot open a stale source or change comparability. The catalog tests use temporary DuckDB snapshots to exercise modifier-only rates, bundled codes and snapshot changes. A user-selected billing pair survives a refresh only while the same billing context and pair remain valid. A single automatic option prompts for a decision if more choices appear.
+
+The policy tests simulate HTTP 503 from comparison, source or brief requests. Each test starts with a visible verified excerpt, checks that cached policy information disappears and uses Retry to reload the result. A successful source request made after a policy host is revoked also invalidates the comparison and self-pay brief. The suite waits for the new brief and checks that the revoked link stays hidden.
+
 The separate Browser regressions workflow uploads screenshots, traces, and the HTML report on failure. Locally, open a saved trace with `pnpm exec playwright show-trace <path-to-trace.zip>`. Browser artifacts are gitignored. `pnpm test` runs the separate Vitest suite with its existing offline guard.
