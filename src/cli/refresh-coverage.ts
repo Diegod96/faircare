@@ -57,7 +57,7 @@ export async function readRefreshCoverage(
       "SELECT mrf_id, last_updated_on FROM mrf_sources ORDER BY mrf_id",
     );
     const resolvePolicy = createFinancialAidResolver(
-      await loadFinancialAidInputs(conn),
+      await loadFinancialAidInputs(conn, snapshot),
       financialAid.entries,
       financialAid.allowed_policy_hosts,
       new Map(config.hospitals.map((hospital) => [hospital.ccn, hospital.allowed_policy_hosts])),

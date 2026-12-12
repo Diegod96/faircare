@@ -1,0 +1,23 @@
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { z } from "zod";
+import type { Snapshot } from "./manifest.js";
+
+export const POLICY_LOOKUPS_FILENAME = "financial-aid-lookups.json";
+
+const PolicyLookupFailureSchema = z.enum(["failed", "blocked_url", "blocked_redirect"]);
+const LookupFailuresSchema = z.record(z.string().min(1), PolicyLookupFailureSchema);
+export type PolicyLookupFailure = z.infer<typeof PolicyLookupFailureSchema>;
+
+/** A missing sidecar represents a legacy snapshot with no recorded lookup failures. */
+export function loadPolicyLookupFailures(snapshot: Snapshot) {
+  const path = join(dirname(snapshot.files.financial_aid_policies), POLICY_LOOKUPS_FILENAME);
+  let json: string;
+  try {
+    json = readFileSync(path, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    json = "{}";
+  }
+  return new Map(Object.entries(LookupFailuresSchema.parse(JSON.parse(json))));
+}

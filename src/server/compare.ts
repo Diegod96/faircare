@@ -17,6 +17,7 @@ import {
 } from "../shared/schemas.js";
 import { sqlString, toSafeNumber, withConnection } from "./db.js";
 import type { Snapshot } from "./manifest.js";
+import { loadPolicyLookupFailures, type PolicyLookupFailure } from "./policy-lookups.js";
 
 // code_type + billing_code select candidate rows; every other strict field gates eligibility.
 const GATE_FIELDS = POLICY.strict_match_fields.filter(
@@ -201,7 +202,7 @@ export async function runComparison(
         "SELECT * FROM quality_measures WHERE measure_id = $measure_id AND reporting_period = $reporting_period",
         { measure_id: query.measure_id, reporting_period: query.reporting_period },
       ),
-      await loadFinancialAidInputs(conn),
+      await loadFinancialAidInputs(conn, snapshot),
     ] as const;
   });
 
@@ -274,10 +275,14 @@ export async function runComparison(
 export type FinancialAidInputs = {
   policies: unknown[];
   mrfPolicyUrls: { mrf_id: string; financial_aid_policy_url: string | null }[];
+  lookupFailures: ReadonlyMap<string, PolicyLookupFailure>;
 };
 
-/** Reads raw financial-aid rows and MRF-declared policy URLs from the snapshot views. */
-export async function loadFinancialAidInputs(conn: DuckDBConnection): Promise<FinancialAidInputs> {
+/** Reads policy rows, MRF-declared URLs and lookup failures from the same snapshot. */
+export async function loadFinancialAidInputs(
+  conn: DuckDBConnection,
+  snapshot: Snapshot,
+): Promise<FinancialAidInputs> {
   return {
     policies: await rows<unknown>(
       conn,
@@ -287,6 +292,7 @@ export async function loadFinancialAidInputs(conn: DuckDBConnection): Promise<Fi
       conn,
       "SELECT mrf_id, financial_aid_policy_url FROM mrf_sources WHERE financial_aid_policy_url IS NOT NULL ORDER BY mrf_id",
     ),
+    lookupFailures: loadPolicyLookupFailures(snapshot),
   };
 }
 
@@ -299,7 +305,7 @@ const aidKey = (v: { ccn: string; pdf_sha256: string; page_number: number }) =>
  * (ccn, pdf_sha256, page_number) -> link only. Verified -> link + verified excerpt/FPL fields.
  * "html_link" rows (no PDF hash/page) are never verified: link only. Per CCN a verified PDF row
  * wins over an unverified PDF row, which wins over an html_link row.
- * A CCN with no policy row falls back to its MRF's declared policy URL as a link only.
+ * The MRF-declared URL is a link-only fallback when both the policy row and lookup failure are absent.
  * When `allowedHostsByCcn` has an entry for a CCN, ONLY those hosts are allowed for it.
  * OCR draft fields are never exposed.
  */
@@ -331,6 +337,7 @@ export function createFinancialAidResolver(
   return (ccn, mrfIds) => {
     const row = byCcn.get(ccn);
     if (!row) {
+      if (inputs.lookupFailures.has(ccn)) return null;
       const fallback = mrfIds.map((id) => mrfUrls.get(id)).find((u) => u && allowed(ccn, u));
       return fallback ? { status: "unverified_draft", policy_url: fallback } : null;
     }

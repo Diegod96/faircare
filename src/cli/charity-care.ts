@@ -26,6 +26,7 @@ import {
   assertValidSnapshotId,
   loadManifest,
 } from "../server/manifest.js";
+import { loadPolicyLookupFailures, POLICY_LOOKUPS_FILENAME } from "../server/policy-lookups.js";
 import { HospitalsConfigSchema, PARQUET_TABLE_COLUMNS } from "../shared/ingest-schemas.js";
 import {
   FinancialAidConfigSchema,
@@ -62,6 +63,7 @@ export type PolicyFetchErrorCode =
   | "too_many_redirects"
   | "size_limit_exceeded"
   | "http_error"
+  | "empty_body"
   | "anti_bot_blocked";
 
 export class PolicyFetchError extends Error {
@@ -90,7 +92,7 @@ export type PolicyFetchOptions = {
  * Fetches a policy document, validating the first URL and every redirect target against
  * `allowedHosts` BEFORE requesting it, so no request ever reaches a disallowed host or http://.
  * The body is streamed under a hard byte cap (Content-Length is never trusted); the `%PDF-` magic
- * bytes alone decide PDF vs HTML link (Content-Type is ignored).
+ * bytes alone identify PDFs (Content-Type is ignored). Empty responses fail the lookup.
  */
 export async function fetchAllowedPolicyDocument(
   initialUrl: string,
@@ -191,6 +193,9 @@ async function readPolicyBody(
     return { docType: "pdf", finalUrl: url, bytes, sha256: hash.digest("hex"), bytesLength: total };
   }
   const head = new TextDecoder().decode(bytes.subarray(0, SNIFF_BYTES));
+  if (!head.trim() && (total <= SNIFF_BYTES || !new TextDecoder().decode(bytes).trim())) {
+    throw new PolicyFetchError("empty_body", url, "Policy response has no content");
+  }
   const reason = detectAntiBotChallenge(res.status, null, head);
   if (reason) throw new PolicyFetchError("anti_bot_blocked", url, `Anti-bot challenge (${reason})`);
   return { docType: "html_link", finalUrl: url, bytesLength: total };
@@ -348,6 +353,7 @@ export async function runCharityCareIngest(
     JSON.parse(readFileSync(options.verifiedPath ?? "config/financial-aid-verified.json", "utf8")),
   );
   const active = loadManifest(dataDir);
+  const lookupFailures = loadPolicyLookupFailures(active);
   if (
     options.snapshotId !== undefined &&
     existsSync(join(assertSafeSnapshotsRoot(dataDir), options.snapshotId))
@@ -419,6 +425,7 @@ export async function runCharityCareIngest(
       const reviewed = verifiedConfig.entries.filter((entry) => entry.ccn === hospital.ccn);
       try {
         let doc = await fetchDocument(requestedUrl);
+        lookupFailures.delete(hospital.ccn);
         const hint = hospital.policy_url_hint;
         // An official MRF landing page can have a separately configured, already reviewed PDF.
         // Keep the landing page unless the hint supplies those exact bytes for this CCN.
@@ -535,6 +542,7 @@ export async function runCharityCareIngest(
             : err instanceof PolicyFetchError && err.code === "disallowed_redirect"
               ? "blocked_redirect"
               : "failed";
+        if (result.policy_url === null) lookupFailures.set(hospital.ccn, result.outcome);
         if (
           err instanceof PolicyFetchError &&
           (err.code === "disallowed_url" ||
@@ -548,9 +556,13 @@ export async function runCharityCareIngest(
     }
 
     const merged = [...existing.filter((r) => !replaceCcns.has(r.ccn)), ...newRows];
+    const failures = Object.fromEntries(lookupFailures);
     const snapshotId =
       options.snapshotId ??
-      defaultSnapshotId(now(), JSON.stringify([active.snapshot_id, parserVersion, merged]));
+      defaultSnapshotId(
+        now(),
+        JSON.stringify([active.snapshot_id, parserVersion, merged, failures]),
+      );
     assertValidSnapshotId(snapshotId);
     const snapshotsRoot = assertSafeSnapshotsRoot(dataDir);
     const stagingDir = join(
@@ -568,6 +580,7 @@ export async function runCharityCareIngest(
       if (existsSync(ingestReport)) {
         copyFileSync(ingestReport, join(stagingDir, "ingest-report.json"));
       }
+      writeFileSync(join(stagingDir, POLICY_LOOKUPS_FILENAME), `${JSON.stringify(failures)}\n`);
       const ndjson = join(stagingDir, "financial_aid_policies.ndjson");
       writeFileSync(ndjson, merged.map((r) => `${JSON.stringify(r)}\n`).join(""));
       await withConnection(db, (conn) =>

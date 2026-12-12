@@ -91,7 +91,7 @@ export async function runProvenanceQuery(
       await rows<SourceRow>(conn, SOURCES_SQL(snapshot.normalizer_version)),
       await rows<MappingRow>(conn, MAPPINGS_SQL),
       await rows<unknown>(conn, CODES_SQL(!codeFiltered), params),
-      await loadFinancialAidInputs(conn),
+      await loadFinancialAidInputs(conn, snapshot),
     ] as const;
   });
 
@@ -102,8 +102,10 @@ export async function runProvenanceQuery(
     allowedHostsByCcn,
   );
   const mrfsByCcn = new Map<string, string[]>();
+  const mrfsWithFailedLookups = new Set<string>();
   if (params.ccn !== null) mrfsByCcn.set(params.ccn, []);
   for (const m of mappings) {
+    if (aidInputs.lookupFailures.has(m.ccn)) mrfsWithFailedLookups.add(m.mrf_id);
     const ids = mrfsByCcn.get(m.ccn) ?? [];
     if (!ids.includes(m.mrf_id)) ids.push(m.mrf_id);
     mrfsByCcn.set(m.ccn, ids);
@@ -116,6 +118,9 @@ export async function runProvenanceQuery(
     created_at: snapshot.created_at,
     mrf_sources: sources.map((s) => ({
       ...s,
+      financial_aid_policy_url: mrfsWithFailedLookups.has(s.mrf_id)
+        ? null
+        : s.financial_aid_policy_url,
       dropped_unmapped_code_rows: toSafeNumber(s.dropped_unmapped_code_rows),
       ccn_mappings: mappings.filter((m) => m.mrf_id === s.mrf_id).map(({ mrf_id: _, ...m }) => m),
     })),
