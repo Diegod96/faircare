@@ -1,10 +1,12 @@
 # Resilient Philadelphia ingest
 
+Use [gated refresh](refresh.md) for live updates. The standalone price importer publishes an empty financial assistance table, so use an isolated root for these commands.
+
 FairCare publishes a complete MRF snapshot by default. A failed hospital MRF blocks publication. Use partial mode when bootstrapping a local data directory or adding hospitals to a working snapshot and you can review the missing coverage.
 
 ```sh
-pnpm exec tsx src/cli/ingest.ts --data-dir data/raw/phl --json
-pnpm exec tsx src/cli/ingest.ts --data-dir data/raw/phl --allow-partial --json
+pnpm exec tsx src/cli/ingest.ts --data-dir data/raw/phl-scratch --json
+pnpm exec tsx src/cli/ingest.ts --data-dir data/raw/phl-scratch --allow-partial --json
 ```
 
 The operational default for a partial bootstrap is usable MRFs for at least 80% of the selected hospitals, rounded up. This puts a limit on how many unavailable sources can be omitted from an initial snapshot. The same floor applies to later partial runs. To set a different floor, pass `--min-successful-hospitals <count>` with `--allow-partial`. The floor must be at least one and cannot exceed the number selected. Each successful hospital needs a linked billing code and at least one usable dollar rate. Placeholder amounts, low-volume rates and package items do not qualify. Hospitals sharing a usable MRF each count as covered. A failed hospital is omitted from the published tables and appears in the report.
@@ -31,6 +33,6 @@ Read `snapshots/<snapshot_id>/ingest-report.json` after the command exits to see
 
 Each distinct MRF URL gets up to three download attempts per run for transient HTTP failures or known connection, stream and timeout errors. The CLI uses short backoff and honors a `Retry-After` delay of up to five seconds. For a longer delay, rerun after the server's requested interval. Anti-bot responses, other permanent failures, and unsupported or unusable MRF files are reported without retrying them.
 
-Rerun the ingest command after the source recovers. Successful files are cached by content hash, normalizer and payer aliases, including when a coverage check blocks publication. The rerun still streams each download to verify its bytes and reuses the normalized Parquet cache when the bytes match. The report identifies each cache hit. CMS Care Compare keeps its existing behavior and a CMS ingestion failure blocks publication unless CMS was explicitly skipped.
+Rerun the ingest command after the source recovers. Successful files are cached by content hash, normalizer and payer aliases, including when a coverage check blocks publication. The rerun still streams each download to verify its bytes and reuses the normalized Parquet cache when the bytes match. The report identifies each cache hit. Invalid or incomplete CMS and PECOS datasets stop publication when those checks are enabled. An individual hospital without a confirmed PECOS match retains its configured mapping.
 
 The CLI uses `<data-dir>/.ingest-lock` while running. Run snapshot writers sequentially for each data directory. If a process is terminated before it can release the lock, check that the PID recorded in the lock file no longer owns an ingest for that directory before removing the file and rerunning.
