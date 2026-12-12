@@ -170,6 +170,8 @@ const mrfUrl = "https://hospital.example/mrf.csv";
 const referenceUrl = "https://reference.example";
 const pecosMainUrl = `${referenceUrl}/Hospital_Enrollments_latest.csv`;
 const pecosAdditionalUrl = `${referenceUrl}/Hospital_Additional_NPIs_latest.csv`;
+const pecosDatasetId = "11111111-2222-3333-4444-555555555555";
+const pecosResourcesUrl = `https://data.cms.gov/data-api/v1/dataset-resources/${pecosDatasetId}`;
 const dkanCsv = (id: string) => `${referenceUrl}/${id}.csv`;
 const mrf = [
   "hospital_name,last_updated_on,version,location_name,type_2_npi",
@@ -210,13 +212,12 @@ function ingestHarness() {
     }),
   );
 
-  const datasetId = "11111111-2222-3333-4444-555555555555";
   const pecosCatalog = {
     dataset: [
       {
         title: "Hospital Enrollments : November 2026",
         distribution: [
-          { description: "latest", accessURL: `https://data.cms.gov/dataset/${datasetId}` },
+          { description: "latest", accessURL: `https://data.cms.gov/dataset/${pecosDatasetId}` },
         ],
       },
     ],
@@ -226,7 +227,7 @@ function ingestHarness() {
     [mrfUrl, () => new Response(mrf)],
     ["https://data.cms.gov/data.json", () => Response.json(pecosCatalog)],
     [
-      `https://data.cms.gov/data-api/v1/dataset-resources/${datasetId}`,
+      pecosResourcesUrl,
       () =>
         Response.json({
           data: [{ downloadURL: pecosMainUrl }, { downloadURL: pecosAdditionalUrl }],
@@ -257,6 +258,91 @@ function ingestHarness() {
       runIngest({ dataDir, configPath, snapshotId, fetchImpl, log: () => {} }),
   };
 }
+
+describe("PECOS supplemental file discovery", () => {
+  const localNpi = "1000000001";
+  const localEnrollment = csv({
+    ...enrollment,
+    "ENROLLMENT ID": "O100000000002",
+    NPI: localNpi,
+    CCN: "390111",
+  });
+  const conflictingMain =
+    csv(enrollment) + localEnrollment.slice(headerOnly(localEnrollment).length);
+  const conflictingSupplement = csv({
+    "ENROLLMENT ID": enrollment["ENROLLMENT ID"],
+    NPI: localNpi,
+  });
+
+  it.each(["?download=1", "#csv", "?download=1#csv"])(
+    "uses the supplemental CSV with URL suffix %s to detect the conflicting NPI association",
+    async (suffix) => {
+      const { routes, run, fetchImpl } = ingestHarness();
+      const supplementalUrl = pecosAdditionalUrl + suffix;
+      routes.set(pecosResourcesUrl, () =>
+        Response.json({ data: [{ downloadURL: pecosMainUrl }, { downloadURL: supplementalUrl }] }),
+      );
+      routes.set(pecosMainUrl, () => new Response(conflictingMain));
+      routes.set(supplementalUrl, () => new Response(conflictingSupplement));
+
+      const result = await run("ambiguous-npi");
+      expect(fetchImpl).toHaveBeenCalledWith(supplementalUrl, expect.anything());
+      expect(result.pecos).toMatchObject({
+        status: "ok",
+        hospitals: [
+          {
+            ccn: "390111",
+            verified: false,
+            config_npis: { ambiguous_multi_ccn: 1 },
+            problems: [
+              { npi: localNpi, status: "ambiguous_multi_ccn", pecos_ccns: ["390111", "010001"] },
+            ],
+          },
+        ],
+      });
+    },
+  );
+
+  it("accepts genuine supplemental absence and recognizes a primary CSV with a query and fragment", async () => {
+    const { routes, run } = ingestHarness();
+    const mainUrl = `${pecosMainUrl}?download=1#csv`;
+    const unrelatedUrl = `${referenceUrl}/notes.txt?next=/Hospital_Additional_NPIs_latest.csv`;
+    routes.set(pecosResourcesUrl, () =>
+      Response.json({ data: [{ downloadURL: mainUrl }, { downloadURL: unrelatedUrl }] }),
+    );
+    routes.set(mainUrl, () => new Response(conflictingMain));
+
+    const result = await run("no-supplement");
+    expect(result.pecos).toMatchObject({
+      status: "ok",
+      hospitals: [{ ccn: "390111", verified: true, config_npis: { verified_exact: 1 } }],
+    });
+  });
+
+  it.each([
+    ["missing URL", { name: "Hospital Additional NPIs : November 2026" }],
+    ["malformed URL", { downloadURL: "not-a-url/Hospital_Additional_NPIs_latest.csv" }],
+    ["wrong file", { name: "Hospital_Additional_NPIs_2026.csv", downloadURL: pecosMainUrl }],
+    ["wrong format", { downloadURL: pecosAdditionalUrl.replace(".csv", ".zip") }],
+  ])(
+    "preserves the active snapshot when the advertised supplement has a %s",
+    async (_label, resource) => {
+      const { routes, dataDir, run } = ingestHarness();
+      await run("baseline");
+      const manifest = join(dataDir, "manifest.json");
+      const before = readFileSync(manifest, "utf8");
+      routes.set(pecosResourcesUrl, () =>
+        Response.json({ data: [{ downloadURL: pecosMainUrl }, resource] }),
+      );
+
+      await expect(run("invalid-supplement")).rejects.toThrow(
+        /PECOS validation failed:.*advertises Hospital Additional NPIs without a usable CSV URL/,
+      );
+      expect(readFileSync(manifest, "utf8")).toBe(before);
+      expect(readdirSync(join(dataDir, "snapshots"))).toEqual(["baseline"]);
+    },
+  );
+});
 
 describe("reference activation and HTTP retry", () => {
   it.each([

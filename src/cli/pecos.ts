@@ -199,6 +199,9 @@ type DatasetResources = { data?: Array<{ name?: unknown; downloadURL?: unknown }
 const ENROLLMENTS_TITLE = /^Hospital Enrollments(\s*:.*)?$/;
 const DATASET_UUID =
   /\/dataset(?:-resources)?\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/;
+const MAIN_CSV = /^Hospital[ _-]+Enrollments(?:[ _-][^/]*)?\.csv$/i;
+const ADDITIONAL_NPIS_CSV = /^Hospital[ _-]+Additional[ _-]+NPIs(?:[ _-][^/]*)?\.csv$/i;
+const ADDITIONAL_NPIS_LABEL = /(?:^|[^a-z0-9])additional[\s_-]+npis?(?=$|[^a-z0-9])/i;
 
 export async function discoverPecosCsvUrls(
   fetchImpl: typeof fetch = fetch,
@@ -222,12 +225,28 @@ export async function discoverPecosCsvUrls(
   const resources = await fetchJson<DatasetResources>(`${CMS_DATASET_RESOURCES}/${datasetId}`, {
     fetchImpl,
   });
-  const urls = (resources.data ?? [])
-    .map((r) => r.downloadURL)
-    .filter((u): u is string => typeof u === "string");
-  const mainCsvUrl = urls.find((u) => /\/Hospital_Enrollments_[^/]*\.csv$/i.test(u));
+  let mainCsvUrl: string | undefined;
+  let additionalNpisCsvUrl: string | null = null;
+  for (const resource of resources.data ?? []) {
+    const downloadUrl = typeof resource.downloadURL === "string" ? resource.downloadURL : undefined;
+    const url = downloadUrl ? URL.parse(downloadUrl) : null;
+    const isHttp = url?.protocol === "https:" || url?.protocol === "http:";
+    // Inspect malformed links for advertised filenames too, but only download from parsed HTTP(S) URLs.
+    const path = url?.pathname ?? downloadUrl?.split(/[?#]/, 1)[0] ?? "";
+    const filename = path.slice(path.lastIndexOf("/") + 1).replaceAll(/%20/gi, " ");
+
+    if (isHttp && MAIN_CSV.test(filename)) mainCsvUrl ??= downloadUrl;
+    const advertisedByName =
+      typeof resource.name === "string" && ADDITIONAL_NPIS_LABEL.test(resource.name);
+    if (!advertisedByName && !ADDITIONAL_NPIS_LABEL.test(filename)) continue;
+
+    if (!downloadUrl || !isHttp || !ADDITIONAL_NPIS_CSV.test(filename)) {
+      throw new Error(
+        `Dataset ${datasetId} advertises Hospital Additional NPIs without a usable CSV URL`,
+      );
+    }
+    additionalNpisCsvUrl ??= downloadUrl;
+  }
   if (!mainCsvUrl) throw new Error(`No Hospital_Enrollments_*.csv in dataset ${datasetId}`);
-  const additionalNpisCsvUrl =
-    urls.find((u) => /\/Hospital_Additional_NPIs_[^/]*\.csv$/i.test(u)) ?? null;
   return { mainCsvUrl, additionalNpisCsvUrl, datasetId };
 }
