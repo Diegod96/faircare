@@ -234,18 +234,18 @@ function findRollbackBackup(
   currentId: string | undefined,
   recorded: string | null | undefined,
 ) {
-  if (recorded !== undefined) {
-    return rollbackBackups(
-      snapshotsRoot,
-      [currentId, recorded].filter((id): id is string => typeof id === "string"),
-    )[0];
-  }
-  // A legacy root's current snapshot may predate its newest usable backup after a rollback.
-  const existing = readdirSync(snapshotsRoot, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory() && !entry.name.startsWith("."))
-    .map((entry) => entry.name)
-    .sort();
-  return rollbackBackups(snapshotsRoot, existing).find(({ path }) => {
+  // A restored legacy snapshot can have a newer but dangling backup. Only a
+  // usable target may displace the recorded owner. Keep a damaged recorded
+  // owner pinned so GC can fail safely instead of deleting its unknown target.
+  const candidates =
+    recorded === undefined
+      ? readdirSync(snapshotsRoot, { withFileTypes: true })
+          .filter((entry) => entry.isDirectory() && !entry.name.startsWith("."))
+          .map((entry) => entry.name)
+          .sort()
+      : [currentId, recorded].filter((id): id is string => typeof id === "string");
+  return rollbackBackups(snapshotsRoot, candidates).find(({ snapshotId, path }) => {
+    if (snapshotId === recorded) return true;
     try {
       loadManifest(dirname(snapshotsRoot), { manifestPath: path });
       return true;
