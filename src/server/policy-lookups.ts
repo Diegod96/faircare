@@ -8,6 +8,7 @@ export const POLICY_LOOKUPS_FILENAME = "financial-aid-lookups.json";
 
 const PolicyLookupFailureSchema = z.strictObject({
   outcome: z.enum(["failed", "blocked_url", "blocked_redirect"]),
+  redirect_url_keys: z.array(z.string().regex(/^[0-9a-f]{64}$/)).optional(),
   requested_url_key: z
     .string()
     .regex(/^[0-9a-f]{64}$/)
@@ -15,6 +16,12 @@ const PolicyLookupFailureSchema = z.strictObject({
 });
 const LookupFailuresSchema = z.record(z.string().min(1), PolicyLookupFailureSchema);
 export type PolicyLookupFailure = z.infer<typeof PolicyLookupFailureSchema>;
+
+export function failedPolicyUrlKeys(failures: ReadonlyMap<string, PolicyLookupFailure>) {
+  return new Set(
+    [...failures.values()].flatMap((f) => [f.requested_url_key, ...(f.redirect_url_keys ?? [])]),
+  );
+}
 
 /** Identifies the requested resource across MRFs, with fragments omitted as in HTTP requests. */
 export function policyLookupUrlKey(value: string): string | null {

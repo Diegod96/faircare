@@ -1480,10 +1480,20 @@ it("suppresses failed shared links across refreshes, scoped queries, and a later
         health_system: "Synthetic Valley Health System",
       })),
     );
-    for (const failedSite of [site, emptySite]) {
+    const directSite = mockSite({ [rejected]: body(HTML, "text/html") });
+    const blockedAfterRedirect = mockSite({
+      [rejected]: redirectTo(working),
+      [working]: redirectTo(`${UNTRUSTED}/policy`),
+    });
+    for (const [previousSite, failedSite, savedUrl] of [
+      [directSite, site, rejected],
+      [directSite, emptySite, rejected],
+      [recoveredSite, emptySite, working],
+      [recoveredSite, blockedAfterRedirect, working],
+    ] as const) {
       await runCharityCareIngest({
         ...options,
-        fetchImpl: mockSite({ [rejected]: body(HTML, "text/html") }).fetchImpl,
+        fetchImpl: previousSite.fetchImpl,
       });
       await runCharityCareIngest({
         ...options,
@@ -1491,7 +1501,7 @@ it("suppresses failed shared links across refreshes, scoped queries, and a later
         fetchImpl: failedSite.fetchImpl,
       });
       expect(await readAidRows(loadManifest(dir).files.financial_aid_policies)).toMatchObject([
-        { ccn: siblingCcn, doc_type: "html_link", policy_url: rejected },
+        { ccn: siblingCcn, doc_type: "html_link", policy_url: savedUrl },
       ]);
       await expectLinks(false);
     }

@@ -18,6 +18,7 @@ import {
 import { sqlString, toSafeNumber, withConnection } from "./db.js";
 import type { Snapshot } from "./manifest.js";
 import {
+  failedPolicyUrlKeys,
   loadPolicyLookupFailures,
   type PolicyLookupFailure,
   policyLookupUrlKey,
@@ -288,7 +289,7 @@ export async function loadFinancialAidInputs(
   snapshot: Snapshot,
 ): Promise<FinancialAidInputs> {
   const lookupFailures = loadPolicyLookupFailures(snapshot);
-  const failedUrlKeys = new Set([...lookupFailures.values()].map((row) => row.requested_url_key));
+  const failedUrlKeys = failedPolicyUrlKeys(lookupFailures);
   const declaredUrls = await rows<{ mrf_id: string; financial_aid_policy_url: string }>(
     conn,
     "SELECT mrf_id, financial_aid_policy_url FROM mrf_sources WHERE financial_aid_policy_url IS NOT NULL ORDER BY mrf_id",
@@ -335,7 +336,7 @@ export function createFinancialAidResolver(
       : verified.get(aidKey({ ...row, pdf_sha256: row.pdf_sha256, page_number: row.page_number }));
   const rank = (row: FinancialAidPolicy) =>
     row.doc_type === "html_link" ? 0 : verifiedFor(row) ? 2 : 1;
-  const failedUrls = new Set([...inputs.lookupFailures.values()].map((f) => f.requested_url_key));
+  const failedUrls = failedPolicyUrlKeys(inputs.lookupFailures);
   const byCcn = new Map<string, FinancialAidPolicy>();
   for (const raw of inputs.policies) {
     const parsed = FinancialAidPolicySchema.safeParse(raw);

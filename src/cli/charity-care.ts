@@ -86,6 +86,7 @@ export type PolicyDocument =
   | { docType: "html_link"; finalUrl: string; bytesLength: number };
 
 export type PolicyFetchOptions = {
+  onRedirect?: (url: string) => void;
   fetchImpl?: typeof fetch;
   maxRedirects?: number;
   maxBytes?: number;
@@ -150,6 +151,7 @@ export async function fetchAllowedPolicyDocument(
           `Redirect from ${url} not allowed`,
         );
       }
+      opts.onRedirect?.(target.href);
       current = target;
       continue;
     }
@@ -423,8 +425,13 @@ export async function runCharityCareIngest(
         log(`[WARN] ${hospital.ccn}: no financial-aid policy URL`);
         continue;
       }
+      const redirectKeys = new Set<string>();
       const fetchDocument = (url: string) =>
         fetchAllowedPolicyDocument(url, hospital.allowed_policy_hosts, {
+          onRedirect: (target) => {
+            const key = policyLookupUrlKey(target);
+            if (key) redirectKeys.add(key);
+          },
           fetchImpl: options.fetchImpl,
         });
       const reviewed = verifiedConfig.entries.filter((entry) => entry.ccn === hospital.ccn);
@@ -551,6 +558,7 @@ export async function runCharityCareIngest(
           lookupFailures.set(hospital.ccn, {
             outcome: result.outcome,
             requested_url_key: policyLookupUrlKey(requestedUrl),
+            ...(redirectKeys.size ? { redirect_url_keys: [...redirectKeys] } : {}),
           });
         }
         if (err instanceof PolicyFetchError && err.code === "empty_body") {
