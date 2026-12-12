@@ -26,7 +26,11 @@ import {
   assertValidSnapshotId,
   loadManifest,
 } from "../server/manifest.js";
-import { loadPolicyLookupFailures, POLICY_LOOKUPS_FILENAME } from "../server/policy-lookups.js";
+import {
+  loadPolicyLookupFailures,
+  POLICY_LOOKUPS_FILENAME,
+  policyLookupUrlKey,
+} from "../server/policy-lookups.js";
 import { HospitalsConfigSchema, PARQUET_TABLE_COLUMNS } from "../shared/ingest-schemas.js";
 import {
   FinancialAidConfigSchema,
@@ -392,6 +396,7 @@ export async function runCharityCareIngest(
     const newRows: FinancialAidPolicyRow[] = [];
     const results: CharityCareHospitalResult[] = [];
     const replaceCcns = new Set<string>();
+    const emptyBodyCcns = new Set<string>();
     const parsedThisRun = new Set<string>();
     for (const hospital of selected) {
       const mrfUrl = mrfUrlByCcn.get(hospital.ccn);
@@ -542,7 +547,15 @@ export async function runCharityCareIngest(
             : err instanceof PolicyFetchError && err.code === "disallowed_redirect"
               ? "blocked_redirect"
               : "failed";
-        if (result.policy_url === null) lookupFailures.set(hospital.ccn, result.outcome);
+        if (result.policy_url === null) {
+          lookupFailures.set(hospital.ccn, {
+            outcome: result.outcome,
+            requested_url_key: policyLookupUrlKey(requestedUrl),
+          });
+        }
+        if (err instanceof PolicyFetchError && err.code === "empty_body") {
+          emptyBodyCcns.add(hospital.ccn);
+        }
         if (
           err instanceof PolicyFetchError &&
           (err.code === "disallowed_url" ||
@@ -555,7 +568,13 @@ export async function runCharityCareIngest(
       }
     }
 
-    const merged = [...existing.filter((r) => !replaceCcns.has(r.ccn)), ...newRows];
+    const merged = [
+      ...existing.filter(
+        (row) =>
+          !replaceCcns.has(row.ccn) && (row.pdf_sha256 !== null || !emptyBodyCcns.has(row.ccn)),
+      ),
+      ...newRows,
+    ];
     const failures = Object.fromEntries(lookupFailures);
     const snapshotId =
       options.snapshotId ??

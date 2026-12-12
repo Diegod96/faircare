@@ -17,7 +17,11 @@ import {
 } from "../shared/schemas.js";
 import { sqlString, toSafeNumber, withConnection } from "./db.js";
 import type { Snapshot } from "./manifest.js";
-import { loadPolicyLookupFailures, type PolicyLookupFailure } from "./policy-lookups.js";
+import {
+  loadPolicyLookupFailures,
+  type PolicyLookupFailure,
+  policyLookupUrlKey,
+} from "./policy-lookups.js";
 
 // code_type + billing_code select candidate rows; every other strict field gates eligibility.
 const GATE_FIELDS = POLICY.strict_match_fields.filter(
@@ -274,7 +278,7 @@ export async function runComparison(
 
 export type FinancialAidInputs = {
   policies: unknown[];
-  mrfPolicyUrls: { mrf_id: string; financial_aid_policy_url: string | null }[];
+  mrfPolicyUrls: ReadonlyMap<string, string>;
   lookupFailures: ReadonlyMap<string, PolicyLookupFailure>;
 };
 
@@ -283,16 +287,25 @@ export async function loadFinancialAidInputs(
   conn: DuckDBConnection,
   snapshot: Snapshot,
 ): Promise<FinancialAidInputs> {
+  const lookupFailures = loadPolicyLookupFailures(snapshot);
+  const failedUrlKeys = new Set([...lookupFailures.values()].map((row) => row.requested_url_key));
+  const declaredUrls = await rows<{ mrf_id: string; financial_aid_policy_url: string }>(
+    conn,
+    "SELECT mrf_id, financial_aid_policy_url FROM mrf_sources WHERE financial_aid_policy_url IS NOT NULL ORDER BY mrf_id",
+  );
+  const mrfPolicyUrls = new Map<string, string>();
+  for (const { mrf_id, financial_aid_policy_url } of declaredUrls) {
+    const key = policyLookupUrlKey(financial_aid_policy_url);
+    if (key === null || !failedUrlKeys.has(key))
+      mrfPolicyUrls.set(mrf_id, financial_aid_policy_url);
+  }
   return {
     policies: await rows<unknown>(
       conn,
       "SELECT * FROM financial_aid_policies ORDER BY ccn, page_number NULLS LAST",
     ),
-    mrfPolicyUrls: await rows(
-      conn,
-      "SELECT mrf_id, financial_aid_policy_url FROM mrf_sources WHERE financial_aid_policy_url IS NOT NULL ORDER BY mrf_id",
-    ),
-    lookupFailures: loadPolicyLookupFailures(snapshot),
+    mrfPolicyUrls,
+    lookupFailures,
   };
 }
 
@@ -330,7 +343,6 @@ export function createFinancialAidResolver(
     const prev = byCcn.get(row.ccn);
     if (!prev || rank(row) > rank(prev)) byCcn.set(row.ccn, row);
   }
-  const mrfUrls = new Map(inputs.mrfPolicyUrls.map((m) => [m.mrf_id, m.financial_aid_policy_url]));
   const allowed = (ccn: string, policyUrl: string) =>
     parseAllowedPolicyUrl(policyUrl, allowedHostsByCcn?.get(ccn) ?? allowedPolicyHosts) !== null;
 
@@ -338,7 +350,9 @@ export function createFinancialAidResolver(
     const row = byCcn.get(ccn);
     if (!row) {
       if (inputs.lookupFailures.has(ccn)) return null;
-      const fallback = mrfIds.map((id) => mrfUrls.get(id)).find((u) => u && allowed(ccn, u));
+      const fallback = mrfIds
+        .map((id) => inputs.mrfPolicyUrls.get(id))
+        .find((u) => u && allowed(ccn, u));
       return fallback ? { status: "unverified_draft", policy_url: fallback } : null;
     }
     if (!allowed(ccn, row.policy_url)) return null;

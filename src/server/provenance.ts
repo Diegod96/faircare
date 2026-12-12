@@ -37,7 +37,6 @@ SELECT s.mrf_id, s.source_url,
   coalesce(s.hospital_name, s.reported_hospital_name, s.mrf_id) AS hospital_name,
   coalesce(s.location_names, []) AS location_names,
   coalesce(s.type_2_npis, []) AS type_2_npis,
-  s.financial_aid_policy_url,
   coalesce(s.dropped_unmapped_code_rows, 0)::BIGINT AS dropped_unmapped_code_rows,
   coalesce(s.parse_warnings, []) AS parse_warnings
 FROM mrf_sources s JOIN scope USING (mrf_id)
@@ -60,7 +59,10 @@ WHERE ($code_type::VARCHAR IS NULL OR c.code_type = $code_type)
 ORDER BY ALL NULLS FIRST
 ${capped ? `LIMIT ${UNFILTERED_CODE_CAP}` : ""}`;
 
-type SourceRow = Omit<ProvenanceResult["mrf_sources"][number], "ccn_mappings"> & {
+type SourceRow = Omit<
+  ProvenanceResult["mrf_sources"][number],
+  "ccn_mappings" | "financial_aid_policy_url"
+> & {
   dropped_unmapped_code_rows: bigint;
 };
 type MappingRow = ProvenanceResult["mrf_sources"][number]["ccn_mappings"][number] & {
@@ -102,10 +104,8 @@ export async function runProvenanceQuery(
     allowedHostsByCcn,
   );
   const mrfsByCcn = new Map<string, string[]>();
-  const mrfsWithFailedLookups = new Set<string>();
   if (params.ccn !== null) mrfsByCcn.set(params.ccn, []);
   for (const m of mappings) {
-    if (aidInputs.lookupFailures.has(m.ccn)) mrfsWithFailedLookups.add(m.mrf_id);
     const ids = mrfsByCcn.get(m.ccn) ?? [];
     if (!ids.includes(m.mrf_id)) ids.push(m.mrf_id);
     mrfsByCcn.set(m.ccn, ids);
@@ -118,9 +118,7 @@ export async function runProvenanceQuery(
     created_at: snapshot.created_at,
     mrf_sources: sources.map((s) => ({
       ...s,
-      financial_aid_policy_url: mrfsWithFailedLookups.has(s.mrf_id)
-        ? null
-        : s.financial_aid_policy_url,
+      financial_aid_policy_url: aidInputs.mrfPolicyUrls.get(s.mrf_id) ?? null,
       dropped_unmapped_code_rows: toSafeNumber(s.dropped_unmapped_code_rows),
       ccn_mappings: mappings.filter((m) => m.mrf_id === s.mrf_id).map(({ mrf_id: _, ...m }) => m),
     })),
