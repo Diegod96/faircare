@@ -59,11 +59,13 @@ test("a successful source response with a revoked host invalidates the compariso
   const excerpt = page.getByText(/income at or below 250%/).first();
   await expect(excerpt).toBeVisible();
   const scripts = page.getByRole("region", { name: "Questions to ask when you call" });
-  const brief = page.waitForResponse(
-    (r) =>
-      r.url() === `${baseURL}/api/brief` &&
-      r.request().postDataJSON().insurance_mode === "self_pay",
-  );
+  const waitForSelfPayBrief = () =>
+    page.waitForResponse(
+      (r) =>
+        r.url() === `${baseURL}/api/brief` &&
+        r.request().postDataJSON().insurance_mode === "self_pay",
+    );
+  const brief = waitForSelfPayBrief();
   await scripts.getByRole("button", { name: "Self-Pay / Uninsured" }).click();
   expect((await brief).status()).toBe(200);
   await expect(scripts.getByRole("link").first()).toBeVisible();
@@ -104,13 +106,15 @@ test("a successful source response with a revoked host invalidates the compariso
     const links = page.getByRole("link", { name: "Official financial assistance policy" });
     await expect(links).toHaveCount(0);
     await expect(excerpt).toHaveCount(0);
+    const retriedBrief = waitForSelfPayBrief();
     await alert.getByRole("button", { name: "Retry" }).click();
+    expect((await retriedBrief).status()).toBe(200);
     await expect(page.getByRole("list", { name: "Comparison summary" })).toBeVisible();
     await expect(scripts.getByRole("button", { name: "Self-Pay / Uninsured" })).toHaveAttribute(
       "aria-pressed",
       "true",
     );
-    await expect(scripts.getByText("Updating this summary…")).toHaveCount(0);
+    await expect(page.getByText("Updating this summary…")).toHaveCount(0);
     await expect(links).toHaveCount(0);
     await expect(excerpt).toHaveCount(0);
   } finally {
