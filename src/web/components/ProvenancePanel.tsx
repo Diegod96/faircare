@@ -34,7 +34,6 @@ export function ProvenancePanel({
   const q = useQuery({
     queryKey: provenanceQueryKey(params),
     queryFn: ({ signal }) => fetchProvenance(params, signal),
-    staleTime: Number.POSITIVE_INFINITY,
     retry: false,
   });
   if (q.isPending) {

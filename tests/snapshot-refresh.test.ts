@@ -156,6 +156,10 @@ beforeEach(async () => {
   writeVerified(hash, page);
   writeConfig();
   await snapshot(dir, "known-good");
+  writeFileSync(
+    join(dir, "snapshots", "known-good", "verified-policy-baseline.json"),
+    JSON.stringify({ snapshot_id: "known-good", verified_ccns: [HOSPITAL.ccn] }),
+  );
   previous = readFileSync(manifestPath, "utf8");
 });
 

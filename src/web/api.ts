@@ -66,7 +66,7 @@ async function getJson<T>(
   url: string,
   signal?: AbortSignal,
   init: RequestInit = {},
-): Promise<{ data: T; elapsedMs: number }> {
+): Promise<{ data: T; elapsedMs: number; policyRevision: string | null }> {
   const started = performance.now();
   const res = await fetch(url, {
     ...init,
@@ -75,7 +75,11 @@ async function getJson<T>(
   });
   if (!res.ok) throw new ApiError(res.status, statusMessage(res.status));
   const data = (await res.json()) as T;
-  return { data, elapsedMs: Math.round(performance.now() - started) };
+  return {
+    data,
+    elapsedMs: Math.round(performance.now() - started),
+    policyRevision: res.headers.get("X-FairCare-Policy-Revision"),
+  };
 }
 
 const toQuery = (entries: [string, string][]) => new URLSearchParams(entries).toString();
@@ -142,26 +146,28 @@ export async function fetchComparison(
   params: CompareParams,
   signal?: AbortSignal,
   snapshotId?: string | null,
-): Promise<{ data: ComparisonResult; query: CompareParams; elapsedMs: number }> {
-  const { data, elapsedMs } = await getJson<ComparisonResult>(
-    buildCompareUrl(params, snapshotId),
-    signal,
-  );
-  return { data, query: params, elapsedMs };
+) {
+  const result = await getJson<ComparisonResult>(buildCompareUrl(params, snapshotId), signal, {
+    cache: "no-store",
+  });
+  return { ...result, query: params };
 }
 
 export function fetchProvenance(query: ProvenanceParams, signal?: AbortSignal) {
   const entries = Object.entries(query).filter(
     (e): e is [string, string] => typeof e[1] === "string" && e[1] !== "",
   );
-  return getJson<ProvenanceResult>(`/api/provenance?${toQuery(entries)}`, signal);
+  return getJson<ProvenanceResult>(`/api/provenance?${toQuery(entries)}`, signal, {
+    cache: "no-store",
+  });
 }
 
-const postJson = <T>(url: string, body: unknown, signal?: AbortSignal) =>
+const postJson = <T>(url: string, body: unknown, signal?: AbortSignal, cache?: RequestCache) =>
   getJson<T>(url, signal, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
+    cache,
   });
 
 /** Server status, including the public AI provider disclosure (never keys). */
@@ -172,7 +178,7 @@ export const interpretQueryApi = (payload: QueryInterpretRequest, signal?: Abort
   postJson<QueryInterpretResponse>("/api/query/interpret", payload, signal);
 
 export const fetchBrief = (payload: BriefRequestInput, signal?: AbortSignal) =>
-  postJson<BriefResponse>("/api/brief", payload, signal);
+  postJson<BriefResponse>("/api/brief", payload, signal, "no-store");
 
 /** Brief cache key: the full comparison context, the pinned snapshot, and the insurance mode. */
 export const briefQueryKey = (

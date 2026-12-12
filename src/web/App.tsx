@@ -1,7 +1,14 @@
-import { keepPreviousData, skipToken, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  keepPreviousData,
+  type Query,
+  skipToken,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { useEffect, useId, useRef, useState } from "react";
 import type { ComparisonResult, HospitalResult, InsuranceMode } from "../shared/schemas.js";
 import {
+  ApiError,
   briefQueryKey,
   type CompareParams,
   compareQueryKey,
@@ -376,7 +383,56 @@ type ResultSelection = { key: string | null; hospital: string | null; source: st
 const sameProcedure = (a: Procedure, b: Procedure) =>
   a.code_type === b.code_type && a.billing_code === b.billing_code;
 
+const policyQuery = ({ queryKey }: Query) =>
+  queryKey[0] === "compare" || queryKey[0] === "brief" || queryKey[0] === "provenance";
+
+// A successful recheck can revoke a host or excerpt. Never combine a new
+// policy revision with older results still cached in another panel or mode.
+function needsPolicyReload(queries: Query[]) {
+  let revision: string | undefined;
+  for (const query of queries) {
+    if (!policyQuery(query)) continue;
+    const { error, data } = query.state;
+    if (error instanceof ApiError && error.status === 503) return true;
+    if (!data || typeof data !== "object" || !("policyRevision" in data)) continue;
+    const current = data.policyRevision;
+    if (typeof current !== "string") continue;
+    if (revision && revision !== current) return true;
+    revision = current;
+  }
+  return false;
+}
+
+function usePolicyAvailability() {
+  const client = useQueryClient();
+  const cache = client.getQueryCache();
+  const [blocked, setBlocked] = useState(() => needsPolicyReload(cache.getAll()));
+  useEffect(() => {
+    const recheck = () => {
+      if (needsPolicyReload(cache.getAll())) setBlocked(true);
+    };
+    const unsubscribe = cache.subscribe((event) => {
+      if (
+        event.type === "updated" &&
+        policyQuery(event.query) &&
+        (event.action.type === "success" || event.action.type === "error")
+      )
+        recheck();
+    });
+    recheck();
+    return unsubscribe;
+  }, [cache]);
+  return blocked
+    ? async () => {
+        // Keep the old comparison hidden until a fresh response is available.
+        await client.resetQueries({ predicate: policyQuery });
+        setBlocked(needsPolicyReload(cache.getAll()));
+      }
+    : null;
+}
+
 export function App() {
+  const retryPolicy = usePolicyAvailability();
   const queryClient = useQueryClient();
   const [theme, setTheme] = useTheme();
   const [searchInput, setSearchInput] = useState("");
@@ -507,7 +563,7 @@ export function App() {
     health.refetch();
   };
   const derivedCoverage = displayed ? insuranceModeFor(displayed.query) : null;
-  if (derivedCoverage !== prevDerivedCoverage) {
+  if (!retryPolicy && derivedCoverage !== prevDerivedCoverage) {
     setPrevDerivedCoverage(derivedCoverage);
     setCoverageOverride(null);
   }
@@ -525,6 +581,17 @@ export function App() {
       setSelection({ snapshotId, procedure: nextProc, params: next, explicitBilling });
     }
   };
+
+  if (retryPolicy)
+    return (
+      <main className="mx-auto max-w-6xl p-6">
+        <ErrorCard
+          message="We couldn't verify financial assistance policies. Retry to reload the comparison."
+          action="Retry"
+          onAction={retryPolicy}
+        />
+      </main>
+    );
 
   return (
     <div className="min-h-screen">

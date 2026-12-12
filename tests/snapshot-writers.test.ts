@@ -238,6 +238,12 @@ it("keeps the enriched live policies and rates when the policy step fails after 
 
 it("retains the latest refresh backup and target past later publications and restores both datasets", async () => {
   const baseline = loadManifest(dataDir);
+  // Model a prior refresh with known unverified draft pages. Legacy history
+  // migration is tested separately in refresh-policy-baseline.test.ts.
+  writeFileSync(
+    join(dataDir, "snapshots", baseline.snapshot_id, "verified-policy-baseline.json"),
+    JSON.stringify({ snapshot_id: baseline.snapshot_id, verified_ccns: [] }),
+  );
   const baselinePolicies = await policyRows(baseline.files.financial_aid_policies);
   const baselineRates = readFileSync(baseline.files.rates);
   const refresh = await runRefresh(opts(), {
@@ -276,7 +282,10 @@ it("retains the latest refresh backup and target past later publications and res
       failure_reasons: [],
     }),
   });
-  expect(refresh).toMatchObject({ status: "activated", rollback_manifest: expect.any(String) });
+  expect(refresh, refresh.error ?? undefined).toMatchObject({
+    status: "activated",
+    rollback_manifest: expect.any(String),
+  });
   const orphan = join(dataDir, "snapshots", "abandoned-activation");
   mkdirSync(orphan);
   const orphanBackup = join(orphan, ROLLBACK_MANIFEST_FILE);
