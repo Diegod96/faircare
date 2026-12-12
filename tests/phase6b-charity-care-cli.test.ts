@@ -27,15 +27,23 @@ import {
   type PolicyPdfParseInput,
   type PolicyPdfParser,
 } from "../src/cli/policy-pdf-parser.js";
+import { runRefresh } from "../src/cli/refresh.js";
+import { evaluateCms70CohortGate } from "../src/cli/report-cohorts.js";
+import { createApp } from "../src/server/app.js";
 import { createFinancialAidResolver, runComparison } from "../src/server/compare.js";
 import { createDb, withConnection } from "../src/server/db.js";
-import { loadManifest } from "../src/server/manifest.js";
+import { loadManifest, publishManifest } from "../src/server/manifest.js";
+import { loadPolicyLookupFailures } from "../src/server/policy-lookups.js";
 import { runProvenanceQuery } from "../src/server/provenance.js";
 import { HospitalsConfigSchema, PARQUET_TABLE_COLUMNS } from "../src/shared/ingest-schemas.js";
 import {
+  BriefResponseSchema,
+  ComparisonResultSchema,
   FinancialAidConfigSchema,
   type FinancialAidExposure,
   FinancialAidPolicySchema,
+  ManifestSchema,
+  ProvenanceResultSchema,
   parseAllowedPolicyUrl,
 } from "../src/shared/schemas.js";
 import {
@@ -349,6 +357,12 @@ describe("fetchAllowedPolicyDocument: manual redirects", () => {
     );
   });
 });
+
+const emptyPolicyResponses = [
+  { label: "empty HTTP 200", response: () => new Response("", { status: 200 }) },
+  { label: "HTTP 204", response: () => new Response(null, { status: 204 }) },
+  { label: "blank HTTP 200", response: body("  \r\n\t", "text/html") },
+];
 
 // ---------------------------------------------------------------------------
 // 3. Streaming byte cap
@@ -990,25 +1004,38 @@ describe("end-to-end atomic snapshot publication and verification gate", () => {
     ).rejects.toThrow(/LLAMA_CLOUD_API_KEY is not set/);
     expect(loadManifest(failDir).snapshot_id).toBe("fm-initial");
 
-    // S1b: transient HTTP 503 preserves existing verified rows for that CCN.
-    const outageSite = mockSite({
-      [`${BASE}/riverside-aid.pdf`]: () => new Response("unavailable", { status: 503 }),
-    });
-    const outage = await runCharityCareIngest({
-      dataDir: failDir,
-      configPath: failCfg,
-      verifiedPath: failVerified,
-      parser: new FakeParser(),
-      fetchImpl: outageSite.fetchImpl,
-      snapshotId: "fm-outage",
-      log: noLog,
-    });
-    expect(outage.hospitals[0]).toMatchObject({ ccn: "990001", outcome: "failed", rows: 0 });
-    const afterOutage = await readAidRows(loadManifest(failDir).files.financial_aid_policies);
-    expect(afterOutage.filter((r) => r.ccn === "990001").map((r) => r.pdf_sha256)).toEqual([
-      sha(RIVERSIDE),
-      sha(RIVERSIDE),
-    ]);
+    // S1b: HTTP 503 and an empty response preserve evidence from the last verified PDF.
+    for (const status of [503, 204]) {
+      const outageSite = mockSite({
+        [`${BASE}/riverside-aid.pdf`]: () => new Response(null, { status }),
+      });
+      const outage = await runCharityCareIngest({
+        dataDir: failDir,
+        configPath: failCfg,
+        verifiedPath: failVerified,
+        parser: new FakeParser(),
+        fetchImpl: outageSite.fetchImpl,
+        snapshotId: `fm-outage-${status}`,
+        log: noLog,
+      });
+      expect(outage.hospitals[0]).toMatchObject({ ccn: "990001", outcome: "failed", rows: 0 });
+      const outageSnapshot = loadManifest(failDir);
+      const afterOutage = await readAidRows(outageSnapshot.files.financial_aid_policies);
+      expect(afterOutage.filter((r) => r.ccn === "990001").map((r) => r.pdf_sha256)).toEqual([
+        sha(RIVERSIDE),
+        sha(RIVERSIDE),
+      ]);
+      const outageLookups = loadPolicyLookupFailures(outageSnapshot);
+      expect(outageLookups.get("990001")?.outcome).toBe("failed");
+      const resolveAfterOutage = createFinancialAidResolver(
+        { policies: afterOutage, mrfPolicyUrls: new Map(), lookupFailures: outageLookups },
+        verified.entries,
+        verified.allowed_policy_hosts,
+      );
+      expect(resolveAfterOutage("990001", [])).toEqual(
+        verifiedExposure("990001", `${BASE}/riverside-aid.pdf`, 2, 250),
+      );
+    }
 
     // S1c: changed PDF hash whose parser throws still invalidates old verified rows.
     const replacedSite = mockSite({
@@ -1228,6 +1255,267 @@ describe("reviewed public policy evidence without OCR", () => {
       expect(site.calls).toEqual(scenario.requests);
     }
   });
+
+  it.each(emptyPolicyResponses)(
+    "denies the reviewed PDF hint after $label",
+    async ({ response }) => {
+      const ccn = "993301";
+      const primary = `${BASE}/ortho-aid.pdf`;
+      const dir = await buildWorkedFixture(mkdtempSync(join(root, "empty-policy-")));
+      const site = mockSite({ [primary]: response, [PDF_URL]: body(AID_PDF, "application/pdf") });
+      const result = await runCharityCareIngest({
+        dataDir: dir,
+        configPath: writeHospitals(dir, [hospital(ccn, PDF_URL)]),
+        verifiedPath: writeJson(join(dir, "verified.json"), {
+          allowed_policy_hosts: [HOST],
+          entries: [verifiedEntry(ccn, AID_HASH, 4, 200)],
+        }),
+        fetchImpl: site.fetchImpl,
+        log: noLog,
+      });
+      expect(result.hospitals).toMatchObject([
+        {
+          ccn,
+          outcome: "failed",
+          policy_url: null,
+          rows: 0,
+          error: expect.stringContaining("empty_body"),
+        },
+      ]);
+      expect(site.calls).toEqual([primary]);
+      expect(loadPolicyLookupFailures(loadManifest(dir)).get(ccn)?.outcome).toBe("failed");
+    },
+  );
+});
+
+it("suppresses failed shared links across refreshes, scoped queries, and a later empty response", async () => {
+  const dir = mkdtempSync(join(root, "refresh-policy-lookups-"));
+  const blockedCcn = "990002";
+  const siblingCcn = "990003";
+  const failedCcn = "990004";
+  const aliasCcn = "990005";
+  const rejected = `${BASE}/redirecting-policy`;
+  const alias = `${rejected}#financial-assistance`;
+  const empty = `${BASE}/empty-policy`;
+  const working = `${BASE}/current-policy`;
+  const legacy = `${BASE}/ortho-aid.pdf`;
+  const urlsByMrf = new Map([
+    ["M2", rejected],
+    ["M3", empty],
+    ["M4", alias],
+  ]);
+  const policyColumn = Object.keys(TABLES.mrf_sources.columns).indexOf("financial_aid_policy_url");
+  const financialAid = { allowed_policy_hosts: [HOST], entries: [] };
+  const configPath = writeHospitals(dir, [
+    { ...hospital(blockedCcn, null), health_system: "Synthetic Valley Health System" },
+    { ...hospital(failedCcn, null), health_system: "Synthetic Summit Regional" },
+  ]);
+  const verifiedPath = writeJson(join(dir, "verified.json"), financialAid);
+  const site = mockSite({
+    [rejected]: redirectTo(`${UNTRUSTED}/policy`),
+    [empty]: () => new Response(null, { status: 204 }),
+  });
+  const steps: NonNullable<Parameters<typeof runRefresh>[1]> = {
+    prices: async ({ dataDir = "", snapshotId = "" }) => {
+      await buildWorkedFixture(dataDir, {
+        snapshotId,
+        tableOverrides: {
+          financial_aid_policies: { ...TABLES.financial_aid_policies, rows: [] },
+          mrf_sources: {
+            ...TABLES.mrf_sources,
+            rows: TABLES.mrf_sources.rows.map((row) => {
+              const policy = urlsByMrf.get(String(row[0]));
+              return policy ? row.map((value, i) => (i === policyColumn ? policy : value)) : row;
+            }),
+          },
+        },
+      });
+      const manifest = ManifestSchema.parse(
+        JSON.parse(readFileSync(join(dataDir, "manifest.json"), "utf8")),
+      );
+      // Exercise production activation with an isolated synthetic fixture.
+      publishManifest(dataDir, { ...manifest, is_synthetic_demo: false });
+      return {
+        snapshot_id: snapshotId,
+        cms: { status: "ok", datasets: [], hospitals_missing_from_cms: [] },
+        pecos: { status: "ok", dataset_id: "fixture", hospitals: [] },
+      };
+    },
+    policies: (opts, ...lock) =>
+      runCharityCareIngest({ ...opts, fetchImpl: site.fetchImpl }, ...lock),
+    gate: async (...args) => ({
+      ...(await evaluateCms70CohortGate(...args)),
+      passed: true,
+      failure_reasons: [],
+    }),
+  };
+  const db = await createDb();
+  const compareParams = new URLSearchParams();
+  for (const [key, value] of Object.entries(CPT_00100_QUERY)) {
+    if (!Array.isArray(value)) compareParams.set(key, value ?? "");
+  }
+  const expectLinks = async (recovered: boolean) => {
+    const snapshot = loadManifest(dir);
+    const app = createApp({ db, snapshot, financialAid, ai: { env: {} } });
+    const compare = await app.request(`/api/compare?${compareParams}`);
+    const provenancePath = `/api/provenance?snapshot_id=${snapshot.snapshot_id}`;
+    const provenance = await app.request(provenancePath);
+    const brief = await app.request("/api/brief", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        snapshot_id: snapshot.snapshot_id,
+        comparison_params: CPT_00100_QUERY,
+        insurance_mode: "self_pay",
+      }),
+    });
+    expect([compare.status, provenance.status, brief.status]).toEqual([200, 200, 200]);
+    const comparison = ComparisonResultSchema.parse(await compare.json());
+    const source = ProvenanceResultSchema.parse(await provenance.json());
+    const script = BriefResponseSchema.parse(await brief.json());
+    const hospitals = [...comparison.hospitals, ...comparison.unrated_hospitals];
+    for (const [ccn, url] of [
+      [blockedCcn, recovered ? working : null],
+      [siblingCcn, recovered ? rejected : null],
+      [failedCcn, null],
+      [aliasCcn, recovered ? alias : null],
+      ["993301", legacy],
+    ] as const) {
+      const exposure = url ? { status: "unverified_draft", policy_url: url } : null;
+      expect(hospitals.find((h) => h.ccn === ccn)?.financial_aid).toEqual(exposure);
+      expect(source.financial_aid.find((h) => h.ccn === ccn)?.exposure).toEqual(exposure);
+    }
+    expect(source.mrf_sources).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          mrf_id: "M2",
+          financial_aid_policy_url: recovered ? rejected : null,
+        }),
+        expect.objectContaining({ mrf_id: "M3", financial_aid_policy_url: null }),
+      ]),
+    );
+    expect(script.script_prompts.flatMap((p) => (p.policy_url ? [p.policy_url] : []))).toEqual(
+      recovered ? [working, rejected, alias, legacy] : [legacy],
+    );
+
+    for (const [ccn, mrfId, url] of [
+      [siblingCcn, "M2", rejected],
+      [aliasCcn, "M4", alias],
+    ] as const) {
+      // The M4 scope excludes the lookup that failed on M2.
+      const scoped = await app.request(`${provenancePath}&ccn=${ccn}&mrf_id=${mrfId}`);
+      expect(scoped.status).toBe(200);
+      const scopedSource = ProvenanceResultSchema.parse(await scoped.json());
+      expect(scopedSource.mrf_sources).toMatchObject([
+        { mrf_id: mrfId, financial_aid_policy_url: recovered ? url : null },
+      ]);
+      expect(scopedSource.financial_aid.find((h) => h.ccn === ccn)?.exposure).toEqual(
+        recovered ? { status: "unverified_draft", policy_url: url } : null,
+      );
+    }
+  };
+  const options = { dataDir: dir, configPath, verifiedPath, log: noLog };
+  try {
+    for (let run = 0; run < 2; run++) {
+      const result = await runRefresh(options, steps);
+      expect(result).toMatchObject({
+        status: "activated",
+        warnings: expect.arrayContaining([
+          expect.stringContaining(`Optional policy ${blockedCcn}: blocked_redirect`),
+          expect.stringContaining(`Optional policy ${failedCcn}: failed`),
+        ]),
+      });
+      expect(loadPolicyLookupFailures(loadManifest(dir))).toEqual(
+        new Map([
+          [blockedCcn, { outcome: "blocked_redirect", requested_url_key: sha(rejected) }],
+          [failedCcn, { outcome: "failed", requested_url_key: sha(empty) }],
+        ]),
+      );
+      await expectLinks(false);
+    }
+    expect(site.calls).toEqual([rejected, empty, rejected, empty]);
+
+    const recoveredSite = mockSite({
+      [rejected]: redirectTo(working),
+      [working]: body(HTML, "text/html"),
+    });
+    await runCharityCareIngest({
+      ...options,
+      ccns: [blockedCcn],
+      fetchImpl: recoveredSite.fetchImpl,
+    });
+    expect(recoveredSite.calls).toEqual([rejected, working]);
+    expect(loadPolicyLookupFailures(loadManifest(dir))).toEqual(
+      new Map([[failedCcn, { outcome: "failed", requested_url_key: sha(empty) }]]),
+    );
+    await expectLinks(true);
+    const snapshot = loadManifest(dir);
+    const revoked = createApp({
+      db,
+      snapshot,
+      financialAid: { allowed_policy_hosts: [], entries: [] },
+      ai: { env: {} },
+    });
+    const raw = await revoked.request(
+      `/api/provenance?snapshot_id=${snapshot.snapshot_id}&ccn=${siblingCcn}`,
+    );
+    expect(ProvenanceResultSchema.parse(await raw.json()).mrf_sources).toMatchObject([
+      { mrf_id: "M2", financial_aid_policy_url: null },
+    ]);
+
+    const emptySite = mockSite({
+      [rejected]: redirectTo(working),
+      [working]: () => new Response(null, { status: 204 }),
+    });
+    await runCharityCareIngest({ ...options, ccns: [blockedCcn], fetchImpl: emptySite.fetchImpl });
+    expect(emptySite.calls).toEqual([rejected, working]);
+    expect(await readAidRows(loadManifest(dir).files.financial_aid_policies)).toEqual([]);
+    await expectLinks(false);
+
+    // The sibling still has an HTML row when only the first CCN is retried.
+    writeHospitals(
+      dir,
+      [blockedCcn, siblingCcn].map((ccn) => ({
+        ...hospital(ccn, null),
+        health_system: "Synthetic Valley Health System",
+      })),
+    );
+    const directSite = mockSite({ [rejected]: body(HTML, "text/html") });
+    const blockedAfterRedirect = mockSite({
+      [rejected]: redirectTo(working),
+      [working]: redirectTo(`${UNTRUSTED}/policy`),
+    });
+    for (const [previousSite, failedSite, savedUrl] of [
+      [directSite, site, rejected],
+      [directSite, emptySite, rejected],
+      [recoveredSite, emptySite, working],
+      [recoveredSite, blockedAfterRedirect, working],
+    ] as const) {
+      await runCharityCareIngest({
+        ...options,
+        fetchImpl: previousSite.fetchImpl,
+      });
+      await runCharityCareIngest({
+        ...options,
+        ccns: [blockedCcn],
+        fetchImpl: failedSite.fetchImpl,
+      });
+      expect(await readAidRows(loadManifest(dir).files.financial_aid_policies)).toMatchObject([
+        { ccn: siblingCcn, doc_type: "html_link", policy_url: savedUrl },
+      ]);
+      await expectLinks(false);
+      // Failing at the first hop cannot prove that a later destination recovered.
+      const unavailable = mockSite({ [rejected]: () => new Response(null, { status: 503 }) });
+      await runCharityCareIngest({
+        ...options,
+        ccns: [blockedCcn],
+        fetchImpl: unavailable.fetchImpl,
+      });
+      await expectLinks(false);
+    }
+  } finally {
+    db.closeSync();
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -1413,7 +1701,7 @@ describe("config/financial-aid-verified.json", () => {
       parser_version: LLAMA_CLOUD_PARSER_VERSION,
     }));
     const resolveExact = createFinancialAidResolver(
-      { policies: matchingRows, mrfPolicyUrls: [] },
+      { policies: matchingRows, mrfPolicyUrls: new Map(), lookupFailures: new Map() },
       verifiedConfig.entries,
       verifiedConfig.allowed_policy_hosts,
       allowedByCcn,
@@ -1435,7 +1723,7 @@ describe("config/financial-aid-verified.json", () => {
       pdf_sha256: "0".repeat(64),
     }));
     const resolveHashMismatch = createFinancialAidResolver(
-      { policies: mismatchedHashRows, mrfPolicyUrls: [] },
+      { policies: mismatchedHashRows, mrfPolicyUrls: new Map(), lookupFailures: new Map() },
       verifiedConfig.entries,
       verifiedConfig.allowed_policy_hosts,
       allowedByCcn,
@@ -1445,7 +1733,7 @@ describe("config/financial-aid-verified.json", () => {
       page_number: r.page_number + 1,
     }));
     const resolvePageMismatch = createFinancialAidResolver(
-      { policies: mismatchedPageRows, mrfPolicyUrls: [] },
+      { policies: mismatchedPageRows, mrfPolicyUrls: new Map(), lookupFailures: new Map() },
       verifiedConfig.entries,
       verifiedConfig.allowed_policy_hosts,
       allowedByCcn,

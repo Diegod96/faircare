@@ -3,6 +3,7 @@ import {
   type ProvenanceQuery,
   type ProvenanceResult,
   ProvenanceResultSchema,
+  parseAllowedPolicyUrl,
   type VerifiedFinancialAidEntry,
 } from "../shared/schemas.js";
 import {
@@ -37,7 +38,6 @@ SELECT s.mrf_id, s.source_url,
   coalesce(s.hospital_name, s.reported_hospital_name, s.mrf_id) AS hospital_name,
   coalesce(s.location_names, []) AS location_names,
   coalesce(s.type_2_npis, []) AS type_2_npis,
-  s.financial_aid_policy_url,
   coalesce(s.dropped_unmapped_code_rows, 0)::BIGINT AS dropped_unmapped_code_rows,
   coalesce(s.parse_warnings, []) AS parse_warnings
 FROM mrf_sources s JOIN scope USING (mrf_id)
@@ -60,7 +60,10 @@ WHERE ($code_type::VARCHAR IS NULL OR c.code_type = $code_type)
 ORDER BY ALL NULLS FIRST
 ${capped ? `LIMIT ${UNFILTERED_CODE_CAP}` : ""}`;
 
-type SourceRow = Omit<ProvenanceResult["mrf_sources"][number], "ccn_mappings"> & {
+type SourceRow = Omit<
+  ProvenanceResult["mrf_sources"][number],
+  "ccn_mappings" | "financial_aid_policy_url"
+> & {
   dropped_unmapped_code_rows: bigint;
 };
 type MappingRow = ProvenanceResult["mrf_sources"][number]["ccn_mappings"][number] & {
@@ -91,7 +94,7 @@ export async function runProvenanceQuery(
       await rows<SourceRow>(conn, SOURCES_SQL(snapshot.normalizer_version)),
       await rows<MappingRow>(conn, MAPPINGS_SQL),
       await rows<unknown>(conn, CODES_SQL(!codeFiltered), params),
-      await loadFinancialAidInputs(conn),
+      await loadFinancialAidInputs(conn, snapshot),
     ] as const;
   });
 
@@ -109,6 +112,21 @@ export async function runProvenanceQuery(
     mrfsByCcn.set(m.ccn, ids);
   }
 
+  // The raw field belongs to the entire file. A shared file must be safe for
+  // every mapped hospital, including mappings outside a scoped request.
+  const sourcePolicyUrl = (mrfId: string) => {
+    const url = aidInputs.mrfPolicyUrls.get(mrfId);
+    if (!url) return null;
+    const mapped = mappings.filter((m) => m.mrf_id === mrfId);
+    return mapped.length &&
+      mapped.every(
+        ({ ccn }) =>
+          parseAllowedPolicyUrl(url, allowedHostsByCcn?.get(ccn) ?? allowedPolicyHosts) !== null,
+      )
+      ? url
+      : null;
+  };
+
   return ProvenanceResultSchema.parse({
     snapshot_id: snapshot.snapshot_id,
     is_synthetic_demo: snapshot.is_synthetic_demo,
@@ -116,6 +134,7 @@ export async function runProvenanceQuery(
     created_at: snapshot.created_at,
     mrf_sources: sources.map((s) => ({
       ...s,
+      financial_aid_policy_url: sourcePolicyUrl(s.mrf_id),
       dropped_unmapped_code_rows: toSafeNumber(s.dropped_unmapped_code_rows),
       ccn_mappings: mappings.filter((m) => m.mrf_id === s.mrf_id).map(({ mrf_id: _, ...m }) => m),
     })),

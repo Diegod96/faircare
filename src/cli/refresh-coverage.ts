@@ -50,7 +50,7 @@ export async function readRefreshCoverage(
       conn,
       "SELECT mrf_id, last_updated_on FROM mrf_sources ORDER BY mrf_id",
     );
-    const policyInputs = await loadFinancialAidInputs(conn);
+    const policyInputs = await loadFinancialAidInputs(conn, snapshot);
     const resolvePolicy = createFinancialAidResolver(
       policyInputs,
       financialAid.entries,
