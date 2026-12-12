@@ -50,7 +50,7 @@ import {
 } from "./cms-compare.js";
 import { type CmsHptParseResult, parseCmsHptTxt } from "./cms-hpt.js";
 import { codedItemsSql, usablePriceMrfsSql } from "./coverage-sql.js";
-import { AntiBotBlockError, downloadToFile, fetchText } from "./http.js";
+import { AntiBotBlockError, downloadToFile, fetchText, PartialResponseError } from "./http.js";
 import { parseMrfCsv } from "./mrf-csv.js";
 import { parseMrfJson } from "./mrf-json.js";
 import {
@@ -636,16 +636,19 @@ async function downloadMrf(ctx: Ctx, hospital: HospitalEntryConfig) {
         expectedKind,
         fetchImpl: async (...args) => {
           const response = await (ctx.fetchImpl ?? fetch)(...args);
-          if (response.ok && (response.status === 206 || response.headers.has("content-range"))) {
-            await response.body?.cancel().catch(() => {});
-            throw new Error(`Incomplete MRF response (HTTP ${response.status}) for ${url}`);
-          }
           retryableStatus = RETRYABLE_HTTP_STATUSES.has(response.status);
           retryAfter = response.headers.get("retry-after");
           return response;
         },
       });
     } catch (err) {
+      if (err instanceof PartialResponseError) {
+        throw new MrfDownloadError(
+          `Incomplete MRF response (HTTP ${err.status}) for ${url}`,
+          attempt,
+          err,
+        );
+      }
       if (err instanceof AntiBotBlockError) {
         throw new MrfDownloadError(
           `Anti-bot block on MRF ${url} (${err.reason}, HTTP ${err.status})`,
@@ -825,9 +828,6 @@ async function runPecos(
     }
     return { status: "ok", dataset_id: urls.datasetId, hospitals };
   } catch (err) {
-    ctx.log(
-      `[WARN] PECOS validation failed (${errorMessage(err)}); keeping config_hospitals_phl mappings`,
-    );
     return { status: "failed", error: errorMessage(err) };
   }
 }
@@ -1159,6 +1159,7 @@ async function runLockedIngest(
           ctx,
           processed.map(({ hospital, mrf }) => ({ hospital, mrfNpis: mrf.type2Npis })),
         );
+    if (pecos.status === "failed") throw new Error(`PECOS validation failed: ${pecos.error}`);
     const verifiedCcns = new Set(
       pecos.status === "ok" ? pecos.hospitals.filter((h) => h.verified).map((h) => h.ccn) : [],
     );
