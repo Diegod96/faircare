@@ -725,8 +725,8 @@ describe("frozen consumer states", () => {
 // ---------------------------------------------------------------------------------------------
 
 describe("ParetoChart", () => {
-  const chart = (c: ComparisonResult) =>
-    html(createElement(ParetoChart, { comparison: c, selectedKey: null, onSelect: noop }));
+  const chart = (c: ComparisonResult, selectedKey: string | null = null) =>
+    html(createElement(ParetoChart, { comparison: c, selectedKey, onSelect: noop }));
 
   it("draws price whiskers, CI whiskers, discrete frontier points, and a dashed diagonal frontier line", () => {
     const c = ratedComparison(false);
@@ -831,7 +831,7 @@ describe("ParetoChart", () => {
     const legend = out.split('aria-label="Hospitals in chart"')[1] ?? "";
     expect(count(legend, "<button")).toBe(3);
     expect(count(legend, ">Frontier<")).toBe(2);
-    expect(text(legend)).toContain("Synthetic 990103");
+    expect(text(legend)).toContain("Synthetic Hospital 990103");
 
     // Selecting a dominated hospital labels it too and presses its pill.
     const sel = html(
@@ -846,10 +846,45 @@ describe("ParetoChart", () => {
     expect(count(selLegend, 'aria-pressed="true"')).toBe(1);
     expect(sel).toContain("Synthetic Hospital 990103: median published rate");
 
-    // Without a frontier every hospital is labelled and no pill claims a frontier spot.
+    // Without a frontier each of these three labels fits and no pill claims a frontier spot.
     const overlap = chart(ratedComparison(true));
     expect(count(overlap, "data-label=")).toBe(3);
     expect(overlap).not.toContain(">Frontier<");
+  });
+
+  it("uses the available label space for the active hospital and keeps every crowded hospital discoverable", () => {
+    // Place thirteen markers together at the lower-left edge, with one isolated higher up.
+    const hospitals = Array.from({ length: 13 }, (_, index) =>
+      hospital(String(990201 + index), 0, {
+        hospital_name: `Synthetic Jefferson Health Medical Center at Campus ${index + 1}`,
+        mrf_min_usd: 0,
+        quality: quality(2, null, null),
+      }),
+    );
+    hospitals.push(hospital("990214", 1800, { quality: quality(0.5, null, null) }));
+    const c = comparison({
+      hospitals,
+      price_cohort_n: 14,
+      rated_ccn_count: 14,
+      rated_distinct_mrf_count: 14,
+      quality_distinguishable: false,
+    });
+    const initial = chart(c);
+    const selected = chart(c, "M990213:990213");
+    const labelKeys = (markup: string) =>
+      Array.from(markup.matchAll(/data-label="([^"]+)"/g), (match) => match[1]);
+    expect(labelKeys(initial)).toEqual(["M990201:990201", "M990214:990214"]);
+    expect(labelKeys(selected)).toEqual(["M990213:990213", "M990214:990214"]);
+
+    for (const out of [initial, selected]) {
+      expect(count(out, 'role="button" tabindex="0"')).toBe(14);
+      const legend = out.split('aria-label="Hospitals in chart"')[1] ?? "";
+      expect(count(legend, "<button")).toBe(14);
+      for (const { hospital_name: name } of hospitals) {
+        expect(out).toContain(`aria-label="${name}: median`);
+        expect(text(legend)).toContain(` ${name} `);
+      }
+    }
   });
 
   it("dims dominated hospitals only when quality is distinguishable", () => {
