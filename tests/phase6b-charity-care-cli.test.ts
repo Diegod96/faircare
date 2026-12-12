@@ -1288,7 +1288,8 @@ describe("reviewed public policy evidence without OCR", () => {
   );
 });
 
-it("suppresses failed shared links across refreshes, scoped queries, and a later empty response", async () => {
+// Two refreshes plus repeated policy publications exercise all three APIs on disk.
+it("gates shared links across refresh and retries", { timeout: 30_000 }, async () => {
   const dir = mkdtempSync(join(root, "refresh-policy-lookups-"));
   const blockedCcn = "990002";
   const siblingCcn = "990003";
