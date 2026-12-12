@@ -155,7 +155,8 @@ export function shortHospitalLabels(names: readonly string[]): string[] {
 type Box = { x0: number; y0: number; x1: number; y1: number };
 const overlaps = (a: Box, b: Box) => a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1;
 const LABEL_H = 12;
-const labelWidth = (s: string) => s.length * 6.5 + 6;
+const LABEL_HALO = 2;
+const labelWidth = (s: string) => s.length * 7.5;
 
 function Notice({ children }: { children: ReactNode }) {
   return (
@@ -358,7 +359,7 @@ export function ParetoChart(props: {
     x1: p.cx + p.r + 1,
     y1: p.cy + p.r + 1,
   }));
-  const labels = labelled.map((p) => {
+  const labels = labelled.flatMap((p) => {
     const w = labelWidth(p.name);
     const d = p.r + 4;
     const candidates = [
@@ -371,21 +372,27 @@ export function ParetoChart(props: {
     ].map((cand) => {
       const left =
         cand.anchor === "start" ? cand.x : cand.anchor === "end" ? cand.x - w : cand.x - w / 2;
-      const box = { x0: left, y0: cand.y - LABEL_H + 2, x1: left + w, y1: cand.y + 2 };
-      const inBounds =
-        box.x0 >= M.l + 2 && box.x1 <= W - 6 && box.y0 >= M.t - 10 && box.y1 <= H - M.b - 2;
-      const hits =
-        placed.filter((b) => overlaps(b, box)).length +
-        dots.filter((b, j) => j !== p.index && overlaps(b, box)).length;
-      return { ...cand, box, inBounds, hits };
+      const box = {
+        x0: left - LABEL_HALO,
+        y0: cand.y - LABEL_H,
+        x1: left + w + LABEL_HALO,
+        y1: cand.y + 2 + LABEL_HALO,
+      };
+      return { ...cand, box };
     });
-    const best =
-      candidates.find((cand) => cand.inBounds && cand.hits === 0) ??
-      candidates.filter((cand) => cand.inBounds).sort((a, b) => a.hits - b.hits)[0] ??
-      (candidates[0] as (typeof candidates)[number]);
-    placed.push(best.box);
+    const free = candidates.find(
+      ({ box }) =>
+        box.x0 >= M.l + 2 &&
+        box.x1 <= W - 6 &&
+        box.y0 >= M.t - 10 &&
+        box.y1 <= H - M.b - 2 &&
+        !placed.some((b) => overlaps(b, box)) &&
+        !dots.some((b, i) => i !== p.index && overlaps(b, box)),
+    );
+    if (!free) return [];
+    placed.push(free.box);
     const dim = emphasis && activeKey !== null && !p.active;
-    return { p, x: best.x, y: best.y, anchor: best.anchor, opacity: dim ? 0.6 : 1 };
+    return [{ p, x: free.x, y: free.y, anchor: free.anchor, opacity: dim ? 0.6 : 1 }];
   });
 
   const measureLabel = clip(q0.measure_label, 56);
@@ -642,17 +649,16 @@ export function ParetoChart(props: {
           const selected = p.key === selectedKey;
           const muted = emphasis && !p.onFrontier && !p.active;
           return (
-            <li key={`p${p.key}`}>
+            <li key={`p${p.key}`} className="min-w-0 max-w-full">
               <button
                 type="button"
                 aria-pressed={selected}
-                title={p.h.hospital_name}
                 onClick={() => onSelect(p.key)}
                 onMouseEnter={() => setHoveredKey(p.key)}
                 onMouseLeave={() => setHoveredKey((prev) => (prev === p.key ? null : prev))}
                 onFocus={() => setFocusedKey(p.key)}
                 onBlur={() => setFocusedKey((prev) => (prev === p.key ? null : prev))}
-                className={`${PILL} ${
+                className={`${PILL} max-w-full text-left ${
                   selected
                     ? PILL_ON
                     : muted
@@ -660,10 +666,13 @@ export function ParetoChart(props: {
                       : PILL_OFF
                 }`}
               >
-                <span aria-hidden="true" className={`size-2.5 rounded-full ${p.color.bg}`} />
-                {p.name}
+                <span
+                  aria-hidden="true"
+                  className={`size-2.5 shrink-0 rounded-full ${p.color.bg}`}
+                />
+                <span className="min-w-0 wrap-anywhere">{p.h.hospital_name}</span>
                 {p.onFrontier && (
-                  <span className="rounded-full bg-slate-900 px-1.5 text-[10px] font-semibold uppercase tracking-wide text-white dark:bg-slate-100 dark:text-slate-900">
+                  <span className="shrink-0 rounded-full bg-slate-900 px-1.5 text-[10px] font-semibold uppercase tracking-wide text-white dark:bg-slate-100 dark:text-slate-900">
                     Frontier
                   </span>
                 )}
