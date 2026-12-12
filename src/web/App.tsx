@@ -365,7 +365,12 @@ function ErrorCard(props: { message: string; action: string; onAction: () => voi
 
 const BASE_CATALOG_KEY = ["catalog", "", false] as const;
 
-type SearchSelection = { snapshotId: string; params: SearchParams; procedure: Procedure };
+type SearchSelection = {
+  explicitBilling: boolean;
+  snapshotId: string;
+  params: SearchParams;
+  procedure: Procedure;
+};
 type ResultSelection = { key: string | null; hospital: string | null; source: string | null };
 
 const sameProcedure = (a: Procedure, b: Procedure) =>
@@ -447,13 +452,13 @@ export function App() {
       currentProc &&
       revalidateSearchParams(
         previousSelection.params,
-        previousSelection.procedure,
+        previousSelection.explicitBilling,
         currentProc,
         catalog,
       );
     setSelection(
       currentProc && currentParams
-        ? { snapshotId: catalog.snapshot_id, procedure: currentProc, params: currentParams }
+        ? { snapshotId: catalog.snapshot_id, procedure: currentProc, ...currentParams }
         : null,
     );
   }
@@ -515,9 +520,9 @@ export function App() {
         : ["brief", "idle"],
     queryFn: skipToken,
   });
-  const update = (next: SearchParams, nextProc = proc) => {
+  const update = (next: SearchParams, nextProc = proc, explicitBilling = false) => {
     if (snapshotId && nextProc) {
-      setSelection({ snapshotId, procedure: nextProc, params: next });
+      setSelection({ snapshotId, procedure: nextProc, params: next, explicitBilling });
     }
   };
 
@@ -567,7 +572,13 @@ export function App() {
             selectedProc={proc}
             onSelectProc={(p) => update(syncParamsForProcedure(params, p, catalog), p)}
             params={params}
-            onChange={update}
+            onChange={(next, field) =>
+              update(
+                next,
+                proc,
+                field === "billing" || (field === "measure" && !!currentSelection?.explicitBilling),
+              )
+            }
             ai={health.data?.data.ai}
             onApplyInterpreted={(p, next) => update(next, p)}
             onRefreshSnapshot={refresh}

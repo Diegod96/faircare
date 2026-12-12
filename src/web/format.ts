@@ -389,10 +389,10 @@ export function syncParamsForProcedure(
 
 export function revalidateSearchParams(
   prev: SearchParams,
-  previousProc: Procedure,
+  explicitBilling: boolean,
   proc: Procedure,
   catalog: CatalogResult,
-): SearchParams | null {
+): { params: SearchParams; explicitBilling: boolean } | null {
   const context = contextForProcedure(proc, catalog, prev);
   if (!context) return null;
   const publishedMethods = drugBillingContexts(proc, context, false).map((r) => r.methodology);
@@ -404,19 +404,23 @@ export function revalidateSearchParams(
     context.amount_basis === prev.amount_basis ? prev.methodology : context.methodology,
   );
   const next = syncParamsForDrugBilling({ ...context, methodology }, proc);
-  // A ready pair among several prior options was chosen by the user. An automatic sole option
-  // should require a choice if the refreshed options are now ambiguous.
-  if (
-    isReadyToCompare(next) ||
-    !isReadyToCompare(prev) ||
-    drugBillingOptions(previousProc, prev).length <= 1
-  ) {
-    return next;
-  }
-  const selected = drugBillingOptions(proc, next).find(
-    (pair) => drugBillingKey(pair) === drugBillingKey(prev),
-  );
-  return selected ? { ...next, ...selected } : next;
+  // A sole option may have been selected explicitly on an earlier snapshot.
+  // Carry that intent only within the same billing context.
+  const sameContext =
+    prev.payer_canonical === next.payer_canonical &&
+    prev.line_of_business === next.line_of_business &&
+    prev.amount_basis === next.amount_basis &&
+    prev.setting === next.setting &&
+    prev.billing_class === next.billing_class &&
+    prev.methodology === next.methodology &&
+    prev.modifiers === next.modifiers;
+  const selected =
+    explicitBilling && sameContext && isReadyToCompare(prev)
+      ? drugBillingOptions(proc, next).find((pair) => drugBillingKey(pair) === drugBillingKey(prev))
+      : undefined;
+  return selected
+    ? { params: { ...next, ...selected }, explicitBilling: true }
+    : { params: next, explicitBilling: false };
 }
 
 /** Switch payer; Self-Pay forces discounted cash (methodology null), plans force a plan basis. */

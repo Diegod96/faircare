@@ -451,3 +451,71 @@ apiTest(
     ]);
   },
 );
+
+for (const changePayer of [false, true]) {
+  apiTest(
+    changePayer
+      ? "requires a new billing choice when refresh replaces the payer"
+      : "remembers an explicit pair across an intermediate single-option snapshot",
+    async ({ page, baseURL, buildSnapshot }) => {
+      const original = await buildSnapshot("original-choices", {});
+      const sole = await buildSnapshot("single-choice", {
+        tableOverrides: {
+          rates: { ...TABLES.rates, rows: fixtureRates.filter((row) => row[1] !== "I9") },
+        },
+      });
+      const updated = await buildSnapshot("new-choices", {
+        tableOverrides: {
+          rates: {
+            ...TABLES.rates,
+            rows: fixtureRates.map((row) =>
+              row.map((value) =>
+                changePayer && value === "synthetic_payer_a" ? "synthetic_payer_b" : value,
+              ),
+            ),
+          },
+        },
+      });
+      let app = original;
+      const comparisons: string[] = [];
+      await page.route(apiAt(baseURL), async (route) => {
+        const request = route.request();
+        const url = new URL(request.url());
+        if (url.pathname === "/api/compare")
+          comparisons.push(url.searchParams.get("snapshot_id") ?? "");
+        const response = await app.request(url.href, {
+          method: request.method(),
+          body: request.postData(),
+        });
+        await route.fulfill({
+          status: response.status,
+          headers: Object.fromEntries(response.headers),
+          body: await response.text(),
+        });
+      });
+      await page.goto("/");
+      await expect(summary(page)).toContainText("Median $1,100.00");
+      await procedure(page).selectOption(`NDC|${ndc}`);
+      await billing(page).selectOption({ label: "1 ML" });
+      const price = rated(page).getByText("$50.00", { exact: true });
+      await expect(price).toBeVisible();
+      if (!changePayer) {
+        app = sole;
+        await refreshFromExpiredSource(page, summit);
+        await expect(price).toBeVisible();
+        await expect(billing(page).locator("option")).toHaveCount(1);
+      }
+      app = updated;
+      await refreshFromExpiredSource(page, summit);
+      if (changePayer) {
+        await expect(billing(page)).toHaveValue("");
+        await expect(summary(page)).toHaveCount(0);
+        expect(comparisons).not.toContain("new-choices");
+      } else {
+        await expect(billing(page).locator("option:checked")).toHaveText("1 ML");
+        await expect(price).toBeVisible();
+        expect(comparisons.at(-1)).toBe("new-choices");
+      }
+    },
+  );
+}

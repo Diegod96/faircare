@@ -253,7 +253,7 @@ export function SearchControls(props: {
   selectedProc: Procedure | undefined;
   onSelectProc: (p: Procedure) => void;
   params: SearchParams;
-  onChange: (p: SearchParams) => void;
+  onChange: (p: SearchParams, field?: "billing" | "measure") => void;
   /** Enables the plain-language helper; called only after the patient clicks Apply. */
   onApplyInterpreted?: ApplyInterpreted;
   ai?: AiStatus | null;
@@ -515,7 +515,7 @@ export function SearchControls(props: {
                       (pair) => drugBillingKey(pair) === e.target.value,
                     );
                     if (option) {
-                      onChange({ ...p, ...option });
+                      onChange({ ...p, ...option }, "billing");
                     }
                   }}
                 >
@@ -557,11 +557,14 @@ export function SearchControls(props: {
                   (x) => `${x.measure_id}|${x.reporting_period}` === e.target.value,
                 );
                 if (m) {
-                  onChange({
-                    ...p,
-                    measure_id: m.measure_id,
-                    reporting_period: m.reporting_period,
-                  });
+                  onChange(
+                    {
+                      ...p,
+                      measure_id: m.measure_id,
+                      reporting_period: m.reporting_period,
+                    },
+                    "measure",
+                  );
                 }
               }}
             >
