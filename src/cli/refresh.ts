@@ -1,13 +1,5 @@
 import { randomUUID } from "node:crypto";
-import {
-  lstatSync,
-  mkdirSync,
-  readFileSync,
-  realpathSync,
-  rmdirSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
@@ -23,11 +15,11 @@ import {
 import { type IngestOptions, type IngestSummary, runIngest } from "./ingest.js";
 import { coverageFailures, readRefreshCoverage } from "./refresh-coverage.js";
 import { type Cms70CohortGateReport, evaluateCms70CohortGate } from "./report-cohorts.js";
-import { publishSnapshotFromStaging } from "./snapshot.js";
+import { publishSnapshotFromStaging, ROLLBACK_MANIFEST_FILE } from "./snapshot.js";
+import { SnapshotWriterBusyError, SnapshotWriterLock } from "./snapshot-writer-lock.js";
 
 const DEFAULT_DATA_DIR = "data/raw/phl";
 const MANIFEST_FILE = "manifest.json";
-const ROLLBACK_FILE = "previous-manifest.json";
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 const isFsError = (error: unknown, code: string) =>
   (error as NodeJS.ErrnoException | undefined)?.code === code;
@@ -50,8 +42,8 @@ type RefreshOptions = {
 };
 
 type RefreshSteps = {
-  prices: (opts: IngestOptions) => Promise<PriceReport>;
-  policies: (opts: CharityCareOptions) => Promise<PolicyReport>;
+  prices: (opts: IngestOptions, lock?: SnapshotWriterLock) => Promise<PriceReport>;
+  policies: (opts: CharityCareOptions, lock?: SnapshotWriterLock) => Promise<PolicyReport>;
   gate: typeof evaluateCms70CohortGate;
 };
 
@@ -111,8 +103,8 @@ export async function runRefresh(
   const id = `refresh-${started.toISOString().replace(/[-:.]/g, "")}-${randomUUID()}`;
   let dataDir = resolve(options.dataDir ?? DEFAULT_DATA_DIR);
   let stage = "lock";
-  let lockDir: string | undefined;
-  let stageDir: string | undefined;
+  let liveLock: SnapshotWriterLock | undefined;
+  let stagingLock: SnapshotWriterLock | undefined;
   let active: Snapshot | undefined;
   const report = {
     status: "failed" as "activated" | "failed" | "locked",
@@ -141,25 +133,9 @@ export async function runRefresh(
     log(`[refresh] ${now().toISOString()} ${id} ${name}`);
   };
   try {
-    mkdirSync(dataDir, { recursive: true });
-    dataDir = realpathSync(dataDir);
+    liveLock = SnapshotWriterLock.acquire(dataDir);
+    dataDir = liveLock.dataDir;
     report.data_dir = dataDir;
-    const lockPath = join(dataDir, ".refresh.lock");
-    try {
-      mkdirSync(lockPath);
-    } catch (error) {
-      if (isFsError(error, "EEXIST")) {
-        report.status = "locked";
-        throw new Error(`Refresh lock already exists at ${lockPath}`);
-      }
-      throw error;
-    }
-    lockDir = lockPath;
-    writeFileSync(
-      join(lockDir, "owner.json"),
-      JSON.stringify({ pid: process.pid, run_id: id, started_at: report.started_at }),
-      { flag: "wx" },
-    );
 
     enter("prepare");
     const previous = readActive(dataDir);
@@ -175,21 +151,26 @@ export async function runRefresh(
     );
     const workDir = join(dataDir, ".refresh-stage");
     realDirectory(workDir);
-    stageDir = workDir;
+    enter("staging-lock");
+    stagingLock = SnapshotWriterLock.acquire(workDir);
+    const stageDir = stagingLock.dataDir;
     clearStagedSnapshots(stageDir);
     realDirectory(join(stageDir, "mrf-cache"));
     const stageLog = (line: string) => log(`[staging] ${line.replaceAll("\n", "\n[staging] ")}`);
 
     enter("prices");
-    const price = await steps.prices({
-      dataDir: stageDir,
-      configPath,
-      aliasesPath: options.aliasesPath,
-      allowPartial: false,
-      snapshotId: `${id}-prices`,
-      log: stageLog,
-      now,
-    });
+    const price = await steps.prices(
+      {
+        dataDir: stageDir,
+        configPath,
+        aliasesPath: options.aliasesPath,
+        allowPartial: false,
+        snapshotId: `${id}-prices`,
+        log: stageLog,
+        now,
+      },
+      stagingLock,
+    );
     report.cms = price.cms;
     report.pecos = price.pecos;
     if (price.cms.status !== "ok") throw new Error("CMS Care Compare data was skipped");
@@ -206,15 +187,18 @@ export async function runRefresh(
     }
 
     enter("policies");
-    report.policy = await steps.policies({
-      dataDir: stageDir,
-      configPath,
-      verifiedPath,
-      parsePdfs: false,
-      snapshotId: id,
-      log: stageLog,
-      now,
-    });
+    report.policy = await steps.policies(
+      {
+        dataDir: stageDir,
+        configPath,
+        verifiedPath,
+        parsePdfs: false,
+        snapshotId: id,
+        log: stageLog,
+        now,
+      },
+      stagingLock,
+    );
     const candidate = loadManifest(stageDir);
     if (
       candidate.snapshot_id !== id ||
@@ -281,7 +265,9 @@ export async function runRefresh(
       throw new Error("Active manifest changed while refresh was staging");
     }
     const candidateDir = join(assertSafeSnapshotsRoot(stageDir), id);
-    if (previous) writeFileSync(join(candidateDir, ROLLBACK_FILE), previous.bytes, { flag: "wx" });
+    if (previous) {
+      writeFileSync(join(candidateDir, ROLLBACK_MANIFEST_FILE), previous.bytes, { flag: "wx" });
+    }
     active = publishSnapshotFromStaging(dataDir, {
       snapshotId: id,
       stagingDir: candidateDir,
@@ -289,24 +275,25 @@ export async function runRefresh(
       isSyntheticDemo: false,
       createdAt: candidate.created_at,
     });
-    if (previous) report.rollback_manifest = join(dataDir, "snapshots", id, ROLLBACK_FILE);
+    if (previous) report.rollback_manifest = join(dataDir, "snapshots", id, ROLLBACK_MANIFEST_FILE);
     report.status = "activated";
   } catch (error) {
+    if (error instanceof SnapshotWriterBusyError) report.status = "locked";
     report.error = message(error);
   } finally {
-    const cleanup = (path: string | undefined, action: (path: string) => void) => {
-      if (!path) return;
+    const cleanup = (action: () => void) => {
       try {
-        action(path);
+        action();
       } catch (error) {
         report.warnings.push(message(error));
       }
     };
-    cleanup(stageDir, clearStagedSnapshots);
-    cleanup(lockDir, (path) => {
-      rmSync(join(path, "owner.json"), { force: true });
-      rmdirSync(path);
-    });
+    if (stagingLock) {
+      const lock = stagingLock;
+      cleanup(() => clearStagedSnapshots(lock.dataDir));
+      cleanup(() => lock.release());
+    }
+    if (liveLock) cleanup(() => liveLock?.release());
   }
   const finished = now();
   return {
@@ -325,7 +312,7 @@ const USAGE = `Usage: pnpm exec tsx src/cli/refresh.ts [options]
   --cms70 <path>      CMS-70 services (default config/shoppable-cms70.json)
   --status            show the manifest on disk and its age without fetching anything
   -h, --help          show this help
-Refresh exits 0 when activated, 1 on failure, and 2 when the refresh lock is held.`;
+Refresh exits 0 when activated, 1 on failure, and 2 when a snapshot writer lock is held.`;
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   try {
