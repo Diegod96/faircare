@@ -39,7 +39,7 @@ docker run --detach --name faircare --publish 127.0.0.1:8787:8787 \
   "$image"
 ```
 
-The server loads the manifest once at startup. Missing or invalid snapshot files stop startup. To refresh data, stage a new directory and recreate the container with that directory. Retain the previous serving directory for rollback and keep active serving files outside the ingester's cleanup lifecycle.
+Before opening the HTTP port, the server loads the manifest and uses DuckDB to read up to one row from every Parquet file. A missing or unreadable file stops startup and appears in the container logs. This bounded check does not scan all rows. To refresh data, stage a new directory and recreate the container with that directory. Retain the previous serving directory for rollback and keep active serving files outside the ingester's cleanup lifecycle.
 
 ## Runtime environment
 
@@ -63,15 +63,18 @@ curl --fail --silent --show-error http://127.0.0.1:8787/api/health
 
 Expect `healthy`, `ok: true`, `ai.enabled: false`, and the expected `snapshot_id`. Confirm `is_synthetic_demo: true` for the demo or `false` for the real snapshot. If startup fails, use `docker logs faircare` to check the manifest path, file permissions, and Parquet files.
 
-The smoke script launches a disposable container with outbound networking disabled, waits for Docker health, checks the non-root user, loads the built HTML and JavaScript, and queries the catalog through DuckDB. It leaves an existing `faircare` service running.
+The smoke script launches a disposable container with outbound networking disabled, waits for Docker health, checks the non-root user, loads the built HTML and JavaScript, and queries the catalog through DuckDB. It leaves an existing `faircare` service running. The Container smoke workflow builds the image and runs the bundled synthetic demo check on pull requests and pushes targeting `develop` or `main`.
 
 ```sh
 sh scripts/container-smoke.sh "$image"
+pnpm install --frozen-lockfile # Host dependencies for real-snapshot preflight
 sh scripts/container-smoke.sh "$image" "$snapshot_dir"
 ```
+
+The second invocation uses the host's Node.js 22+ to validate the real snapshot's manifest and file layout before starting Docker. Use a dedicated serving directory with relative Parquet paths and regular, non-symlinked files. The path must be non-empty and cannot contain commas, quotes, or line breaks.
 
 ## Rollback and limits
 
 Record the working image tag or image ID, snapshot directory and ID, and the runtime configuration reference before replacing the service. To roll back, stop and remove the replacement, repeat the appropriate `docker run` command with the previous image and snapshot directory or demo defaults, and repeat the health and catalog checks. Replacing a single container this way causes a brief interruption.
 
-The container serves HTTP. For external access, use a TLS-terminating reverse proxy and apply the access controls appropriate to the audience. The Docker health probe verifies that the server is responding and has loaded its manifest. Use the catalog smoke check to verify Parquet queries. Allow memory and local disk for DuckDB queries, which can spill under `/app/.tmp`, and size against the snapshot and query load. Run ingestion and PDF processing on the host as separate jobs. Browser map tiles require client access to OpenFreeMap, and the app has a map fallback when tiles are unavailable.
+The container serves HTTP. For external access, use a TLS-terminating reverse proxy and apply the access controls appropriate to the audience. The Docker health probe checks that the server is responding after startup validation without running a DuckDB query on each poll. Use the catalog smoke check to verify the end-to-end catalog query. Allow memory and local disk for DuckDB queries, which can spill under `/app/.tmp`, and size against the snapshot and query load. Run ingestion and PDF processing on the host as separate jobs. Browser map tiles require client access to OpenFreeMap, and the app has a map fallback when tiles are unavailable.
