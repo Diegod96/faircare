@@ -26,6 +26,8 @@ Actual coverage depends on the loaded snapshot. See the [coverage report](docs/c
 - **Contracts:** Zod `4.6.7` schemas in `src/shared/schemas.ts` (`COMPARABILITY_POLICY_V1`)
 - **AI & PDF ETL:** LangChain / LangGraph (`@langchain/anthropic`, `@langchain/openai`, local Ollama via `initChatModel`; LangSmith tracing forced off unless `FAIRCARE_ENABLE_TRACING=true`) and `@llamaindex/llama-cloud` (CLI-only, zero PHI)
 
+To use Ollama, run it on `127.0.0.1:11434` in the FairCare server's network environment and set `FAIRCARE_AI_MODEL=ollama:<model>`. FairCare connects directly to that address regardless of `OLLAMA_BASE_URL` or `OLLAMA_HOST`. The Ollama service can use cloud models, depending on its configuration.
+
 ## Quickstart
 ```bash
 pnpm install
