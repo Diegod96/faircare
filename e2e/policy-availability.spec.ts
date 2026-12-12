@@ -1,3 +1,13 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createApp } from "../src/server/app.js";
+import { createDb } from "../src/server/db.js";
+import { loadManifest } from "../src/server/manifest.js";
+import {
+  buildWorkedFixture,
+  WORKED_SNAPSHOT_ID,
+} from "../tests/fixtures/worked-comparison/build-fixture.js";
 import { expect, test } from "./fixtures/faircare";
 
 for (const endpoint of ["compare", "brief", "provenance"]) {
@@ -41,3 +51,71 @@ for (const endpoint of ["compare", "brief", "provenance"]) {
     await expect(link.first()).toBeVisible();
   });
 }
+
+test("a successful source response with a revoked host invalidates the comparison and self-pay brief", async ({
+  page,
+  baseURL,
+}) => {
+  const excerpt = page.getByText(/income at or below 250%/).first();
+  await expect(excerpt).toBeVisible();
+  const scripts = page.getByRole("region", { name: "Questions to ask when you call" });
+  const brief = page.waitForResponse(
+    (r) =>
+      r.url() === `${baseURL}/api/brief` &&
+      r.request().postDataJSON().insurance_mode === "self_pay",
+  );
+  await scripts.getByRole("button", { name: "Self-Pay / Uninsured" }).click();
+  expect((await brief).status()).toBe(200);
+  await expect(scripts.getByRole("link").first()).toBeVisible();
+  const dir = await mkdtemp(join(tmpdir(), "faircare-revoked-"));
+  const db = await createDb();
+  try {
+    await buildWorkedFixture(dir, { snapshotId: WORKED_SNAPSHOT_ID });
+    const app = createApp({
+      db,
+      snapshot: loadManifest(dir),
+      loadPolicyConfig: () => ({
+        financialAid: { allowed_policy_hosts: ["replacement.example"], entries: [] },
+      }),
+      ai: { env: { FAIRCARE_AI_MODEL: "", FAIRCARE_ENABLE_TRACING: "false" } },
+    });
+    await page.route(
+      (url) =>
+        url.origin === baseURL &&
+        ["/api/compare", "/api/brief", "/api/provenance"].includes(url.pathname),
+      async (route) => {
+        const req = route.request();
+        const response = await app.request(req.url(), {
+          method: req.method(),
+          body: req.postData(),
+        });
+        await route.fulfill({
+          status: response.status,
+          headers: Object.fromEntries(response.headers),
+          body: await response.text(),
+        });
+      },
+    );
+    const source = page.waitForResponse((r) => new URL(r.url()).pathname === "/api/provenance");
+    await page.getByRole("button", { name: /View source for Synthetic Riverside/ }).click();
+    expect((await source).status()).toBe(200);
+    const alert = page.getByRole("alert").filter({ hasText: "verify financial assistance" });
+    await expect(alert).toBeVisible();
+    const links = page.getByRole("link", { name: "Official financial assistance policy" });
+    await expect(links).toHaveCount(0);
+    await expect(excerpt).toHaveCount(0);
+    await alert.getByRole("button", { name: "Retry" }).click();
+    await expect(page.getByRole("list", { name: "Comparison summary" })).toBeVisible();
+    await expect(scripts.getByRole("button", { name: "Self-Pay / Uninsured" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    await expect(scripts.getByText("Updating this summary…")).toHaveCount(0);
+    await expect(links).toHaveCount(0);
+    await expect(excerpt).toHaveCount(0);
+  } finally {
+    await page.unrouteAll({ behavior: "wait" });
+    db.closeSync();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

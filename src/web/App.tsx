@@ -386,26 +386,47 @@ const sameProcedure = (a: Procedure, b: Procedure) =>
 const policyQuery = ({ queryKey }: Query) =>
   queryKey[0] === "compare" || queryKey[0] === "brief" || queryKey[0] === "provenance";
 
-const failedPolicyQuery = (query: Query) =>
-  policyQuery(query) && query.state.error instanceof ApiError && query.state.error.status === 503;
+// A successful recheck can revoke a host or excerpt. Never combine a new
+// policy revision with older results still cached in another panel or mode.
+function needsPolicyReload(queries: Query[]) {
+  let revision: string | undefined;
+  for (const query of queries) {
+    if (!policyQuery(query)) continue;
+    const { error, data } = query.state;
+    if (error instanceof ApiError && error.status === 503) return true;
+    if (!data || typeof data !== "object" || !("policyRevision" in data)) continue;
+    const current = data.policyRevision;
+    if (typeof current !== "string") continue;
+    if (revision && revision !== current) return true;
+    revision = current;
+  }
+  return false;
+}
 
-// All three endpoints share policy authorization. A refetch error leaves old
-// data in React Query, including copies in other panels and insurance modes.
 function usePolicyAvailability() {
   const client = useQueryClient();
   const cache = client.getQueryCache();
-  const [blocked, setBlocked] = useState(() => cache.getAll().some(failedPolicyQuery));
+  const [blocked, setBlocked] = useState(() => needsPolicyReload(cache.getAll()));
   useEffect(() => {
-    const unsubscribe = cache.subscribe(({ query }) => {
-      if (failedPolicyQuery(query)) setBlocked(true);
+    const recheck = () => {
+      if (needsPolicyReload(cache.getAll())) setBlocked(true);
+    };
+    const unsubscribe = cache.subscribe((event) => {
+      if (
+        event.type === "updated" &&
+        policyQuery(event.query) &&
+        (event.action.type === "success" || event.action.type === "error")
+      )
+        recheck();
     });
-    if (cache.getAll().some(failedPolicyQuery)) setBlocked(true);
+    recheck();
     return unsubscribe;
   }, [cache]);
   return blocked
-    ? () => {
-        void client.resetQueries({ predicate: policyQuery });
-        setBlocked(false);
+    ? async () => {
+        // Keep the old comparison hidden until a fresh response is available.
+        await client.resetQueries({ predicate: policyQuery });
+        setBlocked(needsPolicyReload(cache.getAll()));
       }
     : null;
 }
@@ -542,7 +563,7 @@ export function App() {
     health.refetch();
   };
   const derivedCoverage = displayed ? insuranceModeFor(displayed.query) : null;
-  if (derivedCoverage !== prevDerivedCoverage) {
+  if (!retryPolicy && derivedCoverage !== prevDerivedCoverage) {
     setPrevDerivedCoverage(derivedCoverage);
     setCoverageOverride(null);
   }

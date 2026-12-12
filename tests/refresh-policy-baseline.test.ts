@@ -196,11 +196,15 @@ async function policyResponses(app: ReturnType<typeof createApp>, snapshotId: st
     getProvenance(),
     getBrief(),
   ]);
+  const revision = compare.headers.get("X-FairCare-Policy-Revision");
+  expect(revision).toMatch(/^[a-f0-9]{64}$/);
   for (const response of [compare, provenance, brief]) {
+    expect(response.headers.get("X-FairCare-Policy-Revision")).toBe(revision);
     expect(response.status).toBe(200);
     expect(response.headers.get("cache-control")).toBe("no-store");
   }
   return {
+    revision,
     comparedPolicy: ComparisonResultSchema.parse(await compare.json()).hospitals.find(
       ({ ccn }) => ccn === RIVERSIDE,
     )?.financial_aid,
@@ -244,7 +248,9 @@ describe("policy configuration in a running API", () => {
       });
       expect(loadManifest(dir).snapshot_id).toBe(initial.run_id);
       const linkOnly = { status: "unverified_draft", policy_url: policyUrl(RIVERSIDE) };
-      expect(await policyResponses(app, initial.run_id)).toEqual({
+      const changed = await policyResponses(app, initial.run_id);
+      expect(changed.revision).not.toBe(verified.revision);
+      expect(changed).toMatchObject({
         comparedPolicy: linkOnly,
         provenancePolicy: linkOnly,
         briefPolicy: policyUrl(RIVERSIDE),
@@ -257,7 +263,9 @@ describe("policy configuration in a running API", () => {
           hospitals: [{ ...hospital(RIVERSIDE), allowed_policy_hosts: ["replacement.example"] }],
         }),
       );
-      expect(await policyResponses(app, initial.run_id)).toEqual({
+      const revoked = await policyResponses(app, initial.run_id);
+      expect(revoked.revision).not.toBe(changed.revision);
+      expect(revoked).toMatchObject({
         comparedPolicy: null,
         provenancePolicy: null,
         briefPolicy: undefined,
@@ -281,6 +289,7 @@ describe("policy configuration in a running API", () => {
         writeReview(RIVERSIDE, B);
       }
       expect(await policyResponses(app, initial.run_id)).toEqual({
+        revision: changed.revision,
         comparedPolicy: linkOnly,
         provenancePolicy: linkOnly,
         briefPolicy: policyUrl(RIVERSIDE),

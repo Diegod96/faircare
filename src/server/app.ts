@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type { DuckDBInstance } from "@duckdb/node-api";
 import { serveStatic } from "@hono/node-server/serve-static";
@@ -161,7 +162,7 @@ export function createApp(
     c.header("Cache-Control", "no-store");
     return withSnapshot(c, snapshotId, async (snapshot) => {
       const config = readPolicyConfig();
-      const initialConfig = opts.loadPolicyConfig ? JSON.stringify(config) : null;
+      const initialConfig = JSON.stringify(config);
       const { entries, allowed_policy_hosts } = config.financialAid;
       const result = await run(
         snapshot,
@@ -170,9 +171,13 @@ export function createApp(
         buildAllowedHostsByCcn(config.hospitals, allowed_policy_hosts),
       );
       // A review can be revoked while a query or the brief model is still running.
-      if (initialConfig !== null && JSON.stringify(readPolicyConfig()) !== initialConfig) {
+      if (opts.loadPolicyConfig && JSON.stringify(readPolicyConfig()) !== initialConfig) {
         throw new PolicyConfigUnavailableError();
       }
+      c.header(
+        "X-FairCare-Policy-Revision",
+        createHash("sha256").update(initialConfig).digest("hex"),
+      );
       return result;
     });
   }
