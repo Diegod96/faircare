@@ -179,6 +179,7 @@ function HospitalRows(props: {
                 type="button"
                 className="btn-secondary"
                 ref={sourceExpanded ? props.sourceTriggerRef : undefined}
+                aria-label={`View source for ${h.hospital_name}`}
                 aria-expanded={sourceExpanded}
                 aria-controls={sourceExpanded ? props.sourcePanelId : undefined}
                 onClick={() => props.onViewSource(h)}

@@ -6,7 +6,7 @@ import { createSnapshotViews } from "../server/compare.js";
 import { createDb, sqlString, toSafeNumber, withConnection } from "../server/db.js";
 import { loadManifest, type Snapshot } from "../server/manifest.js";
 import { type HospitalsConfig, HospitalsConfigSchema } from "../shared/ingest-schemas.js";
-import { COMPARABILITY_POLICY_V1 } from "../shared/schemas.js";
+import { NUMERIC_QUALITY_SCORE_SQL, usablePriceMrfsSql } from "./coverage-sql.js";
 
 const COVERAGE_SQL = `
 WITH snapshot_hospitals AS (
@@ -21,13 +21,7 @@ mapped AS (
   JOIN configured USING (ccn)
 ),
 priced AS (
-  SELECT DISTINCT i.mrf_id
-  FROM rates r JOIN items i USING (item_id)
-  JOIN (SELECT DISTINCT mrf_id FROM mapped) USING (mrf_id)
-  WHERE r.amount_usd IS NOT NULL
-    AND r.amount_usd <> ${COMPARABILITY_POLICY_V1.sentinel_amount_usd}
-    AND r.sentinel_excluded IS NOT TRUE
-    AND r.low_volume IS NOT TRUE
+  ${usablePriceMrfsSql()}
 ),
 mapped_coverage AS (
   SELECT ccn, list(DISTINCT mrf_id ORDER BY mrf_id) AS mrf_ids,
@@ -36,7 +30,8 @@ mapped_coverage AS (
   FROM mapped LEFT JOIN priced USING (mrf_id) GROUP BY ccn
 ),
 quality AS (
-  SELECT facility_id, count(*) AS quality_rows, count(score_numeric) AS numeric_quality_rows
+  SELECT facility_id, count(*) AS quality_rows,
+    count(*) FILTER (WHERE ${NUMERIC_QUALITY_SCORE_SQL}) AS numeric_quality_rows
   FROM quality_measures GROUP BY facility_id
 )
 SELECT c.*, s.ccn IS NOT NULL AS present,

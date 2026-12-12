@@ -1,38 +1,8 @@
-import { expect, test as playwright } from "@playwright/test";
+import { expect, test } from "./fixtures/faircare";
 
 const riverside = "Synthetic Riverside Medical Center";
 const summit = "Synthetic Summit Regional Hospital";
 const harbor = "Synthetic Harbor Medical Center";
-
-const test = playwright.extend({
-  page: async ({ page, context, baseURL }, use) => {
-    const origin = new URL(baseURL ?? "").origin;
-    const external: string[] = [];
-    const errors: string[] = [];
-    await context.route("**/*", async (route) => {
-      const url = route.request().url();
-      if (new URL(url).origin === origin) await route.continue();
-      else {
-        external.push(url);
-        await route.abort("blockedbyclient");
-      }
-    });
-    page.on("pageerror", (error) => errors.push(error.message));
-
-    const health = page.waitForResponse(`${origin}/api/health`);
-    await page.goto("/");
-    expect(await (await health).json()).toMatchObject({
-      snapshot_id: "synthetic-worked-v1",
-      is_synthetic_demo: true,
-      ai: { enabled: false },
-    });
-    await expect(page.getByRole("note").filter({ hasText: "Synthetic Demo Data" })).toBeVisible();
-    await use(page);
-
-    expect(external, "unexpected non-local browser requests (blocked)").toEqual([]);
-    expect(errors, "uncaught browser exceptions").toEqual([]);
-  },
-});
 
 test("searches by description and billing code and compares the selected procedure", async ({
   page,
@@ -222,7 +192,94 @@ test("compares each NDC billing unit strictly and resets it when insurance or pr
   }
 });
 
-test("uses keyboard selection and source disclosure with the map offline", async ({ page }) => {
+test("compares the same drug quantity by type and clears billing on a direct procedure switch", async ({
+  page,
+  fetchFixtureJson,
+}) => {
+  const ndc = "00002-0800-01";
+  const catalogUrl = new URL("/api/catalog", page.url()).href;
+  const compareUrl = new URL("/api/compare", page.url()).href;
+  const procedure = page.getByRole("combobox", { name: "Procedure", exact: true });
+  const drugBilling = page.getByRole("combobox", { name: "Drug billing unit and type" });
+  const summary = page.getByRole("list", { name: "Comparison summary" });
+  const rated = page.getByRole("radiogroup", { name: "Rated hospitals", exact: true });
+
+  // Reuse the isolated server's two drug cohorts. Only this page sees the second as 1 UN.
+  await page.route(
+    (url) => `${url.origin}${url.pathname}` === catalogUrl,
+    async (route) => {
+      const catalog = await fetchFixtureJson<import("../src/shared/schemas.js").CatalogResult>(
+        route.request().url(),
+      );
+      const drug = catalog.procedures.find((p) => p.code_type === "NDC" && p.billing_code === ndc);
+      if (!drug) throw new Error(`Missing synthetic NDC ${ndc}`);
+      drug.available_drug_billing = drug.available_drug_billing.map((pair) =>
+        pair.drug_unit === "10" && pair.drug_type === "ML"
+          ? { ...pair, drug_unit: "1", drug_type: "UN" }
+          : pair,
+      );
+      await route.fulfill({ json: catalog });
+    },
+  );
+  await page.route(
+    (url) =>
+      `${url.origin}${url.pathname}` === compareUrl &&
+      url.searchParams.get("code_type") === "NDC" &&
+      url.searchParams.get("billing_code") === ndc &&
+      url.searchParams.get("drug_unit") === "1" &&
+      url.searchParams.get("drug_type") === "UN",
+    async (route) => {
+      const url = new URL(route.request().url());
+      url.searchParams.set("drug_unit", "10");
+      url.searchParams.set("drug_type", "ML");
+      await route.fulfill({ json: await fetchFixtureJson(url.href) });
+    },
+  );
+
+  await page.reload();
+  await expect(summary).toContainText("Median $1,100.00");
+  const compareRequests: Array<Record<string, string>> = [];
+  page.on("request", (request) => {
+    const url = new URL(request.url());
+    if (`${url.origin}${url.pathname}` === compareUrl) {
+      compareRequests.push(Object.fromEntries(url.searchParams));
+    }
+  });
+  await procedure.selectOption(`NDC|${ndc}`);
+  await expect(drugBilling).toHaveValue("");
+  await expect(drugBilling.getByRole("option")).toHaveText([
+    "Choose a billing unit and type",
+    "1 ML",
+    "1 UN",
+  ]);
+  await expect(summary).toHaveCount(0);
+
+  for (const { label, hospital, price } of [
+    { label: "1 ML", hospital: summit, price: "$50.00" },
+    { label: "1 UN", hospital: harbor, price: "$45.00" },
+  ]) {
+    await drugBilling.selectOption({ label });
+    await expect(summary).toContainText("Strict comparability");
+    await expect(summary).toContainText("1 price file");
+    await expect(rated.getByRole("radio")).toHaveCount(1);
+    await expect(rated.getByRole("radio", { name: new RegExp(hospital) })).toBeVisible();
+    await expect(rated.getByText(price, { exact: true })).toBeVisible();
+  }
+
+  await procedure.selectOption("MS-DRG|001");
+  await expect(drugBilling).toHaveCount(0);
+  await expect(rated.getByRole("radio", { name: new RegExp(summit) })).toBeVisible();
+  await expect(rated.getByText("$75,000.00", { exact: true })).toBeVisible();
+  expect(compareRequests).toMatchObject([
+    { code_type: "NDC", billing_code: ndc, tier: "strict", drug_unit: "1", drug_type: "ML" },
+    { code_type: "NDC", billing_code: ndc, tier: "strict", drug_unit: "1", drug_type: "UN" },
+    { code_type: "MS-DRG", billing_code: "001", tier: "strict", drug_unit: "", drug_type: "" },
+  ]);
+});
+
+test("tabs through keyboard selection and source disclosure with the map offline", async ({
+  page,
+}) => {
   const map = page.getByRole("region", { name: /Hospital Map/ });
   const mapHospitals = map.getByRole("list", { name: "Hospitals on the map" });
   const chart = page.getByRole("region", { name: "Price vs. quality" });
@@ -231,31 +288,53 @@ test("uses keyboard selection and source disclosure with the map offline", async
   const riversidePoint = chart.getByRole("button", {
     name: `${riverside}: median $1,100.00, quality 0.95 (ratio)`,
   });
+  const tabTo = async (target: typeof riversideRadio, key: "Tab" | "Shift+Tab" = "Tab") => {
+    await expect(target).toBeVisible();
+    for (let i = 0; i < 60; i++) {
+      if (await target.evaluate((element) => element === document.activeElement)) break;
+      await page.keyboard.press(key);
+    }
+    await expect(target).toBeFocused();
+  };
 
   await expect(map.getByRole("alert")).toContainText("Map tiles couldn't load");
-  await map.getByRole("button", { name: "Retry map" }).press("Enter");
+  await tabTo(map.getByRole("button", { name: "Retry map" }));
+  await page.keyboard.press("Enter");
   await expect(map.getByRole("alert")).toBeVisible();
-  await mapHospitals.getByRole("button", { name: summit, exact: true }).press("Space");
+  await tabTo(mapHospitals.getByRole("button", { name: summit, exact: true }));
+  await page.keyboard.press("Space");
   await expect(rated.getByRole("radio", { name: new RegExp(summit), checked: true })).toBeVisible();
 
-  await riversidePoint.press("Enter");
+  await tabTo(riversidePoint, "Shift+Tab");
+  await page.keyboard.press("Enter");
   await expect(riversidePoint).toBeFocused();
   await expect(riversidePoint).toHaveAttribute("aria-pressed", "true");
   await expect(riversideRadio).toBeChecked();
   await expect(mapHospitals.getByRole("button", { name: riverside, pressed: true })).toBeVisible();
-  await riversideRadio.press("ArrowDown");
+  await tabTo(riversideRadio);
+  await page.keyboard.press("ArrowDown");
   const next = rated.getByRole("radio", { checked: true });
   await expect(next).toBeFocused();
   await expect(riversideRadio).not.toBeChecked();
-  await next.press("ArrowUp");
+  await page.keyboard.press("ArrowUp");
   await expect(riversideRadio).toBeFocused();
   await expect(riversideRadio).toBeChecked();
 
   const source = page.getByRole("region", { name: "Price source", exact: true });
-  const disclosure = riversideRadio.locator("..").getByRole("button", { name: "View source" });
+  const disclosure = rated.getByRole("button", {
+    name: `View source for ${riverside}`,
+    exact: true,
+  });
+  const policy = riversideRadio.locator("..").getByRole("link", {
+    name: "Official financial assistance policy",
+  });
   await expect(disclosure).toHaveAttribute("aria-expanded", "false");
   await expect(source).toHaveCount(0);
-  await disclosure.press("Enter");
+  await page.keyboard.press("Tab");
+  await expect(policy).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(disclosure).toBeFocused();
+  await page.keyboard.press("Enter");
   await expect(disclosure).toHaveAttribute("aria-expanded", "true");
   await expect(source.getByRole("heading", { name: `Source for ${riverside}` })).toBeVisible();
   await expect(source).toContainText("Price file last updated: 2026-11-01");
@@ -265,7 +344,8 @@ test("uses keyboard selection and source disclosure with the map offline", async
     source.getByRole("link", { name: "Hospital's published price file" }),
   ).toHaveAttribute("href", "https://mrf.synthetic-health.example/riverside.json");
 
-  await source.getByRole("button", { name: "Close" }).press("Enter");
+  await tabTo(source.getByRole("button", { name: "Close", exact: true }));
+  await page.keyboard.press("Enter");
   await expect(source).toHaveCount(0);
   await expect(disclosure).toHaveAttribute("aria-expanded", "false");
   await expect(disclosure).toBeFocused();
@@ -280,14 +360,14 @@ test("keyboard Close restores focus to the last hospital opened from a shared pr
   const source = page.getByRole("region", { name: "Price source", exact: true });
   const sourceLink = source.getByRole("link", { name: "Hospital's published price file" });
   const close = source.getByRole("button", { name: "Close" });
-  const general = rated
-    .getByRole("radio", { name: new RegExp(generalName) })
-    .locator("..")
-    .getByRole("button", { name: "View source" });
-  const community = rated
-    .getByRole("radio", { name: new RegExp(communityName) })
-    .locator("..")
-    .getByRole("button", { name: "View source" });
+  const general = rated.getByRole("button", {
+    name: `View source for ${generalName}`,
+    exact: true,
+  });
+  const community = rated.getByRole("button", {
+    name: `View source for ${communityName}`,
+    exact: true,
+  });
 
   await general.press("Enter");
   await expect(source.getByRole("heading", { name: `Source for ${generalName}` })).toBeVisible();
@@ -331,10 +411,10 @@ test("keyboard Close focuses the Hospitals heading when the source trigger is de
 }) => {
   const hospitals = page.getByRole("region", { name: "Hospitals", exact: true });
   const source = hospitals.getByRole("region", { name: "Price source", exact: true });
-  const trigger = hospitals
-    .getByRole("radio", { name: new RegExp(riverside) })
-    .locator("..")
-    .getByRole("button", { name: "View source" });
+  const trigger = hospitals.getByRole("button", {
+    name: `View source for ${riverside}`,
+    exact: true,
+  });
 
   await trigger.press("Enter");
   await expect(source).toBeVisible();
