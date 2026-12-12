@@ -1,6 +1,5 @@
-import { createReadStream } from "node:fs";
-import { parse } from "csv-parse";
 import { fetchJson } from "./http.js";
+import { streamReferenceCsv } from "./reference-csv.js";
 
 const CMS_DATA_JSON = "https://data.cms.gov/data.json";
 const CMS_DATASET_RESOURCES = "https://data.cms.gov/data-api/v1/dataset-resources";
@@ -40,28 +39,19 @@ export type NpiValidationResult = {
   matchedEnrollments: Array<{ enrollmentId: string; ccn: string; organizationName: string }>;
 };
 
-type CsvRow = Record<string, string>;
+const ADDITIONAL_COLUMNS = ["ENROLLMENT ID", "NPI"] as const;
+const MAIN_COLUMNS = [
+  ...ADDITIONAL_COLUMNS,
+  "CCN",
+  "ORGANIZATION NAME",
+  "DOING BUSINESS AS NAME",
+  "ADDRESS LINE 1",
+  "CITY",
+  "STATE",
+  "ZIP CODE",
+] as const;
 
-/** Raw trimmed strings only (cast: false) so leading-zero CCNs and ZIPs are never mangled. */
-async function* streamCsv(filePath: string): AsyncGenerator<CsvRow> {
-  const input = createReadStream(filePath);
-  const parser = parse({ columns: true, bom: true, trim: true, cast: false });
-  input.on("error", (err) => parser.destroy(err));
-  input.pipe(parser);
-  try {
-    for await (const record of parser) yield record as CsvRow;
-  } finally {
-    // An early throw/return from the consumer must not leak the open file descriptor.
-    input.destroy();
-    parser.destroy();
-  }
-}
-
-function col(row: CsvRow, name: string, file: string): string {
-  const value = row[name];
-  if (value === undefined) throw new Error(`PECOS file ${file} is missing column "${name}"`);
-  return value;
-}
+const NPI = /^\d{10}$/;
 
 const emptyToNull = (raw: string): string | null => (raw === "" ? null : raw);
 
@@ -81,22 +71,42 @@ export async function loadPecosIndex(
     orphanedAdditionalNpiRows: 0,
   };
 
-  for await (const row of streamCsv(mainCsvPath)) {
-    const enrollmentId = col(row, "ENROLLMENT ID", mainCsvPath);
-    const primaryNpi = emptyToNull(col(row, "NPI", mainCsvPath));
-    // An enrollment can repeat across practice-location rows; the first row is canonical.
+  for await (const row of streamReferenceCsv(
+    mainCsvPath,
+    "PECOS Hospital Enrollments",
+    MAIN_COLUMNS,
+  )) {
+    const enrollmentId = row["ENROLLMENT ID"];
+    const primaryNpi = emptyToNull(row.NPI);
+    const ccn = row.CCN;
+    if (
+      !enrollmentId.trim() ||
+      !/^[a-z0-9]+$/i.test(ccn.trim()) ||
+      !row["ORGANIZATION NAME"].trim()
+    ) {
+      throw new Error(`Malformed PECOS Hospital Enrollments row in ${mainCsvPath}`);
+    }
+    if (primaryNpi && !NPI.test(primaryNpi)) {
+      throw new Error(`Invalid PECOS primary NPI for enrollment ${enrollmentId} in ${mainCsvPath}`);
+    }
+
     let record = index.enrollmentsById.get(enrollmentId);
+    // Practice locations may repeat an enrollment. A different CCN makes that enrollment unsafe
+    // to join to the Additional NPIs file, which identifies enrollments without a CCN.
+    if (record && record.ccn.trim().toUpperCase() !== ccn.trim().toUpperCase()) {
+      throw new Error(`Conflicting PECOS CCNs for enrollment ${enrollmentId} in ${mainCsvPath}`);
+    }
     if (!record) {
       record = {
         enrollmentId,
-        ccn: col(row, "CCN", mainCsvPath),
+        ccn,
         primaryNpi,
-        organizationName: col(row, "ORGANIZATION NAME", mainCsvPath),
-        dbaName: emptyToNull(col(row, "DOING BUSINESS AS NAME", mainCsvPath)),
-        addressLine1: emptyToNull(col(row, "ADDRESS LINE 1", mainCsvPath)),
-        city: emptyToNull(col(row, "CITY", mainCsvPath)),
-        state: emptyToNull(col(row, "STATE", mainCsvPath)),
-        zipCode: emptyToNull(col(row, "ZIP CODE", mainCsvPath)),
+        organizationName: row["ORGANIZATION NAME"],
+        dbaName: emptyToNull(row["DOING BUSINESS AS NAME"]),
+        addressLine1: emptyToNull(row["ADDRESS LINE 1"]),
+        city: emptyToNull(row.CITY),
+        state: emptyToNull(row.STATE),
+        zipCode: emptyToNull(row["ZIP CODE"]),
       };
       index.enrollmentsById.set(enrollmentId, record);
     }
@@ -104,11 +114,18 @@ export async function loadPecosIndex(
   }
 
   if (additionalNpisCsvPath !== undefined) {
-    for await (const row of streamCsv(additionalNpisCsvPath)) {
-      const record = index.enrollmentsById.get(col(row, "ENROLLMENT ID", additionalNpisCsvPath));
-      const npi = col(row, "NPI", additionalNpisCsvPath);
+    for await (const row of streamReferenceCsv(
+      additionalNpisCsvPath,
+      "PECOS Hospital Additional NPIs",
+      ADDITIONAL_COLUMNS,
+    )) {
+      const enrollmentId = row["ENROLLMENT ID"];
+      if (!enrollmentId.trim() || !NPI.test(row.NPI)) {
+        throw new Error(`Malformed PECOS Hospital Additional NPIs row in ${additionalNpisCsvPath}`);
+      }
+      const record = index.enrollmentsById.get(enrollmentId);
       if (!record) index.orphanedAdditionalNpiRows += 1;
-      else if (npi !== "") addNpi(index, npi, record);
+      else addNpi(index, row.NPI, record);
     }
   }
   return index;
