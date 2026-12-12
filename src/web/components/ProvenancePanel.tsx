@@ -23,7 +23,13 @@ const LICENSE_LABEL: Record<string, string> = {
 };
 
 /** Where a number came from, loaded on demand with its own loading, error and Retry. */
-export function ProvenancePanel({ params }: { params: ProvenanceParams }) {
+export function ProvenancePanel({
+  params,
+  onRefreshSnapshot,
+}: {
+  params: ProvenanceParams;
+  onRefreshSnapshot?: () => void;
+}) {
   const queryClient = useQueryClient();
   const q = useQuery({
     queryKey: provenanceQueryKey(params),
@@ -47,7 +53,11 @@ export function ProvenancePanel({ params }: { params: ProvenanceParams }) {
         <button
           type="button"
           className="btn-secondary"
-          onClick={() => (expired ? queryClient.resetQueries() : q.refetch())}
+          onClick={() => {
+            if (!expired) q.refetch();
+            else if (onRefreshSnapshot) onRefreshSnapshot();
+            else queryClient.resetQueries();
+          }}
         >
           {expired ? "Refresh" : "Retry"}
         </button>

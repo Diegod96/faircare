@@ -29,8 +29,10 @@ import {
   insuranceModeFor,
   isReadyToCompare,
   type Procedure,
+  paramsForProcedure,
   pickInitialProcedure,
   type SearchParams,
+  syncParamsForDrugBilling,
   syncParamsForProcedure,
 } from "./format.js";
 
@@ -257,6 +259,13 @@ export function ComparisonView(props: {
       <div className="space-y-2">
         <p className="text-sm text-slate-600 dark:text-slate-300">{compareContextLabel(query)}</p>
         <SummaryChips comparison={c} query={query} />
+        {c.price_cohort_n > 0 &&
+          c.relaxed_dimensions.some((d) => d === "drug_unit" || d === "drug_type") && (
+            <p role="note" className="text-sm text-amber-800 dark:text-amber-200">
+              This comparison can include different drug billing units. Prices are shown as
+              published, without converting them to a common unit.
+            </p>
+          )}
       </div>
       <CohortStateNotice comparison={c} onReset={props.onReset} onTryRelaxed={props.onTryRelaxed} />
       {c.price_cohort_n > 0 && (
@@ -312,6 +321,7 @@ export function ComparisonView(props: {
                   </button>
                 </div>
                 <ProvenancePanel
+                  onRefreshSnapshot={props.onRefreshSnapshot}
                   params={{
                     snapshot_id: c.snapshot_id,
                     mrf_id: sourceFor.mrf_id,
@@ -326,6 +336,7 @@ export function ComparisonView(props: {
         </>
       )}
       <BriefAndScripts
+        key={JSON.stringify(compareQueryKey(query, c.snapshot_id))}
         comparison={c}
         query={query}
         insuranceMode={props.insuranceMode}
@@ -352,16 +363,26 @@ function ErrorCard(props: { message: string; action: string; onAction: () => voi
 
 // ---- App ----
 
+const BASE_CATALOG_KEY = ["catalog", "", false] as const;
+
+type SearchSelection = { snapshotId: string; params: SearchParams; procedure: Procedure };
+type ResultSelection = { key: string | null; hospital: string | null; source: string | null };
+
+const sameProcedure = (a: Procedure, b: Procedure) =>
+  a.code_type === b.code_type && a.billing_code === b.billing_code;
+
 export function App() {
   const queryClient = useQueryClient();
   const [theme, setTheme] = useTheme();
   const [searchInput, setSearchInput] = useState("");
   const [search, setSearch] = useState("");
   const [cms70Only, setCms70Only] = useState(false);
-  const [userParams, setUserParams] = useState<SearchParams | null>(null);
-  const [userProc, setUserProc] = useState<Procedure | undefined>();
-  const [selectedKey, setSelectedKey] = useState<string | null>(null);
-  const [sourceFor, setSourceFor] = useState<HospitalResult | null>(null);
+  const [selection, setSelection] = useState<SearchSelection | null>(null);
+  const [resultSelection, setResultSelection] = useState<ResultSelection>({
+    key: null,
+    hospital: null,
+    source: null,
+  });
   const [prevDerivedCoverage, setPrevDerivedCoverage] = useState<InsuranceMode | null>(null);
   const [coverageOverride, setCoverageOverride] = useState<InsuranceMode | null>(null);
 
@@ -375,38 +396,105 @@ export function App() {
     queryFn: ({ signal }) => fetchHealth(signal),
   });
   const base = useQuery({
-    queryKey: ["catalog", "", false],
+    queryKey: BASE_CATALOG_KEY,
     queryFn: ({ signal }) => fetchCatalog({ q: "", cms70_only: false }, signal),
-  });
-  const results = useQuery({
-    queryKey: ["catalog", search, cms70Only],
-    queryFn: ({ signal }) => fetchCatalog({ q: search, cms70_only: cms70Only }, signal),
-    enabled: base.isSuccess,
-    placeholderData: keepPreviousData,
   });
   const catalog = base.data?.data;
   const snapshotId = catalog?.snapshot_id ?? null;
-  const params = userParams ?? (catalog ? deriveInitialParams(catalog) : null);
-  const proc = userProc ?? (catalog ? pickInitialProcedure(catalog) : undefined);
+  const searchFiltered = search !== "" || cms70Only;
+  const results = useQuery({
+    queryKey: ["catalog", snapshotId, search, cms70Only],
+    queryFn:
+      snapshotId && searchFiltered
+        ? ({ signal }) =>
+            fetchCatalog({ q: search, cms70_only: cms70Only, snapshot_id: snapshotId }, signal)
+        : skipToken,
+    placeholderData: keepPreviousData,
+  });
+  const previousSelection = catalog && selection?.snapshotId !== snapshotId ? selection : null;
+  const previousProc = previousSelection?.procedure;
+  const listedProc =
+    previousProc && catalog?.procedures.find((p) => sameProcedure(p, previousProc));
+  // The unfiltered catalog is limited, so a prior search selection may need an exact lookup.
+  const lookupProc = snapshotId && previousProc && !listedProc ? previousProc : null;
+  const revalidation = useQuery({
+    queryKey: [
+      "catalog",
+      "revalidate",
+      snapshotId,
+      lookupProc?.code_type,
+      lookupProc?.billing_code,
+    ],
+    queryFn:
+      snapshotId && lookupProc
+        ? ({ signal }) =>
+            fetchCatalog(
+              {
+                q: lookupProc.billing_code,
+                code_type: lookupProc.code_type,
+                cms70_only: false,
+                snapshot_id: snapshotId,
+              },
+              signal,
+            )
+        : skipToken,
+  });
+  if (catalog && previousSelection && (!lookupProc || revalidation.isSuccess)) {
+    const currentProc =
+      listedProc ??
+      revalidation.data?.data.procedures.find((p) => sameProcedure(p, previousSelection.procedure));
+    const currentParams =
+      currentProc && paramsForProcedure(currentProc, catalog, previousSelection.params);
+    setSelection(
+      currentProc && currentParams
+        ? { snapshotId: catalog.snapshot_id, procedure: currentProc, params: currentParams }
+        : null,
+    );
+  }
+  const currentSelection = selection?.snapshotId === snapshotId ? selection : null;
+  const params =
+    !catalog || previousSelection
+      ? null
+      : (currentSelection?.params ?? deriveInitialParams(catalog));
+  const proc = currentSelection?.procedure ?? (catalog ? pickInitialProcedure(catalog) : undefined);
   const readyParams = params && isReadyToCompare(params) ? params : null;
+  const requestKey = readyParams ? compareQueryKey(readyParams, snapshotId) : null;
+  const activeKey = requestKey && JSON.stringify(requestKey);
+  if (activeKey !== resultSelection.key) {
+    setResultSelection({ key: activeKey, hospital: null, source: null });
+  }
 
   const compare = useQuery({
-    queryKey: readyParams ? compareQueryKey(readyParams, snapshotId) : ["compare", "idle"],
+    queryKey: requestKey ?? ["compare", "idle"],
     queryFn: readyParams
       ? ({ signal }) => fetchComparison(readyParams, signal, snapshotId)
       : skipToken,
     placeholderData: keepPreviousData,
     retry: false,
   });
-  const displayed = readyParams ? compare.data : undefined;
+  const compareError = compare.isError ? friendlyError(compare.error) : null;
+  const displayed =
+    readyParams &&
+    compare.data?.data.snapshot_id === snapshotId &&
+    compareError !== SNAPSHOT_UPDATED_MESSAGE
+      ? compare.data
+      : undefined;
+  const displayedKey = displayed
+    ? JSON.stringify(compareQueryKey(displayed.query, displayed.data.snapshot_id))
+    : null;
   const isSynthetic = (displayed?.data.is_synthetic_demo ?? catalog?.is_synthetic_demo) === true;
-  const switching =
-    displayed !== undefined &&
-    readyParams !== null &&
-    (compare.isPlaceholderData ||
-      (compare.isFetching &&
-        compareQueryKey(displayed.query).join() !== compareQueryKey(readyParams).join()));
-  const refresh = () => queryClient.resetQueries();
+  const switching = !!displayed && (compare.isPlaceholderData || displayedKey !== activeKey);
+  const canAct = !!displayed && !switching && resultSelection.key === activeKey;
+  const sourceFor =
+    canAct && resultSelection.source && displayed
+      ? [...displayed.data.hospitals, ...displayed.data.unrated_hospitals].find(
+          (h) => hospitalKey(h) === resultSelection.source,
+        )
+      : null;
+  const refresh = () => {
+    queryClient.resetQueries({ queryKey: BASE_CATALOG_KEY, exact: true });
+    health.refetch();
+  };
   const derivedCoverage = displayed ? insuranceModeFor(displayed.query) : null;
   if (derivedCoverage !== prevDerivedCoverage) {
     setPrevDerivedCoverage(derivedCoverage);
@@ -421,9 +509,10 @@ export function App() {
         : ["brief", "idle"],
     queryFn: skipToken,
   });
-  const update = (next: SearchParams) => {
-    setUserParams(next);
-    setSourceFor(null);
+  const update = (next: SearchParams, nextProc = proc) => {
+    if (snapshotId && nextProc) {
+      setSelection({ snapshotId, procedure: nextProc, params: next });
+    }
   };
 
   return (
@@ -457,77 +546,114 @@ export function App() {
         )}
         {catalog && params && (
           <SearchControls
+            key={catalog.snapshot_id}
             search={searchInput}
             onSearch={setSearchInput}
             cms70Only={cms70Only}
             onCms70Only={setCms70Only}
-            procedures={results.data?.data.procedures ?? catalog.procedures}
+            procedures={
+              searchFiltered && results.data?.data.snapshot_id === snapshotId
+                ? results.data.data.procedures
+                : catalog.procedures
+            }
             searching={results.isFetching}
             catalog={catalog}
             selectedProc={proc}
-            onSelectProc={(p) => {
-              setUserProc(p);
-              update(syncParamsForProcedure(params, p, catalog));
-            }}
+            onSelectProc={(p) => update(syncParamsForProcedure(params, p, catalog), p)}
             params={params}
             onChange={update}
             ai={health.data?.data.ai}
-            onApplyInterpreted={(p, next) => {
-              if (p) setUserProc(p);
-              update(next);
-            }}
+            onApplyInterpreted={(p, next) => update(next, p)}
             onRefreshSnapshot={refresh}
           />
         )}
-        {catalog && !params && (
+        {lookupProc && revalidation.isFetching && (
+          <p role="status" className="text-sm">
+            Checking your procedure in the updated data…
+          </p>
+        )}
+        {lookupProc && revalidation.isError && (
+          <ErrorCard
+            message={friendlyError(revalidation.error)}
+            action={
+              friendlyError(revalidation.error) === SNAPSHOT_UPDATED_MESSAGE ? "Refresh" : "Retry"
+            }
+            onAction={() =>
+              friendlyError(revalidation.error) === SNAPSHOT_UPDATED_MESSAGE
+                ? refresh()
+                : revalidation.refetch()
+            }
+          />
+        )}
+        {catalog && !params && !previousSelection && (
           <p className="card text-sm">This data snapshot has no procedures to compare yet.</p>
         )}
         {results.isError && (
           <ErrorCard
             message={`Procedure search failed: ${friendlyError(results.error)}`}
-            action="Retry"
-            onAction={() => results.refetch()}
+            action={friendlyError(results.error) === SNAPSHOT_UPDATED_MESSAGE ? "Refresh" : "Retry"}
+            onAction={() =>
+              friendlyError(results.error) === SNAPSHOT_UPDATED_MESSAGE
+                ? refresh()
+                : results.refetch()
+            }
           />
         )}
-        {compare.isError && (
+        {compareError && (
           <ErrorCard
-            message={friendlyError(compare.error)}
-            action={friendlyError(compare.error) === SNAPSHOT_UPDATED_MESSAGE ? "Refresh" : "Retry"}
+            message={compareError}
+            action={compareError === SNAPSHOT_UPDATED_MESSAGE ? "Refresh" : "Retry"}
             onAction={() =>
-              friendlyError(compare.error) === SNAPSHOT_UPDATED_MESSAGE
-                ? refresh()
-                : compare.refetch()
+              compareError === SNAPSHOT_UPDATED_MESSAGE ? refresh() : compare.refetch()
             }
           />
         )}
         {switching && readyParams && (
           <PayerSwitchBanner displayedQuery={displayed.query} requestedQuery={readyParams} />
         )}
-        {compare.isPending && readyParams && (
+        {!displayed && compare.isFetching && readyParams && (
           <p role="status" className="text-sm">
             Loading hospital prices…
           </p>
         )}
         {displayed && (
-          <div aria-busy={switching} className={switching ? "opacity-60 transition-opacity" : ""}>
+          <div
+            inert={switching}
+            aria-busy={switching}
+            className={switching ? "opacity-60 transition-opacity" : ""}
+          >
             <ComparisonView
               comparison={displayed.data}
               query={displayed.query}
-              selectedKey={selectedKey}
-              onSelect={setSelectedKey}
-              sourceFor={sourceFor}
-              onViewSource={(h) =>
-                setSourceFor((prev) => (prev && hospitalKey(prev) === hospitalKey(h) ? null : h))
-              }
-              onCloseSource={() => setSourceFor(null)}
+              selectedKey={canAct ? resultSelection.hospital : null}
+              onSelect={(hospital) => {
+                if (canAct) setResultSelection((prev) => ({ ...prev, hospital }));
+              }}
+              sourceFor={sourceFor || null}
+              onViewSource={(h) => {
+                const source = hospitalKey(h);
+                if (canAct) {
+                  setResultSelection((prev) => ({
+                    ...prev,
+                    source: prev.source === source ? null : source,
+                  }));
+                }
+              }}
+              onCloseSource={() => setResultSelection((prev) => ({ ...prev, source: null }))}
               onReset={() => {
-                setUserParams(null);
-                setUserProc(undefined);
+                if (!canAct) return;
+                setSelection(null);
                 setCoverageOverride(null);
               }}
-              onTryRelaxed={() =>
-                update({ ...displayed.query, tier: "relaxed", relaxed_dimensions: ["methodology"] })
-              }
+              onTryRelaxed={() => {
+                if (canAct)
+                  update(
+                    syncParamsForDrugBilling(
+                      { ...displayed.query, tier: "relaxed", relaxed_dimensions: ["methodology"] },
+                      proc,
+                    ),
+                  );
+              }}
               insuranceMode={activeCoverage ?? undefined}
               onInsuranceModeChange={setCoverageOverride}
               onRefreshSnapshot={refresh}
