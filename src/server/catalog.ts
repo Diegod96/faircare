@@ -95,18 +95,16 @@ drug_options AS (
     AND i.drug_unit IS DISTINCT FROM '' AND i.drug_type IS DISTINCT FROM ''
 ),
 drug_billing AS (
-  SELECT code_type, billing_code, strict_signature, list(DISTINCT billing ORDER BY billing) AS options
+  SELECT code_type, billing_code,
+    list(DISTINCT billing ORDER BY billing) FILTER (WHERE strict_signature) AS strict_options,
+    list(DISTINCT billing ORDER BY billing) FILTER (WHERE NOT strict_signature) AS relaxed_options
   FROM drug_options
-  GROUP BY code_type, billing_code, strict_signature
+  GROUP BY code_type, billing_code
   HAVING code_type = 'NDC' OR bool_or(drug_unit IS NOT NULL OR drug_type IS NOT NULL)
 )
-SELECT p.*, coalesce(strict.options, []) AS available_drug_billing,
-  relaxed.options AS available_relaxed_drug_billing
-FROM selected p
-LEFT JOIN drug_billing strict
-  ON strict.code_type = p.code_type AND strict.billing_code = p.billing_code AND strict.strict_signature
-LEFT JOIN drug_billing relaxed
-  ON relaxed.code_type = p.code_type AND relaxed.billing_code = p.billing_code AND NOT relaxed.strict_signature
+SELECT p.*, coalesce(d.strict_options, []) AS available_drug_billing,
+  d.relaxed_options AS available_relaxed_drug_billing
+FROM selected p LEFT JOIN drug_billing d USING (code_type, billing_code)
 ORDER BY p.match_score DESC, p.is_cms70 DESC, p.available_mrf_count DESC, p.billing_code, p.code_type`;
 
 const PAYERS_SQL = `

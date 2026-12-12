@@ -97,6 +97,14 @@ let db: DuckDBInstance;
 let snapshot: Snapshot;
 
 beforeAll(async () => {
+  const hcpcs = ["J0001", "J0002"].flatMap((code, n) =>
+    [true, false].map((exact) => {
+      const reported = exact === (n === 0);
+      return item(`${code}${exact}`, code, reported ? "10" : null, reported ? "ML" : null, {
+        signature: exact ? `HCPCS:${code}` : null,
+      });
+    }),
+  );
   const items = [
     ...STRICT_CASES.map(({ id, unit, type }) => item(id, DRUG, unit, type)),
     item("unmapped-only", UNMAPPED_ONLY_DRUG, "20", "ML"),
@@ -115,6 +123,7 @@ beforeAll(async () => {
     }),
   ];
   const rates = [
+    ...hcpcs.map(({ id }) => rate(id, id, 30)),
     ...STRICT_CASES.map(({ id, amount }) => rate(id, id, amount)),
     rate("volume-duplicate", "volume", 50),
     rate("cash", "volume", 20, {
@@ -156,10 +165,11 @@ beforeAll(async () => {
   await buildWorkedFixture(dir, {
     snapshotId: "synthetic-drug-catalog",
     tableOverrides: {
-      items: { columns: TABLES.items.columns, rows: items.map(({ row }) => row) },
+      items: { columns: TABLES.items.columns, rows: [...items, ...hcpcs].map(({ row }) => row) },
       item_codes: {
         columns: TABLES.item_codes.columns,
         rows: [
+          ...hcpcs.map(({ id, code }) => itemCode(id, "HCPCS", code)),
           ...items.map(({ id, code }) => itemCode(id, "NDC", code)),
           itemCode("different-signature", "CPT", CROSS_CODE),
           itemCode("package", "NDC", PACKAGE_DRUG),
@@ -199,6 +209,39 @@ function compareDrug(code: string, option: BillingOption | undefined, relaxSigna
 }
 
 describe("drug billing catalog", () => {
+  it.each(["J0001", "J0002"])(
+    "keeps unreported %s billing when only one signature group reports units",
+    async (code) => {
+      const {
+        procedures: [proc],
+      } = await runCatalogQuery(db, snapshot, { q: code, code_type: "HCPCS", limit: 1 });
+      expect(proc?.billing_code).toBe(code);
+      const strict = proc?.available_drug_billing;
+      const relaxed = proc?.available_relaxed_drug_billing;
+      expect(strict).toHaveLength(1);
+      expect(relaxed).toHaveLength(1);
+      for (const [exact, option] of [
+        [true, strict?.[0]],
+        [false, relaxed?.[0]],
+      ] as const) {
+        const reported = exact === (code === "J0001");
+        expect(option).toMatchObject({
+          drug_unit: reported ? "10" : null,
+          drug_type: reported ? "ML" : null,
+        });
+        const query = CompareQuerySchema.parse({
+          ...CPT_00100_QUERY,
+          code_type: "HCPCS",
+          billing_code: code,
+          ...option,
+          tier: "relaxed",
+          relaxed_dimensions: ["code_set_signature"],
+        });
+        expect((await runComparison(db, snapshot, query, [], [])).price_cohort_n).toBe(1);
+      }
+    },
+  );
+
   it("removes high-cardinality unmapped contexts and keeps mapped and cash choices", async () => {
     const { catalog, procedure } = await catalogFor(DRUG);
     const options = procedure.available_drug_billing;
