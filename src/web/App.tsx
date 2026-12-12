@@ -29,8 +29,8 @@ import {
   insuranceModeFor,
   isReadyToCompare,
   type Procedure,
-  paramsForProcedure,
   pickInitialProcedure,
+  revalidateSearchParams,
   type SearchParams,
   syncParamsForDrugBilling,
   syncParamsForProcedure,
@@ -444,7 +444,13 @@ export function App() {
       listedProc ??
       revalidation.data?.data.procedures.find((p) => sameProcedure(p, previousSelection.procedure));
     const currentParams =
-      currentProc && paramsForProcedure(currentProc, catalog, previousSelection.params);
+      currentProc &&
+      revalidateSearchParams(
+        previousSelection.params,
+        previousSelection.procedure,
+        currentProc,
+        catalog,
+      );
     setSelection(
       currentProc && currentParams
         ? { snapshotId: catalog.snapshot_id, procedure: currentProc, params: currentParams }

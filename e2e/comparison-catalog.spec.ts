@@ -56,15 +56,35 @@ const apiAt = (baseURL: string | undefined) => {
   return (url: URL) => url.origin === origin && url.pathname.startsWith("/api/");
 };
 
-for (const outcome of ["procedure removed", "pair removed", "newly ambiguous"] as const) {
+async function refreshFromExpiredSource(page: Page, hospital: string) {
+  await rated(page)
+    .getByRole("radio", { name: new RegExp(hospital) })
+    .locator("..")
+    .getByRole("button", { name: /View source/ })
+    .click();
+  const source = page.getByRole("region", { name: "Price source", exact: true });
+  await expect(source.getByRole("alert")).toContainText("Data snapshot updated");
+  await source.getByRole("button", { name: "Refresh" }).click();
+  await expect(source).toHaveCount(0);
+}
+
+for (const outcome of [
+  "procedure removed",
+  "pair removed",
+  "newly ambiguous",
+  "retained",
+] as const) {
   apiTest(
-    `refreshes the search when the new snapshot leaves the selection ${outcome}`,
+    `revalidates the selection after snapshot refresh (${outcome})`,
     async ({ page, baseURL, buildSnapshot }) => {
       const first = "synthetic-comparison-original";
       const next = "synthetic-comparison-refreshed";
       let app = await buildSnapshot(first, {
         tableOverrides: {
-          rates: { ...TABLES.rates, rows: fixtureRates.filter((r) => r[1] !== "I9") },
+          rates: {
+            ...TABLES.rates,
+            rows: fixtureRates.filter((r) => outcome === "retained" || r[1] !== "I9"),
+          },
         },
       });
       const updated = await buildSnapshot(next, {
@@ -75,6 +95,7 @@ for (const outcome of ["procedure removed", "pair removed", "newly ambiguous"] a
               (r) =>
                 !ndcRate(r) ||
                 outcome === "newly ambiguous" ||
+                outcome === "retained" ||
                 (outcome === "pair removed" && r[1] === "I9"),
             ),
           },
@@ -115,6 +136,7 @@ for (const outcome of ["procedure removed", "pair removed", "newly ambiguous"] a
       await page.goto("/");
       await expect(summary(page)).toContainText("Median $1,100.00");
       await procedure(page).selectOption(`NDC|${ndc}`);
+      if (outcome === "retained") await billing(page).selectOption({ label: "1 ML" });
       await expect(billing(page).locator("option:checked")).toHaveText("1 ML");
       const summitRow = rated(page).getByRole("radio", { name: new RegExp(summit) });
       await summitRow.click();
@@ -122,14 +144,7 @@ for (const outcome of ["procedure removed", "pair removed", "newly ambiguous"] a
       await expect(rated(page).getByText("$50.00", { exact: true })).toBeVisible();
       app = updated;
       const beforeRefresh = comparisons.length;
-      await summitRow
-        .locator("..")
-        .getByRole("button", { name: /View source/ })
-        .click();
-      const source = page.getByRole("region", { name: "Price source", exact: true });
-      await expect(source.getByRole("alert")).toContainText("Data snapshot updated");
-      await source.getByRole("button", { name: "Refresh" }).click();
-      await expect(source).toHaveCount(0);
+      await refreshFromExpiredSource(page, summit);
 
       if (outcome === "procedure removed") {
         await expect(procedure(page)).toHaveValue("CPT|00100");
@@ -149,14 +164,102 @@ for (const outcome of ["procedure removed", "pair removed", "newly ambiguous"] a
           ]);
           await billing(page).selectOption({ label: "10 ML" });
         }
-        await expect(billing(page).locator("option:checked")).toHaveText("10 ML");
-        await expect(rated(page).getByText("$45.00", { exact: true })).toBeVisible();
+        const retained = outcome === "retained";
+        await expect(billing(page).locator("option:checked")).toHaveText(
+          retained ? "1 ML" : "10 ML",
+        );
         await expect(
-          rated(page).getByRole("radio", { name: new RegExp(harbor), checked: false }),
+          rated(page).getByText(retained ? "$50.00" : "$45.00", { exact: true }),
         ).toBeVisible();
-        expect(comparisons.at(-1)?.get("drug_unit")).toBe("10");
+        await expect(
+          rated(page).getByRole("radio", {
+            name: new RegExp(retained ? summit : harbor),
+            checked: false,
+          }),
+        ).toBeVisible();
+        expect(comparisons.at(-1)?.get("drug_unit")).toBe(retained ? "1" : "10");
       }
       expect(comparisons.slice(beforeRefresh).map((q) => q.get("snapshot_id"))).toEqual([next]);
+    },
+  );
+}
+
+for (const nullAvailable of [true, false]) {
+  apiTest(
+    `refreshes an explicit unspecified methodology when the option is ${nullAvailable ? "still available" : "removed"}`,
+    async ({ page, baseURL, buildSnapshot }) => {
+      const rates = [
+        ...fixtureRates.map((row) =>
+          row[1] === "I9" ? row.map((value, index) => (index === 4 ? null : value)) : row,
+        ),
+        // Keep an unspecified methodology on the procedure for cash prices in both snapshots.
+        [
+          "R15",
+          "I8",
+          "facility",
+          "discounted_cash",
+          null,
+          null,
+          "self_pay",
+          "self_pay",
+          "35.00",
+          null,
+          null,
+          false,
+        ],
+      ];
+      let app = await buildSnapshot("synthetic-methodology-original", {
+        tableOverrides: { rates: { ...TABLES.rates, rows: rates } },
+      });
+      const updated = await buildSnapshot("synthetic-methodology-updated", {
+        tableOverrides: {
+          rates: {
+            ...TABLES.rates,
+            rows: nullAvailable ? rates : rates.filter((row) => row[1] !== "I9"),
+          },
+        },
+      });
+      const comparisons: URLSearchParams[] = [];
+      await page.route(apiAt(baseURL), async (route) => {
+        const request = route.request();
+        const url = new URL(request.url());
+        if (url.pathname === "/api/compare") comparisons.push(url.searchParams);
+        const response = await app.request(url.href, {
+          method: request.method(),
+          body: request.postData(),
+        });
+        await route.fulfill({
+          status: response.status,
+          headers: Object.fromEntries(response.headers),
+          body: await response.text(),
+        });
+      });
+
+      const methodology = page.getByRole("combobox", { name: "Rate methodology" });
+      await page.goto("/");
+      await expect(summary(page)).toContainText("Median $1,100.00");
+      await procedure(page).selectOption(`NDC|${ndc}`);
+      await expect(methodology.getByRole("option")).toHaveText(["Not specified", "Fee Schedule"]);
+      await expect(methodology).toHaveValue("fee_schedule");
+      await expect(rated(page).getByRole("radio", { name: new RegExp(summit) })).toBeVisible();
+      await methodology.selectOption({ label: "Not specified" });
+      await expect(rated(page).getByRole("radio", { name: new RegExp(harbor) })).toBeVisible();
+
+      app = updated;
+      await refreshFromExpiredSource(page, harbor);
+      await expect(methodology).toHaveValue(nullAvailable ? "" : "fee_schedule");
+      await expect(billing(page).locator("option:checked")).toHaveText(
+        nullAvailable ? "10 ML" : "1 ML",
+      );
+      await expect(
+        rated(page).getByRole("radio", { name: new RegExp(nullAvailable ? harbor : summit) }),
+      ).toBeVisible();
+      expect(Object.fromEntries(comparisons.at(-1) ?? [])).toMatchObject({
+        snapshot_id: "synthetic-methodology-updated",
+        methodology: nullAvailable ? "" : "fee_schedule",
+        drug_unit: nullAvailable ? "10" : "1",
+        drug_type: "ML",
+      });
     },
   );
 }
@@ -180,6 +283,16 @@ apiTest(
               "1",
               "UN",
             ],
+            [
+              "I11",
+              "M4",
+              "Synthetic injectable drug X with an additional code",
+              "outpatient",
+              false,
+              `CPT:99999|NDC:${ndc}`,
+              "2",
+              "GR",
+            ],
           ],
         },
         item_codes: {
@@ -187,6 +300,8 @@ apiTest(
           rows: [
             ...TABLES.item_codes.rows,
             ["I10", "NDC", ndc, "NDC", null, "public_hospital_mrf_code_only"],
+            ["I11", "NDC", ndc, "NDC", null, "public_hospital_mrf_code_only"],
+            ["I11", "CPT", "99999", "CPT", null, "public_hospital_mrf_code_only"],
           ],
         },
         rates: {
@@ -207,6 +322,20 @@ apiTest(
               "synthetic_payer_a",
               "commercial",
               "40.00",
+              null,
+              null,
+              false,
+            ],
+            [
+              "R16",
+              "I11",
+              "facility",
+              "negotiated_dollar",
+              "fee_schedule",
+              "JW",
+              "synthetic_payer_a",
+              "commercial",
+              "30.00",
               null,
               null,
               false,
@@ -305,5 +434,20 @@ apiTest(
     await expect(summary(page)).toContainText("Strict comparability");
     await expect(rated(page).getByRole("radio", { name: new RegExp(summit) })).toBeVisible();
     await expect(rated(page).getByRole("radio", { name: new RegExp(harbor) })).toHaveCount(0);
+
+    await page.getByRole("checkbox", { name: /Allow relaxed comparability/ }).check();
+    await page.getByRole("checkbox", { name: "Code bundle", exact: true }).check();
+    await expect(drug.getByRole("option")).toHaveText([
+      "Choose a billing unit and type",
+      "1 ML",
+      "2 GR",
+    ]);
+    await drug.selectOption({ label: "2 GR" });
+    await expect(summary(page)).toContainText("Relaxed: Code bundle");
+    await expect(rated(page).getByText("$30.00", { exact: true })).toBeVisible();
+    expect(comparisons.at(-1)?.getAll("relaxed_dimensions")).toEqual([
+      "methodology",
+      "code_set_signature",
+    ]);
   },
 );
