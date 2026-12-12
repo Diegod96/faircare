@@ -1,13 +1,12 @@
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useCallback, useState } from "react";
 import type { ComparisonResult, HospitalResult, QualityMeasure } from "../../shared/schemas.js";
 import { COMPARABILITY_POLICY_V1 } from "../../shared/schemas.js";
 import { formatDirection, formatQualityScore, formatUsd, formatUsdCompact } from "../format.js";
 
 export const hospitalKey = (h: Pick<HospitalResult, "mrf_id" | "ccn">) => `${h.mrf_id}:${h.ccn}`;
 
-const W = 640;
-const H = 360;
-const M = { l: 56, r: 24, t: 40, b: 46 };
+const M = { l: 56, r: 28, t: 22, b: 28 };
+const PRICE_TICK_SPACING = 54;
 
 type Rated = HospitalResult & { quality: QualityMeasure & { score_numeric: number } };
 type Scale = "linear" | "log";
@@ -213,6 +212,18 @@ export function ParetoChart(props: {
   onSelect: (key: string) => void;
 }) {
   const { comparison: c, selectedKey, onSelect } = props;
+  // Reflow the plot at its container width so SVG text and hit targets stay legible.
+  const [W, setWidth] = useState(640);
+  const H = Math.min(360, Math.max(240, Math.round(W * 0.8)));
+  const observeWidth = useCallback((figure: HTMLElement | null) => {
+    if (!figure) return;
+    const observer = new ResizeObserver(([entry]) => {
+      const width = Math.floor(entry?.contentRect.width ?? 0);
+      if (width > 0) setWidth(Math.max(220, Math.min(640, width)));
+    });
+    observer.observe(figure);
+    return () => observer.disconnect();
+  }, []);
   const [showGuide, setShowGuide] = useState(true);
   const [showLabels, setShowLabels] = useState(true);
   const [showRanges, setShowRanges] = useState(true);
@@ -264,12 +275,16 @@ export function ParetoChart(props: {
   if (scale === "log") {
     const [lx0, lx1] = pad(Math.log10(minX), Math.log10(maxX));
     x = (v) => M.l + ((Math.log10(v) - lx0) / (lx1 - lx0)) * plotW;
-    xTicks = logTicks(lx0, lx1);
+    xTicks = [];
+    for (const value of logTicks(lx0, lx1)) {
+      const last = xTicks.at(-1);
+      if (last === undefined || x(value) - x(last) >= PRICE_TICK_SPACING) xTicks.push(value);
+    }
   } else {
     const [x0Raw, x1] = pad(minX, maxX);
     const x0 = minX >= 0 ? Math.max(0, x0Raw) : x0Raw;
     x = (v) => M.l + ((v - x0) / (x1 - x0)) * plotW;
-    xTicks = ticks(x0, x1);
+    xTicks = ticks(x0, x1, Math.min(4, Math.floor(plotW / PRICE_TICK_SPACING)));
   }
   const minY = Math.min(...ys);
   const [y0Raw, y1] = pad(minY, Math.max(...ys));
@@ -395,7 +410,6 @@ export function ParetoChart(props: {
     return [{ p, x: free.x, y: free.y, anchor: free.anchor, opacity: dim ? 0.6 : 1 }];
   });
 
-  const measureLabel = clip(q0.measure_label, 56);
   const captionParts = [
     canGuide && showGuide
       ? "Dashed line joins the price–quality frontier: no other hospital is both cheaper and better rated."
@@ -404,7 +418,7 @@ export function ParetoChart(props: {
   ].filter((part): part is string => part !== null);
 
   return (
-    <figure className="space-y-3">
+    <figure ref={observeWidth} className="space-y-3">
       {!distinguishable && (
         <p
           role="note"
@@ -451,14 +465,11 @@ export function ParetoChart(props: {
           ))}
         </div>
       </div>
-      <svg viewBox={`0 0 ${W} ${H}`} className="h-auto w-full text-slate-500 dark:text-slate-400">
+      <p className="text-xs text-slate-600 dark:text-slate-300">
+        <strong>↑ Better · {q0.measure_label}</strong> ({formatDirection(q0)})
+      </p>
+      <svg viewBox={`0 0 ${W} ${H}`} className="h-auto w-full text-slate-600 dark:text-slate-300">
         <title>{`Price versus ${q0.measure_label} for ${rated.length} rated hospitals`}</title>
-        <text x={8} y={18} className="text-xs">
-          <tspan className="fill-slate-800 font-semibold dark:fill-slate-100">
-            {`↑ Better · ${measureLabel}`}
-          </tspan>
-          <tspan className="fill-current">{` (${formatDirection(q0)})`}</tspan>
-        </text>
         {yAxisTicks(y0, y1, q0.score_unit).map((t) => (
           <g key={`y${t}`}>
             <line
@@ -501,14 +512,6 @@ export function ParetoChart(props: {
             </text>
           </g>
         ))}
-        <text
-          x={(M.l + W - M.r) / 2}
-          y={H - 8}
-          textAnchor="middle"
-          className="fill-current text-xs"
-        >
-          {`← Lower price is better · Published price (USD${scale === "log" ? ", log scale" : ""})`}
-        </text>
         {showRanges &&
           staticOrdered.map(({ h, key, color, whisker, cx, cy }) => {
             const { lower_estimate: lo, higher_estimate: hi } = h.quality;
@@ -644,6 +647,9 @@ export function ParetoChart(props: {
           </text>
         ))}
       </svg>
+      <p className="text-center text-xs text-slate-600 dark:text-slate-300">
+        {`← Lower price is better · Published price (USD${scale === "log" ? ", log scale" : ""})`}
+      </p>
       <ul className="flex flex-wrap gap-2" aria-label="Hospitals in chart">
         {points.map((p) => {
           const selected = p.key === selectedKey;

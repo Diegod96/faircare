@@ -170,11 +170,12 @@ export function formatDrugBilling(
   return `${unit} ${type}`;
 }
 
-export function compareContextLabel(p: CompareParams): string {
+export function compareContextLabel(p: CompareParams, includeCoverage = true): string {
   return [
     `${p.code_type} ${p.billing_code}`,
-    formatPayer(p.payer_canonical, p.line_of_business),
-    formatAmountBasis(p.amount_basis),
+    ...(includeCoverage
+      ? [formatPayer(p.payer_canonical, p.line_of_business), formatAmountBasis(p.amount_basis)]
+      : []),
     formatSetting(p.setting),
     formatBillingClass(p.billing_class),
     ...(p.modifiers !== null && !p.relaxed_dimensions.includes("modifiers")

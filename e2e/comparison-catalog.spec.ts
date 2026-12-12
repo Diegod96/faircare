@@ -239,6 +239,7 @@ for (const nullAvailable of [true, false]) {
       await page.goto("/");
       await expect(summary(page)).toContainText("Median $1,100.00");
       await procedure(page).selectOption(`NDC|${ndc}`);
+      await page.getByText("Billing and quality filters").click();
       await expect(methodology.getByRole("option")).toHaveText(["Not specified", "Fee Schedule"]);
       await expect(methodology).toHaveValue("fee_schedule");
       await expect(rated(page).getByRole("radio", { name: new RegExp(summit) })).toBeVisible();
@@ -247,6 +248,7 @@ for (const nullAvailable of [true, false]) {
 
       app = updated;
       await refreshFromExpiredSource(page, harbor);
+      await page.getByText("Billing and quality filters").click();
       await expect(methodology).toHaveValue(nullAvailable ? "" : "fee_schedule");
       await expect(billing(page).locator("option:checked")).toHaveText(
         nullAvailable ? "10 ML" : "1 ML",
