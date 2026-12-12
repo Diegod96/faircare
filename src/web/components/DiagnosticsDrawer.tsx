@@ -46,7 +46,9 @@ export function DiagnosticsDrawer({
         <dd>{ms(timings.compareMs)}</dd>
         <dt>ai</dt>
         <dd>
-          {ai?.enabled ? `${ai.provider}:${ai.model}${ai.is_local ? " (local)" : ""}` : "off"}
+          {ai?.enabled
+            ? `${ai.provider}:${ai.model}${ai.is_local ? " (local endpoint)" : ""}`
+            : "off"}
         </dd>
         <dt>coverage_mode</dt>
         <dd>{coverageMode ?? "—"}</dd>
