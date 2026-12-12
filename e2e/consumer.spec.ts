@@ -1,38 +1,8 @@
-import { expect, test as playwright } from "@playwright/test";
+import { expect, test } from "./fixtures/faircare";
 
 const riverside = "Synthetic Riverside Medical Center";
 const summit = "Synthetic Summit Regional Hospital";
 const harbor = "Synthetic Harbor Medical Center";
-
-const test = playwright.extend({
-  page: async ({ page, context, baseURL }, use) => {
-    const origin = new URL(baseURL ?? "").origin;
-    const external: string[] = [];
-    const errors: string[] = [];
-    await context.route("**/*", async (route) => {
-      const url = route.request().url();
-      if (new URL(url).origin === origin) await route.continue();
-      else {
-        external.push(url);
-        await route.abort("blockedbyclient");
-      }
-    });
-    page.on("pageerror", (error) => errors.push(error.message));
-
-    const health = page.waitForResponse(`${origin}/api/health`);
-    await page.goto("/");
-    expect(await (await health).json()).toMatchObject({
-      snapshot_id: "synthetic-worked-v1",
-      is_synthetic_demo: true,
-      ai: { enabled: false },
-    });
-    await expect(page.getByRole("note").filter({ hasText: "Synthetic Demo Data" })).toBeVisible();
-    await use(page);
-
-    expect(external, "unexpected non-local browser requests (blocked)").toEqual([]);
-    expect(errors, "uncaught browser exceptions").toEqual([]);
-  },
-});
 
 test("searches by description and billing code and compares the selected procedure", async ({
   page,
@@ -224,6 +194,7 @@ test("compares each NDC billing unit strictly and resets it when insurance or pr
 
 test("compares the same drug quantity by type and clears billing on a direct procedure switch", async ({
   page,
+  fetchFixtureJson,
 }) => {
   const ndc = "00002-0800-01";
   const catalogUrl = new URL("/api/catalog", page.url()).href;
@@ -237,8 +208,9 @@ test("compares the same drug quantity by type and clears billing on a direct pro
   await page.route(
     (url) => `${url.origin}${url.pathname}` === catalogUrl,
     async (route) => {
-      const response = await route.fetch({ maxRedirects: 0 });
-      const catalog: import("../src/shared/schemas.js").CatalogResult = await response.json();
+      const catalog = await fetchFixtureJson<import("../src/shared/schemas.js").CatalogResult>(
+        route.request().url(),
+      );
       const drug = catalog.procedures.find((p) => p.code_type === "NDC" && p.billing_code === ndc);
       if (!drug) throw new Error(`Missing synthetic NDC ${ndc}`);
       drug.available_drug_billing = drug.available_drug_billing.map((pair) =>
@@ -246,7 +218,7 @@ test("compares the same drug quantity by type and clears billing on a direct pro
           ? { ...pair, drug_unit: "1", drug_type: "UN" }
           : pair,
       );
-      await route.fulfill({ response, json: catalog });
+      await route.fulfill({ json: catalog });
     },
   );
   await page.route(
@@ -260,7 +232,7 @@ test("compares the same drug quantity by type and clears billing on a direct pro
       const url = new URL(route.request().url());
       url.searchParams.set("drug_unit", "10");
       url.searchParams.set("drug_type", "ML");
-      await route.fulfill({ response: await route.fetch({ url: url.href, maxRedirects: 0 }) });
+      await route.fulfill({ json: await fetchFixtureJson(url.href) });
     },
   );
 
