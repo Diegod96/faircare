@@ -123,7 +123,7 @@ The desktop CPT 70450 comparison for Aetna Commercial showed 14 hospitals and a 
 ## Integration and release
 
 - [x] Review each feature diff and test evidence. Resolve overlaps and merge passing PRs into `develop`.
-- [x] Verify the combined code. The combined application in [PR #49](https://github.com/Diegod96/faircare/pull/49) passed lint, both TypeScript checks, 509 offline tests, a production build and 62 browser checks in desktop Chromium and Pixel 7 emulation. Vite reported a MapLibre bundle size warning.
+- [x] Verify the combined code. The combined application in [PR #49](https://github.com/Diegod96/faircare/pull/49) passed lint, both TypeScript checks, 509 offline tests, a production build and 64 browser checks in desktop Chromium and Pixel 7 emulation. Vite reported a MapLibre bundle size warning.
 - [x] Confirm the final coverage, cohort, aid and UI checks against the same refreshed snapshot.
 - [x] Document actual coverage and outstanding limitations. Keep public hosting, production scheduling and promotion to `main` separate from feature merges.
 

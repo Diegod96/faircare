@@ -283,6 +283,7 @@ export function SearchControls(props: {
   onCms70Only: (v: boolean) => void;
   procedures: Procedure[];
   searching: boolean;
+  searchPaused?: boolean;
   searchFailed?: boolean;
   onViewResults?: () => void;
   catalog: CatalogResult;
@@ -332,6 +333,18 @@ export function SearchControls(props: {
       onChange(syncParamsForDrugBilling({ ...p, relaxed_dimensions: dims }, proc));
     }
   };
+
+  function searchMessage() {
+    if (props.searchPaused)
+      return "Search paused. Your search will resume when you’re back online.";
+    if (props.searching) return "Searching procedures…";
+    if (props.procedures.length === 0) {
+      return "No procedures match your search. Your selection hasn’t changed.";
+    }
+    return props.procedures.length > 3
+      ? "Choose a match to update prices. See more in the Procedure menu."
+      : "Choose a match to update prices.";
+  }
 
   const searchRef = useRef<HTMLInputElement>(null);
   const procedureRef = useRef<HTMLSelectElement>(null);
@@ -387,13 +400,7 @@ export function SearchControls(props: {
           {filtered && !props.searchFailed && (
             <div className="space-y-1 text-sm">
               <p role="status" className="text-slate-600 dark:text-slate-300">
-                {props.searching
-                  ? "Searching procedures…"
-                  : props.procedures.length === 0
-                    ? "No procedures match your search. Your selection hasn’t changed."
-                    : props.procedures.length > 3
-                      ? "Choose a match to update prices. See more in the Procedure menu."
-                      : "Choose a match to update prices."}
+                {searchMessage()}
               </p>
               {!props.searching &&
                 props.procedures.slice(0, 3).map((match) => (

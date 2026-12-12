@@ -513,7 +513,6 @@ export function App() {
         ? ({ signal }) =>
             fetchCatalog({ q: search, cms70_only: cms70Only, snapshot_id: snapshotId }, signal)
         : skipToken,
-    placeholderData: keepPreviousData,
   });
   const previousSelection = catalog && selection?.snapshotId !== snapshotId ? selection : null;
   const previousProc = previousSelection?.procedure;
@@ -677,7 +676,8 @@ export function App() {
                   ? results.data.data.procedures
                   : []
             }
-            searching={searchInput.trim() !== search || results.isFetching}
+            searching={searchInput.trim() !== search || results.fetchStatus !== "idle"}
+            searchPaused={results.isPaused && searchInput.trim() === search}
             searchFailed={results.isError && searchInput.trim() === search}
             onViewResults={canAct ? () => jumpTo("results-heading") : undefined}
             catalog={catalog}

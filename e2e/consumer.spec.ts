@@ -528,3 +528,34 @@ test("shows complete procedure and quality labels with keyboard access to option
   await expect(procedure).toBeFocused();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 });
+
+test("hides previous matches while offline and resumes the current search on reconnect", async ({
+  page,
+  context,
+}) => {
+  const search = page.getByRole("searchbox");
+  const procedure = page.getByRole("combobox", { name: "Procedure", exact: true });
+  const summary = page.getByRole("list", { name: "Comparison summary" });
+  const oldMatch = page.getByRole("button", { name: /inpatient stay group.*MS-DRG 001/i });
+  await expect(summary).toContainText("Median $1,100.00");
+  await search.fill("inpatient stay group");
+  await expect(oldMatch).toBeVisible();
+  await context.setOffline(true);
+  try {
+    await expect.poll(() => page.evaluate(() => navigator.onLine)).toBe(false);
+    await search.fill("zzzzzzzz");
+    await expect(page.getByRole("status").filter({ hasText: "Search paused" })).toBeVisible();
+    await expect(oldMatch).toHaveCount(0);
+    await expect(procedure.locator("option[value='MS-DRG|001']")).toHaveCount(0);
+    await expect(procedure).toBeDisabled();
+    await expect(procedure).toHaveValue("CPT|00100");
+    await expect(summary).toContainText("Median $1,100.00");
+  } finally {
+    await context.setOffline(false);
+  }
+  await expect(page.getByRole("status").filter({ hasText: "No procedures match" })).toBeVisible();
+  await expect(procedure).toBeEnabled();
+  await expect(procedure).toHaveValue("CPT|00100");
+  await expect(oldMatch).toHaveCount(0);
+  await expect(summary).toContainText("Median $1,100.00");
+});
