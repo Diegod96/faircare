@@ -28,6 +28,7 @@ COPY --from=build /app/data/demo ./data/demo
 RUN install -d -o node -g node .tmp
 USER node
 EXPOSE 8787
+# The server binds its port after checking every Parquet file at startup.
 HEALTHCHECK --interval=10s --timeout=3s --start-period=10s --retries=3 \
   CMD ["node", "--input-type=module", "-e", "const response = await fetch('http://127.0.0.1:' + process.env.PORT + '/api/health'); if (!response.ok || (await response.json()).ok !== true) process.exit(1)"]
 CMD ["node", "dist/server/server/index.js"]

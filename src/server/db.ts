@@ -1,4 +1,5 @@
 import { type DuckDBConnection, DuckDBInstance } from "@duckdb/node-api";
+import type { Snapshot } from "./manifest.js";
 
 export function createDb(): Promise<DuckDBInstance> {
   return DuckDBInstance.create(":memory:", {
@@ -17,6 +18,27 @@ export async function withConnection<T>(
   } finally {
     conn.closeSync();
   }
+}
+
+/** Open every Parquet file and materialize up to one row before accepting requests. */
+export async function validateSnapshotParquet(
+  db: DuckDBInstance,
+  snapshot: Snapshot,
+): Promise<void> {
+  await withConnection(db, async (conn) => {
+    for (const [table, file] of Object.entries(snapshot.files)) {
+      try {
+        await conn.runAndReadAll(`SELECT * FROM read_parquet(${sqlString(file)}) LIMIT 1`);
+      } catch (cause) {
+        throw new Error(
+          `Cannot read ${table} Parquet for snapshot "${snapshot.snapshot_id}": ${file}`,
+          {
+            cause,
+          },
+        );
+      }
+    }
+  });
 }
 
 /** BIGINT -> number, throwing instead of silently losing precision. */

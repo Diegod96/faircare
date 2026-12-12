@@ -7,7 +7,7 @@ import {
   loadHospitalsConfig,
   loadShoppableCms70Config,
 } from "./app.js";
-import { createDb } from "./db.js";
+import { createDb, validateSnapshotParquet } from "./db.js";
 import { loadManifest } from "./manifest.js";
 
 // Paths are relative to the repo root (where `pnpm dev` / `pnpm start` run).
@@ -16,9 +16,18 @@ const port = Number(process.env.PORT ?? 8787);
 const hospitalsFile = "config/hospitals.phl.json";
 const cms70File = "config/shoppable-cms70.json";
 
+const snapshot = loadManifest(dataDir);
+const db = await createDb();
+try {
+  await validateSnapshotParquet(db, snapshot);
+} catch (error) {
+  db.closeSync();
+  throw error;
+}
+
 const app = createApp({
-  db: await createDb(),
-  snapshot: loadManifest(dataDir),
+  db,
+  snapshot,
   financialAid: loadFinancialAidConfig("config/financial-aid-verified.json"),
   staticRoot: existsSync("dist/web") ? "dist/web" : undefined,
   hospitals: existsSync(hospitalsFile) ? loadHospitalsConfig(hospitalsFile) : undefined,
