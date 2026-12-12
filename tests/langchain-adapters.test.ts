@@ -4,7 +4,8 @@ import http from "node:http";
 import net from "node:net";
 import { ChatAnthropic } from "@langchain/anthropic";
 import { ChatOpenAI } from "@langchain/openai";
-import { describe, expect, it, vi } from "vitest";
+import { assert, describe, expect, it, vi } from "vitest";
+import { defaultChatModelFactory, readAiConfig } from "../src/server/ai-config.js";
 import { createBriefSelectionSchema } from "../src/shared/schemas.js";
 
 const schema = createBriefSelectionSchema(
@@ -109,6 +110,14 @@ describe.each(providers)("$name adapter + createBriefSelectionSchema", ({ make, 
     await expect(invoke(fetch)).rejects.toMatchObject({ status });
     expect(fetch).toHaveBeenCalledOnce();
   });
+});
+
+it("constructs a tagged local Ollama model through the real factory offline", async () => {
+  const config = readAiConfig({ FAIRCARE_AI_MODEL: "ollama:faircare-test:offline" });
+  assert(config.enabled);
+  const model = await defaultChatModelFactory(config);
+  const runnable = model.withStructuredOutput(schema, { name: "brief_selection" });
+  expect(runnable.invoke).toBeTypeOf("function");
 });
 
 describe("offline guard", () => {
