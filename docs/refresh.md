@@ -6,11 +6,23 @@ Run from the FairCare checkout with Node and the pinned pnpm dependencies instal
 pnpm exec tsx src/cli/refresh.ts --data-dir data/raw/phl
 ```
 
-The runner uses strict price ingest for the full configured hospital list and evaluates the default CMS-70 thresholds. It runs price ingest with CMS and PECOS enabled, then runs financial-assistance policy enrichment. Both commands publish only inside `data/raw/phl/.refresh-stage` until validation completes. The refresh requires price coverage for each configured hospital in its configured health system. It compares prices, numeric CMS quality, allowed policy links and verified policies against the live manifest outside staging. Policy coverage uses the same rules as the API, including MRF-declared links and exact PDF hash and page matches against the current reviewed configuration. A policy change that loses a verified match needs updated reviewed entries or a deliberate coverage decision before activation. Individual PECOS mapping fallbacks are reported.
+The runner uses strict price ingest for the full configured hospital list and evaluates the default CMS-70 thresholds. It runs price ingest with CMS and PECOS enabled, then runs financial-assistance policy enrichment. Both commands publish only inside `data/raw/phl/.refresh-stage` until validation completes. The refresh requires price coverage for each configured hospital in its configured health system. It compares prices, numeric CMS quality, allowed policy links and verified policies against the live manifest outside staging. Individual PECOS mapping fallbacks are reported.
 
-A policy is required when the API exposes one in the active snapshot or the hospital has a reviewed entry in the configuration. A required lookup failure, missing policy result, PECOS dataset failure, CMS-70 gate failure or coverage loss prevents activation. A failed lookup for an optional policy adds a warning with the hospital CCN to the refresh report. The price refresh can still activate after the other checks pass.
+A configured hospital's policy lookup is required when the API exposes a link in the active snapshot, the hospital has a reviewed entry in the current configuration, or its CCN is protected by the verification baseline. A required lookup failure, missing result for a configured hospital, PECOS dataset failure, CMS-70 gate failure or coverage loss prevents activation. A failed lookup for an optional policy adds a warning with the hospital CCN to the refresh report. The price refresh can still activate after the other checks pass.
 
-The policy step downloads public policies from the configured hosts and matches PDF hashes to the existing reviewed entries. It runs without OCR, an API key or an OCR cache. A policy with no earlier verified match can remain link-only. On activation, the promoted snapshot also includes the price ingest's `ingest-report.json` when available.
+## Verified policy coverage
+
+The policy step downloads public policies from the configured hosts and matches PDF hashes to the existing reviewed entries. It runs without OCR, an API key or an OCR cache. The refresh stages copies of the hospital and review configurations so every step uses the same inputs. Changes to either original file during the run prevent activation if the staged inputs no longer match. Retry using the updated files.
+
+Candidate policy coverage uses the API's exact CCN, PDF hash and page check and its host rules. It includes MRF-declared links and policies for CCNs outside the hospital inventory. Price, health system and CMS quality counts use the hospital inventory.
+
+The runner writes `verified-policy-baseline.json` inside each activated snapshot. The file contains the snapshot ID and verified CCNs. It travels with that snapshot through activation and rollback. The refresh uses it to detect lost coverage even after the review configuration changes. Excerpts still require an exact match against the review configuration loaded by the API. **When a review is revoked, restart the server promptly with the updated configuration, even if the refresh fails.** Until restart, a running server still uses its startup configuration.
+
+For an older snapshot without a baseline file, the refresh protects matches against the current review configuration and PDF pages the importer recorded solely from reviewed entries. An unmatched OCR draft provides insufficient evidence of past verification. If an older snapshot used OCR rows for verification, check the earlier review configuration before retiring a match. The first successful refresh records the verified CCNs for subsequent runs. The `policy_verification` section of the JSON report lists the baseline source, protected CCNs, candidate matches and any approved downgrades.
+
+If a protected CCN's new document has no verified match, review the replacement and update the review configuration. To deliberately publish an allowed policy link without an excerpt, pass `--allow-policy-downgrade <ccn>` for each CCN you approve on that run. Other CCNs and coverage checks still apply. Use the option on the manual run that needs the decision.
+
+On activation, the promoted snapshot also includes the price ingest's `ingest-report.json` when available.
 
 ## Optional local schedule
 
