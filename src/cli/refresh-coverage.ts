@@ -81,10 +81,13 @@ export async function readRefreshCoverage(
     );
     for (const { ccn, mrf_ids } of mappedCcns) addPolicyOnlyCcn(ccn, mrf_ids);
     const reviewOnlyCcns = new Set<string>();
+    const pdfPageCcns = new Set<string>();
     for (const raw of policyInputs.policies) {
       const { data: policy } = FinancialAidPolicySchema.safeParse(raw);
       if (!policy) continue;
       addPolicyOnlyCcn(policy.ccn, []);
+      if (policy.doc_type === "html_link") continue;
+      pdfPageCcns.add(policy.ccn);
       // The importer synthesizes this exact shape from review config when OCR supplied no page.
       if (
         policy.doc_type === "pdf" &&
@@ -124,6 +127,7 @@ export async function readRefreshCoverage(
       counts,
       mrf_source_dates: mrfDates,
       review_only_ccns: [...reviewOnlyCcns].sort(),
+      pdf_page_ccns: [...pdfPageCcns].sort(),
     };
   });
 }

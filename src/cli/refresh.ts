@@ -52,6 +52,7 @@ type RefreshOptions = {
   verifiedPath?: string;
   cms70Path?: string;
   allowPolicyDowngradeCcns?: readonly string[];
+  acceptUnknownPolicyHistoryCcns?: readonly string[];
   log?: (line: string) => void;
   now?: () => Date;
 };
@@ -169,8 +170,10 @@ export async function runRefresh(
     policy_verification: null as {
       baseline_source: "published" | "legacy" | "none";
       protected_ccns: string[];
+      unknown_legacy_ccns: string[];
       candidate_verified_ccns: string[];
       approved_downgrade_ccns: string[];
+      accepted_unknown_history_ccns: string[];
     } | null,
     error: null as string | null,
     warnings: [] as string[],
@@ -300,8 +303,13 @@ export async function runRefresh(
         baseline_source:
           publishedPolicyBaseline !== null ? "published" : active ? "legacy" : "none",
         protected_ccns: [...protectedPolicies].sort(),
+        unknown_legacy_ccns:
+          publishedPolicyBaseline === null
+            ? (previousCoverage?.pdf_page_ccns ?? []).filter((ccn) => !protectedPolicies.has(ccn))
+            : [],
         candidate_verified_ccns: [],
         approved_downgrade_ccns: [],
+        accepted_unknown_history_ccns: [],
       };
       report.policy_verification = policyVerification;
       const byCcn = new Map(report.policy.hospitals.map((hospital) => [hospital.ccn, hospital]));
@@ -351,6 +359,18 @@ export async function runRefresh(
           report.warnings.push(`Approved policy downgrade to link only for ${ccn}`);
         } else {
           gaps.push(`${ccn}: lost financial_aid_verified coverage from the active snapshot`);
+        }
+      }
+      const acceptedUnknownHistory = new Set(options.acceptUnknownPolicyHistoryCcns);
+      for (const ccn of policyVerification.unknown_legacy_ccns) {
+        if (candidateVerified.has(ccn)) continue;
+        if (acceptedUnknownHistory.has(ccn)) {
+          policyVerification.accepted_unknown_history_ccns.push(ccn);
+          report.warnings.push(`Accepted unknown legacy policy verification history for ${ccn}`);
+        } else {
+          gaps.push(
+            `${ccn}: legacy PDF page verification history is unknown; verify the replacement or use --accept-unknown-policy-history ${ccn}`,
+          );
         }
       }
       if (gaps.length) throw new Error(gaps.join("\n"));
@@ -421,6 +441,8 @@ const USAGE = `Usage: pnpm exec tsx src/cli/refresh.ts [options]
   --cms70 <path>      CMS-70 services (default config/shoppable-cms70.json)
   --allow-policy-downgrade <ccn>
                      allow a verified policy to become link only for this CCN (repeatable)
+  --accept-unknown-policy-history <ccn>
+                     allow baseline migration for a legacy PDF with unknown review history (repeatable)
   --status            show the manifest on disk and its age without fetching anything
   -h, --help          show this help
 Refresh exits 0 when activated, 1 on failure, and 2 when the refresh lock is held.`;
@@ -435,6 +457,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
         verified: { type: "string" },
         cms70: { type: "string" },
         "allow-policy-downgrade": { type: "string", multiple: true },
+        "accept-unknown-policy-history": { type: "string", multiple: true },
         status: { type: "boolean" },
         help: { type: "boolean", short: "h" },
       },
@@ -455,6 +478,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
         verifiedPath: values.verified,
         cms70Path: values.cms70,
         allowPolicyDowngradeCcns: values["allow-policy-downgrade"],
+        acceptUnknownPolicyHistoryCcns: values["accept-unknown-policy-history"],
       });
       console.log(JSON.stringify(result));
       process.exitCode = result.status === "activated" ? 0 : result.status === "locked" ? 2 : 1;

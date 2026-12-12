@@ -7,12 +7,22 @@ import { runCharityCareIngest } from "../src/cli/charity-care.js";
 import { runRefresh } from "../src/cli/refresh.js";
 import { readRefreshCoverage } from "../src/cli/refresh-coverage.js";
 import { evaluateCms70CohortGate } from "../src/cli/report-cohorts.js";
-import { createApp } from "../src/server/app.js";
+import { createApp, loadFinancialAidConfig, loadHospitalsConfig } from "../src/server/app.js";
 import { createDb } from "../src/server/db.js";
 import { loadManifest, publishManifest } from "../src/server/manifest.js";
 import { type HospitalEntryConfig, HospitalsConfigSchema } from "../src/shared/ingest-schemas.js";
-import { FinancialAidConfigSchema, ManifestSchema } from "../src/shared/schemas.js";
-import { buildWorkedFixture, TABLES } from "./fixtures/worked-comparison/build-fixture.js";
+import {
+  BriefResponseSchema,
+  ComparisonResultSchema,
+  FinancialAidConfigSchema,
+  ManifestSchema,
+  ProvenanceResultSchema,
+} from "../src/shared/schemas.js";
+import {
+  buildWorkedFixture,
+  CPT_00100_QUERY,
+  TABLES,
+} from "./fixtures/worked-comparison/build-fixture.js";
 
 type FixtureTables = NonNullable<Parameters<typeof buildWorkedFixture>[1]>["tableOverrides"];
 const NOW = new Date("2026-12-11T00:00:00Z");
@@ -23,6 +33,7 @@ const A = "%PDF-1.4\n% fixture A\n%%EOF\n";
 const B = "%PDF-1.4\n% fixture B\n%%EOF\n";
 const C = "%PDF-1.4\n% fixture C\n%%EOF\n";
 const hash = (pdf: string) => createHash("sha256").update(pdf).digest("hex");
+const excerpt = (pdf: string) => `Reviewed fixture for ${hash(pdf)}`;
 const policyUrl = (ccn: string) => `https://${HOST}/${ccn}.pdf`;
 const emptyPolicies = { ...TABLES.financial_aid_policies, rows: [] };
 
@@ -64,7 +75,7 @@ const reviewConfig = (ccn: string, pdf: string) =>
         ccn,
         pdf_sha256: hash(pdf),
         page_number: 1,
-        verified_excerpt: `Reviewed fixture for ${hash(pdf)}`,
+        verified_excerpt: excerpt(pdf),
         fpl_free_care_max_pct: 250,
         fpl_discount_max_pct: 400,
         verified_by: "Fixture reviewer",
@@ -133,18 +144,73 @@ function stagedSteps(pdf: string, overrides?: FixtureTables) {
         pecos: { status: "ok" as const, dataset_id: "fixture", hospitals: [] },
       };
     },
-    policies: (opts) =>
-      runCharityCareIngest({
-        ...opts,
-        fetchImpl: async () =>
-          new Response(pdf, { headers: { "content-type": "application/pdf" } }),
-      }),
+    policies: (opts, ...args) =>
+      runCharityCareIngest(
+        {
+          ...opts,
+          fetchImpl: async () =>
+            new Response(pdf, { headers: { "content-type": "application/pdf" } }),
+        },
+        ...args,
+      ),
     gate: async (...args) => ({
       ...(await evaluateCms70CohortGate(...args)),
       passed: true,
       failure_reasons: [],
     }),
   } satisfies Required<NonNullable<Parameters<typeof runRefresh>[1]>>;
+}
+
+const loadPolicyConfig = () => ({
+  financialAid: loadFinancialAidConfig(verifiedPath),
+  hospitals: loadHospitalsConfig(configPath),
+});
+
+function policyRequests(app: ReturnType<typeof createApp>, snapshotId: string) {
+  const params = new URLSearchParams(
+    Object.entries(CPT_00100_QUERY).flatMap(([key, value]) =>
+      typeof value === "string" ? [[key, value]] : [],
+    ),
+  );
+  params.set("snapshot_id", snapshotId);
+  return [
+    () => app.request(`/api/compare?${params}`),
+    () => app.request(`/api/provenance?ccn=${RIVERSIDE}&snapshot_id=${snapshotId}`),
+    () =>
+      app.request("/api/brief", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          snapshot_id: snapshotId,
+          comparison_params: CPT_00100_QUERY,
+          insurance_mode: "self_pay",
+        }),
+      }),
+  ] as const;
+}
+
+async function policyResponses(app: ReturnType<typeof createApp>, snapshotId: string) {
+  const [getCompare, getProvenance, getBrief] = policyRequests(app, snapshotId);
+  const [compare, provenance, brief] = await Promise.all([
+    getCompare(),
+    getProvenance(),
+    getBrief(),
+  ]);
+  for (const response of [compare, provenance, brief]) {
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+  }
+  return {
+    comparedPolicy: ComparisonResultSchema.parse(await compare.json()).hospitals.find(
+      ({ ccn }) => ccn === RIVERSIDE,
+    )?.financial_aid,
+    provenancePolicy: ProvenanceResultSchema.parse(await provenance.json()).financial_aid.find(
+      ({ ccn }) => ccn === RIVERSIDE,
+    )?.exposure,
+    briefPolicy: BriefResponseSchema.parse(await brief.json()).script_prompts.find(
+      ({ id }) => id === `script:self_pay:charity_care:${RIVERSIDE}`,
+    )?.policy_url,
+  };
 }
 
 beforeEach(() => {
@@ -156,6 +222,107 @@ beforeEach(() => {
 });
 
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+describe("policy configuration in a running API", () => {
+  it("reloads review and hospital rules across all policy responses after a failed refresh", async () => {
+    const initial = await runRefresh(options(), stagedSteps(A));
+    expect(initial.status).toBe("activated");
+    const db = await createDb();
+    try {
+      const app = createApp({ db, snapshot: loadManifest(dir), loadPolicyConfig, ai: { env: {} } });
+      const verified = await policyResponses(app, initial.run_id);
+      expect(verified).toMatchObject({
+        comparedPolicy: { status: "verified", verified_excerpt: excerpt(A) },
+        provenancePolicy: { status: "verified", verified_excerpt: excerpt(A) },
+        briefPolicy: policyUrl(RIVERSIDE),
+      });
+
+      writeReview(RIVERSIDE, B);
+      expect(await runRefresh(options(), stagedSteps(C))).toMatchObject({
+        status: "failed",
+        stage: "coverage",
+      });
+      expect(loadManifest(dir).snapshot_id).toBe(initial.run_id);
+      const linkOnly = { status: "unverified_draft", policy_url: policyUrl(RIVERSIDE) };
+      expect(await policyResponses(app, initial.run_id)).toEqual({
+        comparedPolicy: linkOnly,
+        provenancePolicy: linkOnly,
+        briefPolicy: policyUrl(RIVERSIDE),
+      });
+
+      writeFileSync(
+        configPath,
+        JSON.stringify({
+          ...hospitalConfig(RIVERSIDE),
+          hospitals: [{ ...hospital(RIVERSIDE), allowed_policy_hosts: ["replacement.example"] }],
+        }),
+      );
+      expect(await policyResponses(app, initial.run_id)).toEqual({
+        comparedPolicy: null,
+        provenancePolicy: null,
+        briefPolicy: undefined,
+      });
+
+      for (const breakConfig of [
+        () => writeFileSync(verifiedPath, "{"),
+        () => writeFileSync(configPath, JSON.stringify({ hospitals: [] })),
+        () => rmSync(configPath),
+      ]) {
+        breakConfig();
+        for (const request of policyRequests(app, initial.run_id)) {
+          const response = await request();
+          expect(response.status).toBe(503);
+          expect(response.headers.get("cache-control")).toBe("no-store");
+          expect(await response.json()).toEqual({
+            error: "Financial assistance policy configuration is unavailable.",
+          });
+        }
+        writeConfig(RIVERSIDE);
+        writeReview(RIVERSIDE, B);
+      }
+      expect(await policyResponses(app, initial.run_id)).toEqual({
+        comparedPolicy: linkOnly,
+        provenancePolicy: linkOnly,
+        briefPolicy: policyUrl(RIVERSIDE),
+      });
+    } finally {
+      db.closeSync();
+    }
+  });
+
+  it("discards a response when its review is revoked while the request runs", async () => {
+    const initial = await runRefresh(options(), stagedSteps(A));
+    expect(initial.status).toBe("activated");
+    const db = await createDb();
+    try {
+      let revokeOnLoad = true;
+      const app = createApp({
+        db,
+        snapshot: loadManifest(dir),
+        loadPolicyConfig: () => {
+          const config = loadPolicyConfig();
+          if (revokeOnLoad) {
+            revokeOnLoad = false;
+            queueMicrotask(() => writeReview(RIVERSIDE, B));
+          }
+          return config;
+        },
+      });
+      const [, provenance] = policyRequests(app, initial.run_id);
+      const response = await provenance();
+      expect(response.status).toBe(503);
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      expect(await response.json()).toEqual({
+        error: "Financial assistance policy configuration is unavailable.",
+      });
+      expect((await policyResponses(app, initial.run_id)).provenancePolicy?.status).toBe(
+        "unverified_draft",
+      );
+    } finally {
+      db.closeSync();
+    }
+  });
+});
 
 describe("refresh policy baseline", () => {
   it("keeps A's published baseline when review moves to B and the hospital serves C", async () => {
@@ -184,29 +351,6 @@ describe("refresh policy baseline", () => {
       error: `${RIVERSIDE}: lost financial_aid_verified coverage from the active snapshot`,
     });
     expect(manifestBytes()).toBe(previous);
-
-    // A restarted API evaluates the old snapshot against B's review and suppresses A's excerpt.
-    const db = await createDb();
-    try {
-      const app = createApp({
-        db,
-        snapshot: loadManifest(dir),
-        financialAid: reviewConfig(RIVERSIDE, B),
-        hospitals: hospitalConfig(RIVERSIDE),
-      });
-      const res = await app.request(
-        `/api/provenance?ccn=${RIVERSIDE}&snapshot_id=${initial.run_id}`,
-      );
-      expect(res.status).toBe(200);
-      expect((await res.json()).financial_aid).toEqual([
-        {
-          ccn: RIVERSIDE,
-          exposure: { status: "unverified_draft", policy_url: policyUrl(RIVERSIDE) },
-        },
-      ]);
-    } finally {
-      db.closeSync();
-    }
 
     const approved = await runRefresh(
       { ...options(), allowPolicyDowngradeCcns: [RIVERSIDE] },
@@ -240,10 +384,10 @@ describe("refresh policy baseline", () => {
       const steps = stagedSteps(A);
       const result = await runRefresh(options(), {
         ...steps,
-        policies: async (opts) => {
+        policies: async (opts, ...args) => {
           if (which === "review") writeReview(RIVERSIDE, B);
           else writeConfig(RIVERSIDE, VALLEY);
-          const report = await steps.policies(opts);
+          const report = await steps.policies(opts, ...args);
           expect(report.hospitals).toMatchObject([{ ccn: RIVERSIDE, verified_match: true }]);
           return report;
         },
@@ -259,19 +403,50 @@ describe("refresh policy baseline", () => {
     },
   );
 
-  it("ignores an unmatched legacy OCR draft when establishing verified history", async () => {
+  it("requires an explicit migration decision when the legacy OCR page may have been verified", async () => {
     await snapshot(dir, "legacy-ocr", {
       financial_aid_policies: legacyPolicy(RIVERSIDE, A, "ocr"),
     });
+    const previous = manifestBytes();
+    const db = await createDb();
+    try {
+      const coverage = await readRefreshCoverage(
+        db,
+        loadManifest(dir),
+        hospitalConfig(RIVERSIDE),
+        reviewConfig(RIVERSIDE, A),
+      );
+      expect(coverage.counts.hospitals_with_verified_policies).toBe(1);
+    } finally {
+      db.closeSync();
+    }
     writeReview(RIVERSIDE, B);
     expect(await runRefresh(options(), stagedSteps(C))).toMatchObject({
+      status: "failed",
+      stage: "coverage",
+      error: expect.stringContaining(`--accept-unknown-policy-history ${RIVERSIDE}`),
+      policy_verification: {
+        baseline_source: "legacy",
+        protected_ccns: [],
+        unknown_legacy_ccns: [RIVERSIDE],
+        candidate_verified_ccns: [],
+      },
+    });
+    expect(manifestBytes()).toBe(previous);
+    const migrated = await runRefresh(
+      { ...options(), acceptUnknownPolicyHistoryCcns: [RIVERSIDE] },
+      stagedSteps(C),
+    );
+    expect(migrated).toMatchObject({
       status: "activated",
       policy_verification: {
         baseline_source: "legacy",
         protected_ccns: [],
+        accepted_unknown_history_ccns: [RIVERSIDE],
         candidate_verified_ccns: [],
       },
     });
+    expect(publishedBaseline(migrated.run_id).verified_ccns).toEqual([]);
   });
 
   it("checks policy-only CCNs outside inventory, then requires a verified policy when they join", async () => {

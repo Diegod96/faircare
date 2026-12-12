@@ -28,9 +28,11 @@ try {
 const app = createApp({
   db,
   snapshot,
-  financialAid: loadFinancialAidConfig("config/financial-aid-verified.json"),
+  loadPolicyConfig: () => ({
+    financialAid: loadFinancialAidConfig("config/financial-aid-verified.json"),
+    hospitals: loadHospitalsConfig(hospitalsFile),
+  }),
   staticRoot: existsSync("dist/web") ? "dist/web" : undefined,
-  hospitals: existsSync(hospitalsFile) ? loadHospitalsConfig(hospitalsFile) : undefined,
   cms70: existsSync(cms70File) ? loadShoppableCms70Config(cms70File) : undefined,
 });
 

@@ -23,6 +23,12 @@ import { runProvenanceQuery } from "./provenance.js";
 import { interpretQuery } from "./query-interpret.js";
 
 type FinancialAidConfig = z.infer<typeof FinancialAidConfigSchema>;
+type PolicyConfig = { financialAid: FinancialAidConfig; hospitals?: HospitalsConfig };
+type PolicyConfigSource =
+  | (PolicyConfig & { loadPolicyConfig?: never })
+  | { loadPolicyConfig: () => PolicyConfig; financialAid?: never; hospitals?: never };
+
+class PolicyConfigUnavailableError extends Error {}
 
 const readJson = (file: string | URL): unknown => JSON.parse(readFileSync(file, "utf8"));
 
@@ -103,19 +109,27 @@ async function jsonBody(c: Context) {
   }
 }
 
-export function createApp(opts: {
-  db: DuckDBInstance;
-  snapshot: Snapshot;
-  financialAid: FinancialAidConfig;
-  staticRoot?: string;
-  hospitals?: HospitalsConfig;
-  cms70?: ShoppableCms70Config;
-  ai?: { env?: NodeJS.ProcessEnv; createChatModel?: ChatModelFactory; timeoutMs?: number };
-}) {
+export function createApp(
+  opts: PolicyConfigSource & {
+    db: DuckDBInstance;
+    snapshot: Snapshot;
+    staticRoot?: string;
+    cms70?: ShoppableCms70Config;
+    ai?: { env?: NodeJS.ProcessEnv; createChatModel?: ChatModelFactory; timeoutMs?: number };
+  },
+) {
   const app = new Hono();
   const ai = { ...opts.ai, env: opts.ai?.env ?? process.env };
-  const { entries, allowed_policy_hosts } = opts.financialAid;
-  const allowedHostsByCcn = buildAllowedHostsByCcn(opts.hospitals, allowed_policy_hosts);
+
+  function readPolicyConfig(): PolicyConfig {
+    try {
+      return opts.loadPolicyConfig
+        ? opts.loadPolicyConfig()
+        : { financialAid: opts.financialAid, hospitals: opts.hospitals };
+    } catch {
+      throw new PolicyConfigUnavailableError();
+    }
+  }
 
   /** Runs `fn` against the loaded snapshot, or answers 409 when the client pinned an older one. */
   async function withSnapshot(
@@ -127,8 +141,40 @@ export function createApp(opts: {
       return c.json(await fn(requireSnapshot(opts.snapshot, snapshotId)));
     } catch (err) {
       if (err instanceof SnapshotExpiredError) return c.json({ error: err.message }, 409);
+      if (err instanceof PolicyConfigUnavailableError) {
+        return c.json({ error: "Financial assistance policy configuration is unavailable." }, 503);
+      }
       throw err;
     }
+  }
+
+  function withPolicySnapshot(
+    c: Context,
+    snapshotId: string | undefined,
+    run: (
+      snapshot: Snapshot,
+      entries: FinancialAidConfig["entries"],
+      allowedHosts: readonly string[],
+      allowedHostsByCcn: ReadonlyMap<string, readonly string[]> | undefined,
+    ) => Promise<unknown>,
+  ) {
+    c.header("Cache-Control", "no-store");
+    return withSnapshot(c, snapshotId, async (snapshot) => {
+      const config = readPolicyConfig();
+      const initialConfig = opts.loadPolicyConfig ? JSON.stringify(config) : null;
+      const { entries, allowed_policy_hosts } = config.financialAid;
+      const result = await run(
+        snapshot,
+        entries,
+        allowed_policy_hosts,
+        buildAllowedHostsByCcn(config.hospitals, allowed_policy_hosts),
+      );
+      // A review can be revoked while a query or the brief model is still running.
+      if (initialConfig !== null && JSON.stringify(readPolicyConfig()) !== initialConfig) {
+        throw new PolicyConfigUnavailableError();
+      }
+      return result;
+    });
   }
 
   app.get("/api/health", (c) =>
@@ -149,8 +195,8 @@ export function createApp(opts: {
   app.get("/api/compare", async (c) => {
     const { data, error } = validate(c, CompareQuerySchema, compareInput(c), "query parameters");
     if (error) return error;
-    return withSnapshot(c, data.snapshot_id, (s) =>
-      runComparison(opts.db, s, data, entries, allowed_policy_hosts, allowedHostsByCcn),
+    return withPolicySnapshot(c, data.snapshot_id, (s, entries, allowedHosts, allowedHostsByCcn) =>
+      runComparison(opts.db, s, data, entries, allowedHosts, allowedHostsByCcn),
     );
   });
 
@@ -162,8 +208,8 @@ export function createApp(opts: {
       "query parameters",
     );
     if (error) return error;
-    return withSnapshot(c, data.snapshot_id, (s) =>
-      runProvenanceQuery(opts.db, s, data, entries, allowed_policy_hosts, allowedHostsByCcn),
+    return withPolicySnapshot(c, data.snapshot_id, (s, entries, allowedHosts, allowedHostsByCcn) =>
+      runProvenanceQuery(opts.db, s, data, entries, allowedHosts, allowedHostsByCcn),
     );
   });
 
@@ -182,17 +228,20 @@ export function createApp(opts: {
     if (bodyError) return bodyError;
     const { data, error } = validate(c, BriefRequestSchema, body, "request body");
     if (error) return error;
-    return withSnapshot(c, data.snapshot_id, (snapshot) =>
-      generateBrief({
-        ...ai,
-        db: opts.db,
-        snapshot,
-        query: data.comparison_params,
-        insuranceMode: data.insurance_mode,
-        financialAidEntries: entries,
-        allowedPolicyHosts: allowed_policy_hosts,
-        allowedHostsByCcn,
-      }),
+    return withPolicySnapshot(
+      c,
+      data.snapshot_id,
+      (snapshot, entries, allowedHosts, allowedHostsByCcn) =>
+        generateBrief({
+          ...ai,
+          db: opts.db,
+          snapshot,
+          query: data.comparison_params,
+          insuranceMode: data.insurance_mode,
+          financialAidEntries: entries,
+          allowedPolicyHosts: allowedHosts,
+          allowedHostsByCcn,
+        }),
     );
   });
 
