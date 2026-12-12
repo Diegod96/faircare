@@ -88,7 +88,7 @@ export function readAiConfig(env: NodeJS.ProcessEnv = process.env): AiConfig {
     temperature: Number.isFinite(temp) ? temp : undefined,
     timeoutMs,
     disclosure: is_local
-      ? `AI assistance runs locally with Ollama (${model}). Your search stays on this computer.`
+      ? `FairCare sends your search or comparison labels to Ollama on the FairCare server (${model}). Ollama may use cloud models. Do not enter personal medical details.`
       : `AI assistance sends your search or comparison labels to ${PROVIDER_LABEL[provider] ?? "the configured AI provider"} (${model}). Do not enter personal medical details.`,
   };
 }
@@ -122,7 +122,10 @@ export async function defaultChatModelFactory(
 ): Promise<StructuredChatModel> {
   // Lazy: zero-key and AI-off requests never load LangChain's universal provider loader.
   const { initChatModel } = await import("langchain/chat_models/universal");
+  const transport =
+    config.provider === "ollama" ? (await import("./ollama-transport.js")).ollamaTransport : {};
   return initChatModel(config.modelSpec, {
+    ...transport,
     maxRetries: 0,
     ...(config.temperature !== undefined ? { temperature: config.temperature } : {}),
   });
