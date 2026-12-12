@@ -234,7 +234,7 @@ describe("AI config", () => {
       modelSpec: "ollama:llama3.2:3b",
       is_local: true,
       disclosure:
-        "AI assistance runs locally with Ollama (llama3.2:3b). Your search stays on this computer.",
+        "FairCare sends your search or comparison labels to Ollama on the FairCare server (llama3.2:3b). Ollama may use cloud models. Do not enter personal medical details.",
     });
     expect(readAiConfig({ FAIRCARE_AI_MODEL: "claude-haiku-5-5" })).toMatchObject({
       provider: "anthropic",
@@ -643,15 +643,15 @@ describe("plain-language helper disclosure", () => {
     );
   };
 
-  it("names the remote provider, says when it stays local, and is absent when AI is off", () => {
+  it("describes hosted and local endpoints and shows when AI is off", () => {
     const remote = controls(getAiStatus(ANTHROPIC_ENV));
     expect(remote).toContain("Plain-language search helper");
     expect(remote).toContain(
       "AI assistance sends your search or comparison labels to Anthropic (claude-haiku-5-5)",
     );
     const local = controls(getAiStatus({ FAIRCARE_AI_MODEL: "ollama:llama3.2" }));
-    expect(local).toContain("runs locally with Ollama (llama3.2)");
-    expect(local).not.toContain("sends your search");
+    expect(local).toContain("to Ollama on the FairCare server (llama3.2)");
+    expect(local).toContain("Ollama may use cloud models");
     const off = controls(getAiStatus({}));
     expect(off).toContain("AI assistance is off");
     expect(off).not.toMatch(/sends your search|Ollama/);
@@ -801,11 +801,13 @@ describe("BriefAndScripts with POST /api/brief", () => {
           comparison,
           catalogSnapshotId: SNAP,
           timings: { catalogMs: 10, compareMs: 20 },
+          ai: getAiStatus({ FAIRCARE_AI_MODEL: "ollama:llama3.2" }),
           brief: server,
           coverageMode: "self_pay",
         }),
       ),
     );
+    expect(diag).toContain("ollama:llama3.2 (local endpoint)");
     expect(diag).toContain("coverage_mode self_pay");
     expect(diag).toContain("brief_mode deterministic_baseline (attempts: 0)");
   });

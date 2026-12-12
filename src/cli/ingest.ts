@@ -40,7 +40,7 @@ import {
   PARQUET_TABLE_COLUMNS,
   PayerAliasesConfigSchema,
 } from "../shared/ingest-schemas.js";
-import { COMPARABILITY_POLICY_V1, type Manifest, type QualityMeasure } from "../shared/schemas.js";
+import type { Manifest, QualityMeasure } from "../shared/schemas.js";
 import {
   CMS_DATASET_IDS,
   parseComplicationsCsv,
@@ -49,10 +49,12 @@ import {
   resolveDkanDistribution,
 } from "./cms-compare.js";
 import { type CmsHptParseResult, parseCmsHptTxt } from "./cms-hpt.js";
-import { AntiBotBlockError, downloadToFile, fetchText } from "./http.js";
+import { codedItemsSql, usablePriceMrfsSql } from "./coverage-sql.js";
+import { AntiBotBlockError, downloadToFile, fetchText, PartialResponseError } from "./http.js";
 import { parseMrfCsv } from "./mrf-csv.js";
 import { parseMrfJson } from "./mrf-json.js";
 import {
+  computeMrfId,
   createStreamingNdjsonWriter,
   MRF_OUTPUT_FILES,
   type MrfParseResult,
@@ -74,6 +76,7 @@ import {
   writeRatesParquetSorted,
   writeTableParquet,
 } from "./snapshot.js";
+import { type SnapshotWriterLock, withSnapshotWriterLock } from "./snapshot-writer-lock.js";
 
 type Table = keyof Manifest["files"];
 
@@ -529,32 +532,45 @@ function installCacheDir(buildDir: string, cacheDir: string): void {
   }
 }
 
-// These are the query-independent eligibility rules used by the compare endpoint.
-function usableRatesSql(rates: string, items: string, codes: string): string {
-  return `SELECT i.mrf_id FROM ${rates} r JOIN ${items} i USING (item_id)
-    WHERE r.amount_usd IS NOT NULL AND r.amount_usd <> ${COMPARABILITY_POLICY_V1.sentinel_amount_usd}
-      AND NOT coalesce(r.sentinel_excluded, false) AND NOT coalesce(r.low_volume, false)
-      AND NOT coalesce(i.is_package, false)
-      AND EXISTS (SELECT 1 FROM ${codes} c WHERE c.item_id = i.item_id)`;
-}
-
-async function readCachedMrfStats(conn: DuckDBConnection, cacheDir: string) {
+async function readCachedMrfStats(conn: DuckDBConnection, cacheDir: string, contentHash: string) {
   const parquet = (t: string) => `read_parquet(${sqlString(join(cacheDir, `${t}.parquet`))})`;
   const rates = parquet("rates");
   const items = parquet("items");
   const codes = parquet("item_codes");
-  const [source] = await queryRows(
+  const mrfId = computeMrfId(contentHash, NORMALIZER_VERSION);
+  const [source, extraSource] = await queryRows(
     conn,
-    `SELECT mrf_id, type_2_npis, parse_warnings,
-            dropped_unmapped_code_rows::BIGINT AS dropped,
+    `SELECT mrf_id, source_url, mrf_content_hash, normalizer_version, type_2_npis, parse_warnings,
+            dropped_unmapped_code_rows::BIGINT AS dropped
+     FROM ${parquet("mrf_sources")} LIMIT 2`,
+  );
+  if (!source || extraSource) throw new Error("Cached MRF must have exactly one mrf_sources row");
+  // Identical bytes can come from multiple URLs and retain the URL of the original parse.
+  if (
+    source.mrf_id !== mrfId ||
+    source.mrf_content_hash !== contentHash ||
+    source.normalizer_version !== NORMALIZER_VERSION ||
+    typeof source.source_url !== "string" ||
+    !URL.canParse(source.source_url)
+  ) {
+    throw new Error("Cached MRF source does not match the downloaded file and normalizer");
+  }
+  const [stats] = await queryRows(
+    conn,
+    `SELECT EXISTS (SELECT 1 FROM ${items}
+                    WHERE mrf_id IS DISTINCT FROM ${sqlString(mrfId)} OR item_id IS NULL)
+               OR EXISTS (SELECT 1 FROM ${codes} ANTI JOIN ${items} USING (item_id))
+               OR EXISTS (SELECT 1 FROM ${rates} ANTI JOIN ${items} USING (item_id)) AS mismatched_items,
+            EXISTS (SELECT 1 FROM ${items} ANTI JOIN (${codedItemsSql(codes)}) USING (item_id)) AS uncoded_items,
             (SELECT count(*) FROM ${items})::BIGINT AS items,
             (SELECT count(*) FROM ${codes})::BIGINT AS item_codes,
             (SELECT count(*) FROM ${rates})::BIGINT AS rates,
-            EXISTS (${usableRatesSql(rates, items, codes)}) AS usable
-     FROM ${parquet("mrf_sources")} LIMIT 1`,
+            EXISTS (${usablePriceMrfsSql(rates, items, codes)}) AS usable`,
   );
-  if (!source) throw new Error(`Cached MRF has no mrf_sources row: ${cacheDir}`);
-  if (!source.usable)
+  if (!stats || stats.mismatched_items) throw new Error("Cached MRF contains mismatched items");
+  // The streaming normalizer emits codes for every item, including items without usable rates.
+  if (stats.uncoded_items) throw new Error("Cached MRF contains items without valid linked codes");
+  if (!stats.usable)
     throw new UnusableMrfError("MRF has no usable dollar rates linked to coded items");
   const unmapped = await queryRows(
     conn,
@@ -564,13 +580,13 @@ async function readCachedMrfStats(conn: DuckDBConnection, cacheDir: string) {
   );
   const strings = (v: unknown) => (Array.isArray(v) ? v.map(String) : []);
   return {
-    mrfId: String(source.mrf_id),
+    mrfId,
     type2Npis: strings(source.type_2_npis),
     parseWarnings: strings(source.parse_warnings),
     dropped: Number(source.dropped ?? 0),
-    items: Number(source.items),
-    itemCodes: Number(source.item_codes),
-    rates: Number(source.rates),
+    items: Number(stats.items),
+    itemCodes: Number(stats.item_codes),
+    rates: Number(stats.rates),
     topUnmapped: unmapped.map((r) => ({
       payer: String(r.payer_canonical).replace(/^unmapped:/, ""),
       rates: Number(r.n),
@@ -621,16 +637,19 @@ async function downloadMrf(ctx: Ctx, hospital: HospitalEntryConfig) {
         expectedKind,
         fetchImpl: async (...args) => {
           const response = await (ctx.fetchImpl ?? fetch)(...args);
-          if (response.ok && (response.status === 206 || response.headers.has("content-range"))) {
-            await response.body?.cancel().catch(() => {});
-            throw new Error(`Incomplete MRF response (HTTP ${response.status}) for ${url}`);
-          }
           retryableStatus = RETRYABLE_HTTP_STATUSES.has(response.status);
           retryAfter = response.headers.get("retry-after");
           return response;
         },
       });
     } catch (err) {
+      if (err instanceof PartialResponseError) {
+        throw new MrfDownloadError(
+          `Incomplete MRF response (HTTP ${err.status}) for ${url}`,
+          attempt,
+          err,
+        );
+      }
       if (err instanceof AntiBotBlockError) {
         throw new MrfDownloadError(
           `Anti-bot block on MRF ${url} (${err.reason}, HTTP ${err.status})`,
@@ -665,16 +684,19 @@ async function ingestMrf(ctx: Ctx, hospital: HospitalEntryConfig): Promise<Proce
   let tempBytes = recordTempDisk(ctx, keptBytes);
   const cacheDir = mrfCacheDir(ctx.dataDir, download.sha256, ctx.cacheVersion);
   let format: "csv" | "json";
-  let cacheHit: boolean;
-  let stats: Awaited<ReturnType<typeof readCachedMrfStats>>;
+  let stats: Awaited<ReturnType<typeof readCachedMrfStats>> | undefined;
   let parsed: MrfParseResult | null = null;
   try {
     format = sniffFormat(download.path);
-    cacheHit = !ctx.forceReparse && hasCachedMrf(ctx.dataDir, download.sha256, ctx.cacheVersion);
-    if (cacheHit) {
-      ctx.log(`[CACHE HIT] ${hospital.ccn}: reusing ${cacheDir}`);
-      stats = await readCachedMrfStats(ctx.conn, cacheDir);
-    } else {
+    if (!ctx.forceReparse && hasCachedMrf(ctx.dataDir, download.sha256, ctx.cacheVersion)) {
+      try {
+        stats = await readCachedMrfStats(ctx.conn, cacheDir, download.sha256);
+        ctx.log(`[CACHE HIT] ${hospital.ccn}: reusing ${cacheDir}`);
+      } catch (err) {
+        ctx.log(`[WARN] ${hospital.ccn}: reparsing cached MRF (${errorMessage(err)})`);
+      }
+    }
+    if (!stats) {
       const tag = `${download.sha256.slice(0, 16)}-${randomBytes(3).toString("hex")}`;
       const parseDir = join(ctx.workDir, `parse-${tag}`);
       const buildDir = join(ctx.workDir, `cache-${tag}`);
@@ -691,7 +713,7 @@ async function ingestMrf(ctx: Ctx, hospital: HospitalEntryConfig): Promise<Proce
         await ndjsonToCacheParquet(ctx, parseDir, buildDir);
         // Peak temp disk for this MRF: download + NDJSON + new Parquet, before NDJSON is deleted.
         tempBytes = Math.max(tempBytes, recordTempDisk(ctx, keptBytes));
-        stats = await readCachedMrfStats(ctx.conn, buildDir);
+        stats = await readCachedMrfStats(ctx.conn, buildDir, download.sha256);
         installCacheDir(buildDir, cacheDir);
       } finally {
         rmSync(parseDir, { recursive: true, force: true });
@@ -712,7 +734,7 @@ async function ingestMrf(ctx: Ctx, hospital: HospitalEntryConfig): Promise<Proce
     mrf_id: stats.mrfId,
     sha256: download.sha256,
     format,
-    cache: cacheHit ? "hit" : "miss",
+    cache: parsed ? "miss" : "hit",
     file_size_mb: toMb(download.bytes),
     elapsed_s: toSeconds(performance.now() - startedAt),
     peak_rss_mb: toMb(Math.max(ctx.rss.window, parsed?.peakRssBytes ?? 0)),
@@ -807,9 +829,6 @@ async function runPecos(
     }
     return { status: "ok", dataset_id: urls.datasetId, hospitals };
   } catch (err) {
-    ctx.log(
-      `[WARN] PECOS validation failed (${errorMessage(err)}); keeping config_hospitals_phl mappings`,
-    );
     return { status: "failed", error: errorMessage(err) };
   }
 }
@@ -934,40 +953,25 @@ async function missingActiveCcns(
   await createSnapshotViews(conn, active);
   const rows = await queryRows(
     conn,
-    `SELECT DISTINCT m.ccn FROM mrf_to_ccn m
+    `SELECT DISTINCT m.ccn FROM mrf_to_ccn m SEMI JOIN mrf_sources USING (mrf_id)
      WHERE m.ccn IN (${missing.map(sqlString).join(", ")})
-       AND m.mrf_id IN (${usableRatesSql("rates", "items", "item_codes")}) ORDER BY m.ccn`,
+       AND m.mrf_id IN (${usablePriceMrfsSql()}) ORDER BY m.ccn`,
   );
   return rows.map((row) => String(row.ccn));
 }
 
-export async function runIngest(options: IngestOptions = {}): Promise<IngestSummary> {
+export async function runIngest(
+  options: IngestOptions = {},
+  heldLock?: SnapshotWriterLock,
+): Promise<IngestSummary> {
   const report: IngestReport = { partial: false, hospitals: [], coverage: null };
-  const dataDir = resolve(options.dataDir ?? "data/raw/phl");
-  const lock = join(dataDir, ".ingest-lock");
   try {
-    mkdirSync(dataDir, { recursive: true });
-    let fd: number;
-    try {
-      fd = openSync(lock, "wx");
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === "EEXIST") {
-        throw new Error(`Another ingest holds ${lock}; use one ingest writer per data directory`);
-      }
-      throw err;
-    }
-    try {
-      try {
-        writeFileSync(fd, `${process.pid}\n`);
-      } finally {
-        closeSync(fd);
-      }
-      return await runLockedIngest(options, dataDir, report);
-    } finally {
-      attemptCleanup(options.log ?? defaultLog, `remove ${lock}`, () =>
-        rmSync(lock, { force: true }),
-      );
-    }
+    return await withSnapshotWriterLock(
+      options.dataDir ?? "data/raw/phl",
+      (dataDir) => runLockedIngest(options, dataDir, report),
+      options.log ?? defaultLog,
+      heldLock,
+    );
   } catch (err) {
     throw new IngestNotPublishedError(report, err);
   }
@@ -1141,6 +1145,7 @@ async function runLockedIngest(
           ctx,
           processed.map(({ hospital, mrf }) => ({ hospital, mrfNpis: mrf.type2Npis })),
         );
+    if (pecos.status === "failed") throw new Error(`PECOS validation failed: ${pecos.error}`);
     const verifiedCcns = new Set(
       pecos.status === "ok" ? pecos.hospitals.filter((h) => h.verified).map((h) => h.ccn) : [],
     );

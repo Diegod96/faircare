@@ -1,22 +1,65 @@
 #!/bin/sh
 set -eu
 
-if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
+usage() {
   echo "Usage: sh scripts/container-smoke.sh IMAGE [REAL_SNAPSHOT_DIR]" >&2
   exit 2
+}
+
+validate_mount() {
+  cd "$1" || return 2
+  node --import tsx --input-type=module - "$2" <<'JS'
+import { existsSync, realpathSync, statSync } from "node:fs";
+import { join, parse } from "node:path";
+import { loadManifest } from "./src/server/manifest.ts";
+
+try {
+  const dir = realpathSync(process.argv[2]);
+  if (!statSync(dir).isDirectory() || dir === parse(dir).root || existsSync(join(dir, ".git"))) {
+    throw new Error("Choose a snapshot serving directory");
+  }
+  if (/[",\r\n]/.test(dir)) {
+    throw new Error("Snapshot directory cannot contain quotes, commas, or line breaks");
+  }
+  const manifest = loadManifest(dir, { requireRelocatable: true });
+  if (manifest.is_synthetic_demo) {
+    throw new Error("The manifest must identify a real snapshot (is_synthetic_demo: false)");
+  }
+  console.log(dir);
+} catch (error) {
+  console.error(`Invalid snapshot directory: ${error.message}`);
+  process.exitCode = 2;
+}
+JS
+}
+
+if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
+  usage
 fi
 
 image=$1
+case "$image" in
+  ''|-*|*[[:space:]]*) usage ;;
+esac
 shift
 expected_synthetic=true
 if [ "$#" -eq 1 ]; then
-  snapshot_dir=$(cd "$1" && pwd -P)
+  case "$1" in
+    *[![:space:]]*) ;;
+    *) usage ;;
+  esac
+  case "$1" in
+    /*) snapshot_path=$1 ;;
+    *) snapshot_path=$PWD/$1 ;;
+  esac
+  repo_dir=$(CDPATH= cd -P -- "$(dirname -- "$0")/.." && pwd -P)
+  snapshot_dir=$(validate_mount "$repo_dir" "$snapshot_path")
   expected_synthetic=false
   set -- --env FAIRCARE_DATA_DIR=/snapshot \
     --mount "type=bind,source=$snapshot_dir,target=/snapshot,readonly"
 fi
 
-container=$(docker run --detach --network none "$@" "$image")
+container=$(docker run --detach --network none "$@" -- "$image")
 cleanup() {
   docker rm -f "$container" >/dev/null
 }

@@ -26,6 +26,8 @@ Actual coverage depends on the loaded snapshot. See the [coverage report](docs/c
 - **Contracts:** Zod `4.6.7` schemas in `src/shared/schemas.ts` (`COMPARABILITY_POLICY_V1`)
 - **AI & PDF ETL:** LangChain / LangGraph (`@langchain/anthropic`, `@langchain/openai`, local Ollama via `initChatModel`; LangSmith tracing forced off unless `FAIRCARE_ENABLE_TRACING=true`) and `@llamaindex/llama-cloud` (CLI-only, zero PHI)
 
+To use Ollama, run it on `127.0.0.1:11434` in the FairCare server's network environment and set `FAIRCARE_AI_MODEL=ollama:<model>`. FairCare connects directly to that address regardless of `OLLAMA_BASE_URL` or `OLLAMA_HOST`. The Ollama service can use cloud models, depending on its configuration.
+
 ## Quickstart
 ```bash
 pnpm install
@@ -35,12 +37,21 @@ pnpm lint && pnpm typecheck && pnpm test   # 100% offline Vitest suite
 pnpm build && pnpm start                   # serves dist/web + /api on :8787
 ```
 
-### Real Philadelphia Data & Charity-Care CLI
+### Live Philadelphia snapshot
+
+Use the gated refresh for live updates. It stages prices and financial-assistance policies, then checks CMS-70 comparability and coverage before switching the live manifest. Follow the [refresh and rollback runbook](docs/refresh.md) when restarting a running server.
+
 ```bash
-pnpm ingest:phl --data-dir data/raw/phl           # stream live Philly MRFs + CMS Hospital Compare
-pnpm report:cohorts --data-dir data/raw/phl       # run the CMS-70 Strict comparability cohort gate
-pnpm ingest:charity-care --data-dir data/raw/phl  # match public PDFs to reviewed pages without an API key
-FAIRCARE_DATA_DIR=data/raw/phl pnpm start         # serve the live Philadelphia snapshot
+pnpm exec tsx src/cli/refresh.ts --data-dir data/raw/phl
+FAIRCARE_DATA_DIR=data/raw/phl pnpm start
+```
+
+Run individual steps in a separate data root for diagnostics or policy review. Price ingest publishes an empty financial-assistance table. The policy CLI enriches that snapshot in a second publication.
+
+```bash
+pnpm ingest:phl --data-dir data/raw/phl-scratch
+pnpm report:cohorts --data-dir data/raw/phl-scratch
+pnpm ingest:charity-care --data-dir data/raw/phl-scratch
 ```
 
 Use `.env.example` as a reference and set the variables in the process environment. Leave `FAIRCARE_AI_MODEL` unset for zero LLM calls. Only optional policy OCR with `--parse-pdfs` or `--force-reparse` needs `LLAMA_CLOUD_API_KEY` on cache misses.

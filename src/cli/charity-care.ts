@@ -47,6 +47,7 @@ import {
   type PolicyPdfParser,
 } from "./policy-pdf-parser.js";
 import { gcSnapshots, publishSnapshotFromStaging, writeTableParquet } from "./snapshot.js";
+import { type SnapshotWriterLock, withSnapshotWriterLock } from "./snapshot-writer-lock.js";
 
 export const MAX_POLICY_REDIRECTS = 5;
 export const MAX_POLICY_BYTES = 20 * 1024 * 1024;
@@ -310,7 +311,7 @@ export type CharityCareSummary = {
   parser_version: string | null;
   financial_aid_rows: number;
   hospitals: CharityCareHospitalResult[];
-  gc: { deleted: string[]; kept: string[] };
+  gc: { deleted: string[]; kept: string[]; error?: string };
 };
 
 type Table = keyof Manifest["files"];
@@ -341,10 +342,23 @@ function policyLinkRow(ccn: string, policy_url: string): FinancialAidPolicyRow {
 
 export async function runCharityCareIngest(
   options: CharityCareOptions = {},
+  heldLock?: SnapshotWriterLock,
 ): Promise<CharityCareSummary> {
   const log = options.log ?? ((line: string) => console.log(line));
+  return withSnapshotWriterLock(
+    options.dataDir ?? "data/raw/phl",
+    (dataDir) => runLockedCharityCareIngest(options, dataDir, log),
+    log,
+    heldLock,
+  );
+}
+
+async function runLockedCharityCareIngest(
+  options: CharityCareOptions,
+  dataDir: string,
+  log: (line: string) => void,
+): Promise<CharityCareSummary> {
   const now = options.now ?? (() => new Date());
-  const dataDir = resolve(options.dataDir ?? "data/raw/phl");
   if (options.snapshotId !== undefined) assertValidSnapshotId(options.snapshotId);
   const parser =
     options.parser ??
@@ -631,8 +645,14 @@ export async function runCharityCareIngest(
       rmSync(stagingDir, { recursive: true, force: true });
       throw err;
     }
-    const gc = gcSnapshots(dataDir, { activeSnapshotId: published, nowMs: now().getTime() });
     log(`[INFO] Published snapshot ${published} (${merged.length} financial_aid_policies rows)`);
+    let gc: CharityCareSummary["gc"];
+    try {
+      gc = gcSnapshots(dataDir, { activeSnapshotId: published, nowMs: now().getTime() });
+    } catch (error) {
+      gc = { deleted: [], kept: [], error: errorMessage(error) };
+      log(`[WARN] Snapshot GC failed after publication (${gc.error})`);
+    }
     return {
       previous_snapshot_id: active.snapshot_id,
       snapshot_id: published,

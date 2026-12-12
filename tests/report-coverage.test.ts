@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DuckDBInstance } from "@duckdb/node-api";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { coverageFailures, readRefreshCoverage } from "../src/cli/refresh-coverage.js";
 import { evaluateCoverage, formatCoverage } from "../src/cli/report-coverage.js";
 import { createDb } from "../src/server/db.js";
 import { loadManifest, type Snapshot } from "../src/server/manifest.js";
@@ -170,6 +171,92 @@ describe("snapshot coverage", () => {
     });
     const rated = { ...priced, hospitals: priced.hospitals.filter((h) => h.ccn !== "990003") };
     expect((await evaluateCoverage(db, snapshot, rated, requireQuality)).passed).toBe(true);
+  });
+
+  it("agrees with refresh on package, uncoded and coded prices and numeric quality", async () => {
+    const dir = mkdtempSync(join(dataDir, "eligibility-"));
+    const checkedConfig = {
+      ...config,
+      hospitals: config.hospitals.filter(({ ccn }) => ["990001", "990002", "990005"].includes(ccn)),
+    };
+    await buildWorkedFixture(dir, {
+      tableOverrides: {
+        rates: {
+          ...TABLES.rates,
+          rows: [
+            ...TABLES.rates.rows.filter((r) => ["R06", "R07", "R08"].includes(String(r[0]))),
+            [
+              "gross",
+              "I5",
+              "facility",
+              "gross_charge",
+              null,
+              null,
+              "self_pay",
+              "self_pay",
+              "50.00",
+              null,
+              null,
+              null,
+            ],
+          ],
+        },
+        item_codes: {
+          ...TABLES.item_codes,
+          rows: TABLES.item_codes.rows
+            .filter((r) => r[0] !== "I3")
+            .map((r) => (r[0] === "I4" ? [...r.slice(0, 2), "   ", ...r.slice(3)] : r)),
+        },
+        hospitals: {
+          columns: { ...TABLES.hospitals.columns, overall_rating: "INTEGER" },
+          rows: TABLES.hospitals.rows.map((r) => [
+            ...r.slice(0, 3),
+            checkedConfig.hospitals.find((h) => h.ccn === r[0])?.health_system ?? r[3] ?? null,
+            ...r.slice(4),
+            r[0] === "990002" ? 4 : null,
+          ]),
+        },
+        quality_measures: {
+          ...TABLES.quality_measures,
+          rows: TABLES.quality_measures.rows
+            .filter((r) => r[0] === "990005")
+            .map((r) => [...r.slice(0, 3), "0", 0, ...r.slice(5)]),
+        },
+      },
+    });
+    const legacy = loadManifest(dir);
+    const report = await evaluateCoverage(db, legacy, checkedConfig, { requireQuality: true });
+    expect(report).toMatchObject({
+      passed: false,
+      quality_gap_ccns: ["990001", "990002"],
+      summary: { priced_ccns: 1, rated_ccns: 1, overall_rated_ccns: 1 },
+      hospitals: [
+        { ccn: "990001", status: "unpriced" }, // Package only.
+        { ccn: "990002", status: "unpriced", has_overall_rating: true, numeric_quality_rows: 0 },
+        { ccn: "990005", status: "priced", numeric_quality_rows: 1 },
+      ],
+    });
+
+    const refresh = await readRefreshCoverage(db, legacy, checkedConfig, {
+      entries: [],
+      allowed_policy_hosts: [],
+    });
+    expect(refresh.counts).toMatchObject({
+      hospitals_with_prices: 1,
+      hospitals_with_cms_quality: 1,
+    });
+    expect(refresh.hospitals).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ ccn: "990001", prices: false }),
+        expect.objectContaining({ ccn: "990002", prices: false, cms_quality: false }),
+        expect.objectContaining({ ccn: "990004", prices: false }), // Blank code payload.
+        expect.objectContaining({ ccn: "990005", prices: true, cms_quality: true }),
+      ]),
+    );
+    expect(coverageFailures(checkedConfig.hospitals, refresh.hospitals, [])).toEqual([
+      "990001: missing price coverage for Synthetic System 990001",
+      "990002: missing price coverage for Synthetic System 990002",
+    ]);
   });
 
   it("returns gap and error exit codes via the CLI", () => {
