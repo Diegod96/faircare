@@ -118,12 +118,12 @@ The desktop CPT 70450 comparison for Aetna Commercial showed 14 hospitals and a 
 ## Consumer experience
 
 - [x] [22. Chart labels](https://github.com/Diegod96/faircare/pull/47) · Give the active hospital priority and skip labels that do not fit. At 1280 × 800 the CPT 70450 chart had no overlapping labels around $250 or $440, all 14 full hospital names were visible in the legend, and keyboard selection updated the hospital details.
-- [x] [23. Search and hospital comparisons](https://github.com/Diegod96/faircare/pull/49) · Keep the current comparison until the user chooses a match. Group coverage controls and wrap long procedure and quality labels. Let users jump to results, sort by price or name within each hospital group, and return to the filters by keyboard.
+- [x] [23. Search and hospital comparisons](https://github.com/Diegod96/faircare/pull/49) · Keep the current comparison until the user chooses a match. Group coverage controls, wrap long procedure and quality labels, and resize the chart to keep its axes readable on phones. Let users jump to results, sort by price or name within each hospital group, and return to the filters by keyboard.
 
 ## Integration and release
 
 - [x] Review each feature diff and test evidence. Resolve overlaps and merge passing PRs into `develop`.
-- [x] Verify the combined code. The combined application in [PR #49](https://github.com/Diegod96/faircare/pull/49) passed lint, both TypeScript checks, 509 offline tests, a production build and 64 browser checks in desktop Chromium and Pixel 7 emulation. Vite reported a MapLibre bundle size warning.
+- [x] Verify the combined code. The combined application in [PR #49](https://github.com/Diegod96/faircare/pull/49) passed lint, both TypeScript checks, 509 offline tests, a production build and 66 browser checks in desktop Chromium and Pixel 7 emulation. Vite reported a MapLibre bundle size warning.
 - [x] Confirm the final coverage, cohort, aid and UI checks against the same refreshed snapshot.
 - [x] Document actual coverage and outstanding limitations. Keep public hosting, production scheduling and promotion to `main` separate from feature merges.
 

@@ -559,3 +559,34 @@ test("hides previous matches while offline and resumes the current search on rec
   await expect(oldMatch).toHaveCount(0);
   await expect(summary).toContainText("Median $1,100.00");
 });
+
+test("keeps the price axis readable when the chart narrows", async ({ page }) => {
+  const chart = page.getByRole("region", { name: "Price vs. quality" });
+  const ticks = chart.locator("svg text").filter({ hasText: /^\$/ });
+  const checkAxis = async () => {
+    await expect(ticks.first()).toBeVisible();
+    await expect
+      .poll(() =>
+        ticks.evaluateAll((labels) => {
+          const boxes = labels.map((label) => label.getBoundingClientRect());
+          return (
+            boxes.length >= 2 &&
+            labels.every((label, i) => {
+              const scale = (label as SVGTextElement).getScreenCTM()?.a ?? 0;
+              return (
+                Number.parseFloat(getComputedStyle(label).fontSize) * scale >= 10.9 &&
+                (i === 0 || (boxes[i]?.left ?? 0) > (boxes[i - 1]?.right ?? 0))
+              );
+            })
+          );
+        }),
+      )
+      .toBe(true);
+  };
+  await page.setViewportSize({ width: 360, height: 800 });
+  await checkAxis();
+  await chart.getByRole("button", { name: "Log", exact: true }).click();
+  await checkAxis();
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await checkAxis();
+});
