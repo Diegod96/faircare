@@ -113,13 +113,15 @@ function resolveSnapshotFiles(
   ) as Manifest["files"];
 }
 
-/** Reads <dataDir>/manifest.json once and resolves every Parquet path to an existing immutable snapshot file. */
+/** Reads a live or backup manifest and resolves every Parquet path to an existing immutable file. */
 export function loadManifest(
   dataDir: string,
-  { requireRelocatable = false }: { requireRelocatable?: boolean } = {},
+  {
+    requireRelocatable = false,
+    manifestPath = join(resolve(dataDir), "manifest.json"),
+  }: { requireRelocatable?: boolean; manifestPath?: string } = {},
 ): Snapshot {
   const root = resolve(dataDir);
-  const manifestPath = join(root, "manifest.json");
   if (requireRelocatable && !lstatSync(manifestPath).isFile()) {
     throw new Error(`Manifest must be a regular file: ${manifestPath}`);
   }

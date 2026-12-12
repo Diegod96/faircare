@@ -304,6 +304,8 @@ it("retains the latest refresh backup and target past later publications and res
   } finally {
     lock.release();
   }
+  writeFileSync(manifestFile(), '{"snapshot_id":');
+  expect(() => loadManifest(dataDir)).toThrow();
   restoreSnapshotFromBackup(dataDir, refresh.rollback_manifest ?? "");
   const restored = loadManifest(dataDir);
   expect(restored.snapshot_id).toBe("enriched");
@@ -324,24 +326,73 @@ it("leaves a replacement writer's lock in place when releasing an unlinked lock"
   }
 });
 
-it("keeps the newest pre-existing refresh backup on a root without a recorded rollback", async () => {
-  const backup = readFileSync(manifestFile());
+it("retains the newest valid legacy backup after an older rollback and three direct publications", async () => {
+  const olderTarget = readFileSync(manifestFile());
   await fixture(dataDir, "older-refresh");
+  const olderRefresh = readFileSync(manifestFile());
+  await fixture(dataDir, "latest-target");
+  const latestTarget = readFileSync(manifestFile());
   await fixture(dataDir, "latest-refresh");
-  await fixture(dataDir, "later-direct");
-  const old = new Date("2020-01-01");
-  for (const id of ["older-refresh", "latest-refresh"]) {
+  await fixture(dataDir, "missing-target-refresh");
+  await fixture(dataDir, "malformed-refresh");
+  const old = new Date("2020-01-01").getTime();
+  const dangling = ManifestSchema.parse(JSON.parse(latestTarget.toString()));
+  dangling.files.rates = "snapshots/latest-target/missing-rates.parquet";
+  const backups = [
+    ["older-refresh", olderTarget],
+    ["latest-refresh", latestTarget],
+    ["missing-target-refresh", JSON.stringify(dangling)],
+    ["malformed-refresh", "{ invalid JSON"],
+  ] as const;
+  for (const [index, [id, backup]] of backups.entries()) {
     const path = join(dataDir, "snapshots", id, ROLLBACK_MANIFEST_FILE);
     writeFileSync(path, backup);
-    const written = new Date(old.getTime() + (id === "latest-refresh" ? 60_000 : 0));
+    const written = new Date(old + index * 60_000);
     utimesSync(path, written, written);
+    utimesSync(join(dataDir, "snapshots", id), written, written);
   }
-  for (const id of ["enriched", "older-refresh", "latest-refresh"]) {
-    utimesSync(join(dataDir, "snapshots", id), old, old);
+  for (const id of ["enriched", "latest-target"]) {
+    utimesSync(join(dataDir, "snapshots", id), new Date(old), new Date(old));
   }
-  expect(gcSnapshots(dataDir, { keepRecentCount: 0 }).deleted).toEqual(["older-refresh"]);
-  expect(existsSync(join(dataDir, "snapshots", "latest-refresh", ROLLBACK_MANIFEST_FILE))).toBe(
-    true,
+  publishManifest(dataDir, ManifestSchema.parse(JSON.parse(olderRefresh.toString())));
+
+  for (const id of ["later-1", "later-2", "later-3"]) {
+    await runCharityCareIngest({
+      ...opts(),
+      snapshotId: id,
+      fetchImpl: async () => new Response("<html>Financial assistance</html>"),
+    });
+  }
+  expect(existsSync(join(dataDir, "snapshots", "older-refresh"))).toBe(false);
+  expect(existsSync(join(dataDir, "snapshots", "missing-target-refresh"))).toBe(false);
+  expect(existsSync(join(dataDir, "snapshots", "malformed-refresh"))).toBe(false);
+  const backupPath = join(dataDir, "snapshots", "latest-refresh", ROLLBACK_MANIFEST_FILE);
+  expect(restoreSnapshotFromBackup(dataDir, backupPath).snapshot_id).toBe("latest-target");
+  expect(loadManifest(dataDir).snapshot_id).toBe("latest-target");
+});
+
+it("returns the published policy snapshot and warns when post-publication GC fails", async () => {
+  const baseline = readFileSync(manifestFile());
+  await fixture(dataDir, "refresh-with-backup");
+  const backup = join(dataDir, "snapshots", "refresh-with-backup", ROLLBACK_MANIFEST_FILE);
+  writeFileSync(backup, baseline);
+  const publishPolicy = (snapshotId: string, log = vi.fn<(line: string) => void>()) =>
+    runCharityCareIngest({
+      ...opts(),
+      snapshotId,
+      log,
+      fetchImpl: async () => new Response("<html>Financial assistance</html>"),
+    });
+  await publishPolicy("first-policy");
+  writeFileSync(backup, "{ invalid JSON");
+  const log = vi.fn<(line: string) => void>();
+  const result = await publishPolicy("second-policy", log);
+  expect(result).toMatchObject({
+    snapshot_id: "second-policy",
+    gc: { deleted: [], kept: [], error: expect.any(String) },
+  });
+  expect(log).toHaveBeenCalledWith(
+    expect.stringContaining("[WARN] Snapshot GC failed after publication"),
   );
-  expect(existsSync(join(dataDir, "snapshots", "enriched"))).toBe(true);
+  expect(loadManifest(dataDir).snapshot_id).toBe("second-policy");
 });

@@ -14,12 +14,13 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import type { DuckDBConnection } from "@duckdb/node-api";
 import { sqlString } from "../server/db.js";
 import {
   assertSafeSnapshotsRoot,
   assertValidSnapshotId,
+  loadManifest,
   publishManifest,
   type Snapshot,
 } from "../server/manifest.js";
@@ -206,56 +207,68 @@ function activeSnapshotId(dataDir: string): string | undefined {
   return tryLstat(path) ? manifestFromFile(path).snapshot_id : undefined;
 }
 
-function newestRollbackBackup(snapshotsRoot: string, ids: Iterable<string>) {
-  let newest: { snapshotId: string; path: string; mtimeMs: number } | undefined;
+function rollbackBackups(snapshotsRoot: string, ids: Iterable<string>) {
+  const backups: { snapshotId: string; path: string; mtimeMs: number }[] = [];
   for (const snapshotId of ids) {
     assertValidSnapshotId(snapshotId);
     const dir = join(snapshotsRoot, snapshotId);
     if (!tryLstat(dir)?.isDirectory()) continue;
     const path = join(dir, ROLLBACK_MANIFEST_FILE);
     const stat = tryLstat(path);
-    if (stat?.isFile() && (!newest || stat.mtimeMs > newest.mtimeMs)) {
-      newest = { snapshotId, path, mtimeMs: stat.mtimeMs };
-    }
+    if (stat?.isFile()) backups.push({ snapshotId, path, mtimeMs: stat.mtimeMs });
   }
-  return newest;
+  return backups.sort((a, b) => b.mtimeMs - a.mtimeMs);
 }
 
-function recordedRollbackSnapshotId(dataDir: string): string | undefined {
+function recordedRollbackSnapshotId(dataDir: string): string | null | undefined {
   const path = join(dataDir, ROLLBACK_OWNER_FILE);
   if (!tryLstat(path)) return undefined;
   const id = readFileSync(path, "utf8").trim();
+  if (!id) return null;
   assertValidSnapshotId(id);
   return id;
 }
 
-function findRollbackBackup(snapshotsRoot: string, currentId: string | undefined) {
-  const recorded = recordedRollbackSnapshotId(dirname(snapshotsRoot));
-  const known = newestRollbackBackup(
-    snapshotsRoot,
-    [currentId, recorded].filter((id) => id !== undefined),
-  );
-  if (known) return known;
-  // Existing roots may have published other snapshots since their last refresh.
+function findRollbackBackup(
+  snapshotsRoot: string,
+  currentId: string | undefined,
+  recorded: string | null | undefined,
+) {
+  if (recorded !== undefined) {
+    return rollbackBackups(
+      snapshotsRoot,
+      [currentId, recorded].filter((id): id is string => typeof id === "string"),
+    )[0];
+  }
+  // A legacy root's current snapshot may predate its newest usable backup after a rollback.
   const existing = readdirSync(snapshotsRoot, { withFileTypes: true })
     .filter((entry) => entry.isDirectory() && !entry.name.startsWith("."))
     .map((entry) => entry.name)
     .sort();
-  return newestRollbackBackup(snapshotsRoot, existing);
+  return rollbackBackups(snapshotsRoot, existing).find(({ path }) => {
+    try {
+      loadManifest(dirname(snapshotsRoot), { manifestPath: path });
+      return true;
+    } catch {
+      return false;
+    }
+  });
 }
 
 /**
  * Remember the latest rollback backup before switching the active manifest away from it.
  * GC can then distinguish it from a newer refresh candidate abandoned before activation.
  */
-function recordRollbackBackup(snapshotsRoot: string) {
+function recordRollbackBackup(snapshotsRoot: string, currentId: string | undefined) {
   const dataDir = dirname(snapshotsRoot);
-  const latest = findRollbackBackup(snapshotsRoot, activeSnapshotId(dataDir));
-  if (!latest || recordedRollbackSnapshotId(dataDir) === latest.snapshotId) return;
+  const recorded = recordedRollbackSnapshotId(dataDir);
+  const latest = findRollbackBackup(snapshotsRoot, currentId, recorded)?.snapshotId ?? null;
+  if (recorded === latest) return;
   const path = join(dataDir, ROLLBACK_OWNER_FILE);
   const tmp = `${path}.${randomUUID()}.tmp`;
   try {
-    writeFileSync(tmp, `${latest.snapshotId}\n`, { flag: "wx" });
+    // An empty marker records that this root has no retained backup yet.
+    writeFileSync(tmp, latest === null ? "" : `${latest}\n`, { flag: "wx" });
     renameSync(tmp, path);
   } finally {
     rmSync(tmp, { force: true });
@@ -267,7 +280,24 @@ export function restoreSnapshotFromBackup(dataDir: string, backupPath: string): 
   const lock = SnapshotWriterLock.acquire(dataDir);
   try {
     const manifest = manifestFromFile(backupPath);
-    recordRollbackBackup(assertSafeSnapshotsRoot(lock.dataDir));
+    let currentId: string | undefined;
+    try {
+      currentId = activeSnapshotId(lock.dataDir);
+    } catch {
+      // A damaged live manifest is one of the reasons to restore a backup.
+    }
+    try {
+      const snapshotsRoot = assertSafeSnapshotsRoot(lock.dataDir);
+      const backupDir = dirname(resolve(backupPath));
+      const backupIsLocal =
+        dirname(backupDir) === snapshotsRoot && basename(backupPath) === ROLLBACK_MANIFEST_FILE;
+      recordRollbackBackup(
+        snapshotsRoot,
+        currentId ?? (backupIsLocal ? basename(backupDir) : undefined),
+      );
+    } catch (error) {
+      console.error(`[WARN] Could not record rollback retention (${error})`);
+    }
     return publishManifest(lock.dataDir, manifest);
   } finally {
     lock.release();
@@ -312,7 +342,7 @@ export function publishSnapshotFromStaging(
   if (tryLstat(finalDir)) {
     throw new Error(`Immutable snapshot directory already exists: ${finalDir}`);
   }
-  recordRollbackBackup(snapshotsRoot);
+  recordRollbackBackup(snapshotsRoot, activeSnapshotId(dataDir));
   renameSync(staging, finalDir);
 
   const manifest: Manifest = {
@@ -362,7 +392,11 @@ export function gcSnapshots(
     }))
     .sort((a, b) => b.mtimeMs - a.mtimeMs || a.name.localeCompare(b.name));
 
-  const newestBackup = findRollbackBackup(snapshotsRoot, currentId);
+  const newestBackup = findRollbackBackup(
+    snapshotsRoot,
+    currentId,
+    recordedRollbackSnapshotId(dataDir),
+  );
   if (newestBackup) {
     // Parse before deleting anything. A corrupt backup should never unpin an unknown target.
     const backup = manifestFromFile(newestBackup.path);

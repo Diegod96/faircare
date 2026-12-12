@@ -300,7 +300,7 @@ export type CharityCareSummary = {
   parser_version: string | null;
   financial_aid_rows: number;
   hospitals: CharityCareHospitalResult[];
-  gc: { deleted: string[]; kept: string[] };
+  gc: { deleted: string[]; kept: string[]; error?: string };
 };
 
 type Table = keyof Manifest["files"];
@@ -605,8 +605,14 @@ async function runLockedCharityCareIngest(
       rmSync(stagingDir, { recursive: true, force: true });
       throw err;
     }
-    const gc = gcSnapshots(dataDir, { activeSnapshotId: published, nowMs: now().getTime() });
     log(`[INFO] Published snapshot ${published} (${merged.length} financial_aid_policies rows)`);
+    let gc: CharityCareSummary["gc"];
+    try {
+      gc = gcSnapshots(dataDir, { activeSnapshotId: published, nowMs: now().getTime() });
+    } catch (error) {
+      gc = { deleted: [], kept: [], error: errorMessage(error) };
+      log(`[WARN] Snapshot GC failed after publication (${gc.error})`);
+    }
     return {
       previous_snapshot_id: active.snapshot_id,
       snapshot_id: published,

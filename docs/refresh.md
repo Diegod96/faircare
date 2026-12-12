@@ -47,7 +47,7 @@ curl -fsS http://localhost:8787/api/health
 
 Every activation with a previous live snapshot stores the previous manifest in `snapshots/<new-snapshot-id>/previous-manifest.json`. The result's `rollback_manifest` gives the full path. Snapshot cleanup preserves the most recent backup's directory and the snapshot it references, even after later direct publications. Archive both directories if you need a rollback point after a newer refresh supersedes it. A first activation into an empty data directory has no rollback manifest.
 
-To roll back, pause the schedule and wait for the active writer to finish. Replace the backup path below with the desired `rollback_manifest`. The writer lock holds across validation and the atomic manifest update.
+To roll back, pause the schedule and wait for the active writer to finish. Replace the backup path below with the desired `rollback_manifest`. The writer lock holds across validation and the atomic manifest update. The backup and its referenced snapshot are sufficient to restore a damaged live manifest.
 
 ```sh
 node --import tsx --input-type=module - data/raw/phl /absolute/path/to/previous-manifest.json <<'JS'

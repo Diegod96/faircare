@@ -1,9 +1,10 @@
 # Importing financial assistance policies
 
-Run the aid import after the price snapshot is ready. Run one snapshot publisher at a time for a given data directory.
+Use the [gated refresh](refresh.md) for live updates. For standalone policy review or diagnostics, run the aid import after building a price snapshot in a separate scratch root.
 
 ```sh
-pnpm ingest:charity-care --data-dir data/raw/phl
+pnpm ingest:phl --data-dir data/raw/phl-scratch
+pnpm ingest:charity-care --data-dir data/raw/phl-scratch
 ```
 
 The command downloads public hospital policies and publishes a new local snapshot. It replaces the financial-aid table while copying the other Parquet files and any sibling `ingest-report.json`. The report keeps the source price snapshot ID. Use `--ccns` to limit the import to a comma-separated list and preserve the rows for other hospitals.
