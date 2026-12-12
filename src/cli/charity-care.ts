@@ -439,7 +439,17 @@ async function runLockedCharityCareIngest(
         log(`[WARN] ${hospital.ccn}: no financial-aid policy URL`);
         continue;
       }
-      const redirectKeys = new Set<string>();
+      // An unsuccessful retry can stop earlier in the chain. Keep the
+      // previously rejected destinations until this lookup succeeds.
+      const previousFailure = lookupFailures.get(hospital.ccn);
+      const redirectKeys = new Set(previousFailure?.redirect_url_keys);
+      const requestedKey = policyLookupUrlKey(requestedUrl);
+      if (
+        previousFailure?.requested_url_key &&
+        previousFailure.requested_url_key !== requestedKey
+      ) {
+        redirectKeys.add(previousFailure.requested_url_key);
+      }
       const fetchDocument = (url: string) =>
         fetchAllowedPolicyDocument(url, hospital.allowed_policy_hosts, {
           onRedirect: (target) => {
@@ -571,7 +581,7 @@ async function runLockedCharityCareIngest(
         if (result.policy_url === null) {
           lookupFailures.set(hospital.ccn, {
             outcome: result.outcome,
-            requested_url_key: policyLookupUrlKey(requestedUrl),
+            requested_url_key: requestedKey,
             ...(redirectKeys.size ? { redirect_url_keys: [...redirectKeys] } : {}),
           });
         }

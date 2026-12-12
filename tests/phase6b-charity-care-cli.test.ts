@@ -1504,6 +1504,14 @@ it("suppresses failed shared links across refreshes, scoped queries, and a later
         { ccn: siblingCcn, doc_type: "html_link", policy_url: savedUrl },
       ]);
       await expectLinks(false);
+      // Failing at the first hop cannot prove that a later destination recovered.
+      const unavailable = mockSite({ [rejected]: () => new Response(null, { status: 503 }) });
+      await runCharityCareIngest({
+        ...options,
+        ccns: [blockedCcn],
+        fetchImpl: unavailable.fetchImpl,
+      });
+      await expectLinks(false);
     }
   } finally {
     db.closeSync();
