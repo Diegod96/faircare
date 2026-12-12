@@ -42,6 +42,7 @@ import {
   type PolicyPdfParser,
 } from "./policy-pdf-parser.js";
 import { gcSnapshots, publishSnapshotFromStaging, writeTableParquet } from "./snapshot.js";
+import { type SnapshotWriterLock, withSnapshotWriterLock } from "./snapshot-writer-lock.js";
 
 export const MAX_POLICY_REDIRECTS = 5;
 export const MAX_POLICY_BYTES = 20 * 1024 * 1024;
@@ -330,10 +331,23 @@ function policyLinkRow(ccn: string, policy_url: string): FinancialAidPolicyRow {
 
 export async function runCharityCareIngest(
   options: CharityCareOptions = {},
+  heldLock?: SnapshotWriterLock,
 ): Promise<CharityCareSummary> {
   const log = options.log ?? ((line: string) => console.log(line));
+  return withSnapshotWriterLock(
+    options.dataDir ?? "data/raw/phl",
+    (dataDir) => runLockedCharityCareIngest(options, dataDir, log),
+    log,
+    heldLock,
+  );
+}
+
+async function runLockedCharityCareIngest(
+  options: CharityCareOptions,
+  dataDir: string,
+  log: (line: string) => void,
+): Promise<CharityCareSummary> {
   const now = options.now ?? (() => new Date());
-  const dataDir = resolve(options.dataDir ?? "data/raw/phl");
   if (options.snapshotId !== undefined) assertValidSnapshotId(options.snapshotId);
   const parser =
     options.parser ??

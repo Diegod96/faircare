@@ -74,6 +74,7 @@ import {
   writeRatesParquetSorted,
   writeTableParquet,
 } from "./snapshot.js";
+import { type SnapshotWriterLock, withSnapshotWriterLock } from "./snapshot-writer-lock.js";
 
 type Table = keyof Manifest["files"];
 
@@ -941,33 +942,18 @@ async function missingActiveCcns(
   return rows.map((row) => String(row.ccn));
 }
 
-export async function runIngest(options: IngestOptions = {}): Promise<IngestSummary> {
+export async function runIngest(
+  options: IngestOptions = {},
+  heldLock?: SnapshotWriterLock,
+): Promise<IngestSummary> {
   const report: IngestReport = { partial: false, hospitals: [], coverage: null };
-  const dataDir = resolve(options.dataDir ?? "data/raw/phl");
-  const lock = join(dataDir, ".ingest-lock");
   try {
-    mkdirSync(dataDir, { recursive: true });
-    let fd: number;
-    try {
-      fd = openSync(lock, "wx");
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === "EEXIST") {
-        throw new Error(`Another ingest holds ${lock}; use one ingest writer per data directory`);
-      }
-      throw err;
-    }
-    try {
-      try {
-        writeFileSync(fd, `${process.pid}\n`);
-      } finally {
-        closeSync(fd);
-      }
-      return await runLockedIngest(options, dataDir, report);
-    } finally {
-      attemptCleanup(options.log ?? defaultLog, `remove ${lock}`, () =>
-        rmSync(lock, { force: true }),
-      );
-    }
+    return await withSnapshotWriterLock(
+      options.dataDir ?? "data/raw/phl",
+      (dataDir) => runLockedIngest(options, dataDir, report),
+      options.log ?? defaultLog,
+      heldLock,
+    );
   } catch (err) {
     throw new IngestNotPublishedError(report, err);
   }

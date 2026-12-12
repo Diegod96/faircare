@@ -27,7 +27,15 @@ The command reports `activated` (exit 0), `failed` (exit 1) or `locked` (exit 2)
 pnpm exec tsx src/cli/refresh.ts --status --data-dir data/raw/phl
 ```
 
-The per-data-directory lock at `<data-dir>/.refresh.lock` serializes manual and scheduled refreshes. After an abrupt termination, inspect `owner.json` in that directory. Verify that the refresh process has stopped before removing the lock and retrying. The runner keeps the MRF cache under `.refresh-stage` and cleans staged snapshots. Keep direct ingest and policy CLI publishers, rollback and snapshot pruning out of the live root while a refresh is in progress.
+## Writer lock and recovery
+
+Price ingest, policy ingest, refresh and the rollback procedure share the PID lock file at `<data-dir>/.ingest-lock`. Refresh also holds `<data-dir>/.refresh-stage/.ingest-lock` while building and cleaning the candidate. The MRF cache under `.refresh-stage` stays available for retries. Use the gated refresh for live updates and separate roots for direct ingest.
+
+After an interruption, pause the schedule and ask anyone running these commands against the same root to wait. Inspect both PID files, even if the outer one is missing. Previous releases can also leave `<data-dir>/.refresh.lock/owner.json` with a JSON `pid` field. Stop writers from older checkouts before switching to this workflow.
+
+On the host that ran the command, use `ps -p <pid> -o pid,lstart,command` to check the recorded PID. A reused PID can belong to another process. If the PID is missing, unreadable, from another host, or still ambiguous, confirm with the host operator that the writer has exited. Leave the lock in place while the owner may still be running.
+
+Remove only the lock files whose owners you confirmed have stopped. For a legacy directory lock, remove its `owner.json` and use `rmdir` on the lock directory. Retry the refresh while the schedule is paused. It cleans the staged snapshots once it holds both locks.
 
 ## Restart and rollback
 
@@ -37,17 +45,16 @@ After an activation, restart FairCare through its usual service manager or stop 
 curl -fsS http://localhost:8787/api/health
 ```
 
-Every activation with a previous live snapshot stores the previous manifest in `snapshots/<new-snapshot-id>/previous-manifest.json`. The result's `rollback_manifest` gives the full path. Keep the previous snapshot directory and this manifest for as long as rollback is needed. A first activation into an empty data directory has no rollback manifest.
+Every activation with a previous live snapshot stores the previous manifest in `snapshots/<new-snapshot-id>/previous-manifest.json`. The result's `rollback_manifest` gives the full path. Snapshot cleanup preserves the most recent backup's directory and the snapshot it references, even after later direct publications. Archive both directories if you need a rollback point after a newer refresh supersedes it. A first activation into an empty data directory has no rollback manifest.
 
-To roll back, pause the schedule and wait for the active refresh to finish. Replace the path below with the desired `rollback_manifest`. The existing publisher verifies that the referenced snapshot is still present before atomically updating the live manifest.
+To roll back, pause the schedule and wait for the active writer to finish. Replace the backup path below with the desired `rollback_manifest`. The writer lock holds across validation and the atomic manifest update.
 
 ```sh
 node --import tsx --input-type=module - data/raw/phl /absolute/path/to/previous-manifest.json <<'JS'
-import { readFileSync } from "node:fs";
-import { publishManifest } from "./src/server/manifest.ts";
+import { restoreSnapshotFromBackup } from "./src/cli/snapshot.ts";
 
 const [dataDir, backup] = process.argv.slice(2);
-const snapshot = publishManifest(dataDir, JSON.parse(readFileSync(backup, "utf8")));
+const snapshot = restoreSnapshotFromBackup(dataDir, backup);
 console.log(snapshot.snapshot_id);
 JS
 ```
