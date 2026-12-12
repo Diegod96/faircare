@@ -1,53 +1,77 @@
-import { spawn } from "node:child_process";
+import { type ChildProcess, spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { resolve } from "node:path";
-import { buildWorkedFixture, TABLES } from "../tests/fixtures/worked-comparison/build-fixture.js";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
-const raw = resolve("data/raw");
-await mkdir(raw, { recursive: true });
-const fixture = await mkdtemp(resolve(raw, "browser-"));
+export async function serveBrowserFixture({
+  raw,
+  build,
+  serve,
+}: {
+  raw: string;
+  build: string[];
+  serve: string[];
+}): Promise<number> {
+  let fixture: string | undefined;
+  let active: ChildProcess | undefined;
+  let cancelled = false;
+  let killTimer: NodeJS.Timeout | undefined;
 
-try {
-  await buildWorkedFixture(fixture, {
-    tableOverrides: {
-      rates: {
-        ...TABLES.rates,
-        // Add a single cash price for Riverside's existing CPT 00100 outpatient facility item.
-        rows: [
-          ...TABLES.rates.rows,
-          [
-            "R-browser-cash",
-            "I1",
-            "facility",
-            "discounted_cash",
-            null,
-            null,
-            "self_pay",
-            "self_pay",
-            "700.00",
-            null,
-            null,
-            false,
-          ],
-        ],
-      },
-    },
-  });
+  const cancel = (signal: NodeJS.Signals) => {
+    if (cancelled) return;
+    cancelled = true;
+    const child = active;
+    if (child?.kill(signal)) {
+      // Leave time for cleanup before Playwright's five-second SIGKILL deadline.
+      killTimer = setTimeout(() => child.kill("SIGKILL"), 2_000).unref();
+    }
+  };
 
-  const server = spawn(process.execPath, ["dist/server/server/index.js"], {
-    stdio: "inherit",
-    env: {
+  async function run(args: string[], env: NodeJS.ProcessEnv = process.env): Promise<number> {
+    active = spawn(process.execPath, args, { stdio: "inherit", env });
+    try {
+      const [code] = await once(active, "close");
+      return code ?? 1;
+    } finally {
+      clearTimeout(killTimer);
+      active = undefined;
+    }
+  }
+
+  process.on("SIGINT", cancel);
+  process.on("SIGTERM", cancel);
+  try {
+    await mkdir(raw, { recursive: true });
+    if (cancelled) return 0;
+    fixture = await mkdtemp(resolve(raw, "browser-"));
+    if (cancelled) return 0;
+
+    const built = await run([...build, fixture]);
+    if (cancelled) return 0;
+    if (built !== 0) return built;
+
+    const served = await run(serve, {
       ...process.env,
       FAIRCARE_DATA_DIR: fixture,
       FAIRCARE_AI_MODEL: "",
       FAIRCARE_ENABLE_TRACING: "false",
-    },
+    });
+    return cancelled ? 0 : served;
+  } finally {
+    try {
+      if (fixture) await rm(fixture, { recursive: true, force: true });
+    } finally {
+      process.off("SIGINT", cancel);
+      process.off("SIGTERM", cancel);
+    }
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  process.exitCode = await serveBrowserFixture({
+    raw: resolve("data/raw"),
+    build: ["--import", "tsx", fileURLToPath(new URL("./build-fixture.ts", import.meta.url))],
+    serve: ["dist/server/server/index.js"],
   });
-  process.once("SIGINT", () => server.kill("SIGINT"));
-  process.once("SIGTERM", () => server.kill("SIGTERM"));
-  const [code, signal] = await once(server, "exit");
-  process.exitCode = code ?? (signal === "SIGINT" || signal === "SIGTERM" ? 0 : 1);
-} finally {
-  await rm(fixture, { recursive: true, force: true });
 }

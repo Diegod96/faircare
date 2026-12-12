@@ -25,7 +25,14 @@ const tokenSimilarity = (expr: string) =>
 
 const like = (expr: string, pattern: string) => `${expr} ILIKE ${pattern} ESCAPE '\\'`;
 
-// Rank with DuckDB core string functions, then collect exact drug billing options for the hits.
+// Both pickers use the same rate predicate so unselectable payers never enter option aggregation.
+const SELECTABLE_PAYER_RATE = `
+  r.payer_canonical IS NOT NULL AND r.line_of_business IS NOT NULL
+  AND NOT starts_with(r.payer_canonical, 'unmapped:')
+  AND NOT coalesce(r.sentinel_excluded, false) AND r.amount_usd IS NOT NULL`;
+
+// Rank with DuckDB core string functions, then collect drug billing options for the hits.
+// Keep signature mismatches (including legacy NULLs) in a separate list for opt-in relaxation.
 const PROCEDURES_SQL = `
 WITH procs AS (
   SELECT c.code_type, c.billing_code, min(nullif(i.description, '')) AS description,
@@ -74,35 +81,36 @@ selected AS (
 ),
 drug_options AS (
   SELECT p.code_type, p.billing_code, i.drug_unit, i.drug_type,
+    i.code_set_signature IS NOT DISTINCT FROM (p.code_type || ':' || p.billing_code) AS strict_signature,
     struct_pack(payer_canonical := r.payer_canonical, line_of_business := r.line_of_business,
       amount_basis := r.amount_basis, setting := i.setting, billing_class := r.billing_class,
       methodology := r.methodology, modifiers := r.modifiers,
       drug_unit := i.drug_unit, drug_type := i.drug_type) AS billing
   FROM selected p JOIN item_codes c USING (code_type, billing_code)
   JOIN items i USING (item_id) JOIN rates r USING (item_id)
-  WHERE i.code_set_signature = p.code_type || ':' || p.billing_code
+  WHERE ${SELECTABLE_PAYER_RATE}
     AND NOT coalesce(i.is_package, false) AND NOT coalesce(r.low_volume, false)
-    AND NOT coalesce(r.sentinel_excluded, false) AND r.amount_usd <> ${COMPARABILITY_POLICY_V1.sentinel_amount_usd}
-    AND r.payer_canonical IS NOT NULL AND r.line_of_business IS NOT NULL
+    AND r.amount_usd <> ${COMPARABILITY_POLICY_V1.sentinel_amount_usd}
     AND r.amount_basis IS NOT NULL AND i.setting IS NOT NULL AND r.billing_class IS NOT NULL
     AND i.drug_unit IS DISTINCT FROM '' AND i.drug_type IS DISTINCT FROM ''
 ),
 drug_billing AS (
-  SELECT code_type, billing_code, list(DISTINCT billing ORDER BY billing) AS available_drug_billing
+  SELECT code_type, billing_code,
+    list(DISTINCT billing ORDER BY billing) FILTER (WHERE strict_signature) AS strict_options,
+    list(DISTINCT billing ORDER BY billing) FILTER (WHERE NOT strict_signature) AS relaxed_options
   FROM drug_options
   GROUP BY code_type, billing_code
   HAVING code_type = 'NDC' OR bool_or(drug_unit IS NOT NULL OR drug_type IS NOT NULL)
 )
-SELECT p.*, coalesce(d.available_drug_billing, []) AS available_drug_billing
+SELECT p.*, coalesce(d.strict_options, []) AS available_drug_billing,
+  d.relaxed_options AS available_relaxed_drug_billing
 FROM selected p LEFT JOIN drug_billing d USING (code_type, billing_code)
-ORDER BY match_score DESC, is_cms70 DESC, available_mrf_count DESC, billing_code, code_type`;
+ORDER BY p.match_score DESC, p.is_cms70 DESC, p.available_mrf_count DESC, p.billing_code, p.code_type`;
 
 const PAYERS_SQL = `
 SELECT r.payer_canonical, r.line_of_business, count(DISTINCT i.mrf_id)::INTEGER AS mrf_count
 FROM rates r JOIN items i USING (item_id)
-WHERE r.payer_canonical IS NOT NULL AND r.line_of_business IS NOT NULL
-  AND NOT starts_with(r.payer_canonical, 'unmapped:')
-  AND NOT coalesce(r.sentinel_excluded, false) AND r.amount_usd IS NOT NULL
+WHERE ${SELECTABLE_PAYER_RATE}
 GROUP BY ALL
 ORDER BY mrf_count DESC, r.payer_canonical, r.line_of_business`;
 
@@ -145,7 +153,7 @@ export async function runCatalogQuery(
       );
     }
     return [
-      await rows(conn, PROCEDURES_SQL, {
+      await rows<{ available_relaxed_drug_billing: unknown }>(conn, PROCEDURES_SQL, {
         q,
         like: q === null ? null : q.replace(/[\\%_]/g, "\\$&"),
         code_type: query.code_type ?? null,
@@ -160,7 +168,11 @@ export async function runCatalogQuery(
   return CatalogResultSchema.parse({
     snapshot_id: snapshot.snapshot_id,
     is_synthetic_demo: snapshot.is_synthetic_demo,
-    procedures,
+    procedures: procedures.map(({ available_relaxed_drug_billing, ...procedure }) =>
+      available_relaxed_drug_billing === null
+        ? procedure
+        : { ...procedure, available_relaxed_drug_billing },
+    ),
     payers,
     measures,
   });

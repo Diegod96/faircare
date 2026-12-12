@@ -1,9 +1,19 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { type IngestOptions, runIngest } from "../src/cli/ingest.js";
+import { mrfCacheDir } from "../src/cli/snapshot.js";
 import { createDb, sqlString, withConnection } from "../src/server/db.js";
 import { loadManifest } from "../src/server/manifest.js";
 
@@ -83,7 +93,132 @@ function harness(count = 2, { shared = false, sameSystem = false } = {}) {
   return { dataDir, configPath, manifestPath, routes, run, requests, log };
 }
 
+async function rewriteCachedParquet(path: string, query: string): Promise<void> {
+  const replacement = `${path}.tmp`;
+  const db = await createDb();
+  try {
+    await withConnection(db, async (conn) => {
+      await conn.run(`CREATE TEMP VIEW cached AS SELECT * FROM read_parquet(${sqlString(path)})`);
+      await conn.run(`COPY (${query}) TO ${sqlString(replacement)} (FORMAT PARQUET)`);
+    });
+  } finally {
+    db.closeSync();
+  }
+  renameSync(replacement, path);
+}
+
 describe("resilient hospital ingest", () => {
+  it("repairs a swapped source before mapping two distinct MRFs to hospitals", async () => {
+    const { dataDir, run } = harness();
+    const baseline = await run("before-swap");
+    const [first, second] = baseline.mrfs;
+    if (!first || !second) throw new Error("Expected two cached MRFs");
+    const sourcePath = (hash: string) =>
+      join(mrfCacheDir(dataDir, hash, baseline.mrf_cache_version), "mrf_sources.parquet");
+    copyFileSync(sourcePath(second.sha256), sourcePath(first.sha256));
+
+    const repaired = await run("after-swap");
+    expect(repaired.hospitals).toEqual([
+      expect.objectContaining({ ccn: ccns[0], mrf_id: first.mrf_id, cache: "miss" }),
+      expect.objectContaining({ ccn: ccns[1], mrf_id: second.mrf_id, cache: "hit" }),
+    ]);
+    expect(repaired.table_rows).toMatchObject({ mrf_sources: 2, items: 2, rates: 2 });
+    expect((await run("after-repair")).mrfs.map((mrf) => mrf.cache)).toEqual(["hit", "hit"]);
+  });
+
+  it.each([
+    ["missing source row", "mrf_sources", "SELECT * FROM cached WHERE false"],
+    ["duplicate source row", "mrf_sources", "SELECT * FROM cached UNION ALL SELECT * FROM cached"],
+    ["wrong source ID", "mrf_sources", "SELECT * REPLACE ('other' AS mrf_id) FROM cached"],
+    ["wrong hash", "mrf_sources", "SELECT * REPLACE ('other' AS mrf_content_hash) FROM cached"],
+    [
+      "wrong normalizer",
+      "mrf_sources",
+      "SELECT * REPLACE ('old' AS normalizer_version) FROM cached",
+    ],
+    ["invalid source URL", "mrf_sources", "SELECT * REPLACE ('' AS source_url) FROM cached"],
+    ["wrong item MRF", "items", "SELECT * REPLACE ('other' AS mrf_id) FROM cached"],
+    [
+      "orphan rate in an otherwise usable cache",
+      "rates",
+      "SELECT * FROM cached UNION ALL SELECT * REPLACE ('other' AS item_id) FROM cached",
+    ],
+    [
+      "orphan code in an otherwise usable cache",
+      "item_codes",
+      "SELECT * FROM cached UNION ALL SELECT * REPLACE ('other' AS item_id) FROM cached",
+    ],
+    ["rates with no linked codes", "item_codes", "SELECT * FROM cached WHERE false"],
+    ["package-only rates", "items", "SELECT * REPLACE (true AS is_package) FROM cached"],
+    ["excluded rates", "rates", "SELECT * REPLACE (true AS sentinel_excluded) FROM cached"],
+  ])("reparses a cache with %s", async (_case, table, query) => {
+    const { dataDir, run, log } = harness(1);
+    const baseline = await run("original");
+    const [mrf] = baseline.mrfs;
+    if (!mrf) throw new Error("Expected one cached MRF");
+    const path = join(
+      mrfCacheDir(dataDir, mrf.sha256, baseline.mrf_cache_version),
+      `${table}.parquet`,
+    );
+    await rewriteCachedParquet(path, query);
+
+    const repaired = await run("reparsed");
+    expect(repaired.mrfs).toEqual([
+      expect.objectContaining({
+        mrf_id: mrf.mrf_id,
+        cache: "miss",
+        items: 1,
+        item_codes: 1,
+        rates: 1,
+      }),
+    ]);
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("reparsing cached MRF"));
+  });
+
+  it.each([
+    ["missing code", "SELECT * FROM cached WHERE billing_code <> '00200'"],
+    [
+      "blank billing code",
+      "SELECT * REPLACE (CASE WHEN billing_code = '00200' THEN chr(9) ELSE billing_code END AS billing_code) FROM cached",
+    ],
+    [
+      "blank code type",
+      "SELECT * REPLACE (CASE WHEN billing_code = '00200' THEN ' ' ELSE code_type END AS code_type) FROM cached",
+    ],
+  ])("reparses an otherwise usable cache with one item's %s", async (_case, query) => {
+    const { dataDir, routes, run } = harness(1);
+    routes.set(
+      ccns[0],
+      () => new Response(`${csv("100")}\nSecond service,00200,CPT,outpatient,facility,200`),
+    );
+    const baseline = await run("two-coded-items");
+    const [mrf] = baseline.mrfs;
+    if (!mrf) throw new Error("Expected one cached MRF");
+    expect(baseline.table_rows).toMatchObject({ items: 2, item_codes: 2, rates: 2 });
+    const path = join(
+      mrfCacheDir(dataDir, mrf.sha256, baseline.mrf_cache_version),
+      "item_codes.parquet",
+    );
+    await rewriteCachedParquet(path, query);
+
+    const repaired = await run("repaired-codes");
+    expect(repaired.mrfs.map(({ cache }) => cache)).toEqual(["miss"]);
+    expect(repaired.table_rows).toMatchObject({ items: 2, item_codes: 2, rates: 2 });
+    expect((await run("reused-codes")).mrfs.map(({ cache }) => cache)).toEqual(["hit"]);
+  });
+
+  it("reuses a validated cache when distinct source URLs serve identical bytes", async () => {
+    const { routes, run } = harness();
+    routes.set(ccns[1], () => ok(ccns[0]));
+
+    const summary = await run("mirrored");
+    expect(
+      new Set(summary.hospitals.map((h) => (h.status === "succeeded" ? h.mrf_id : null))).size,
+    ).toBe(1);
+    expect(summary.mrfs.map((mrf) => mrf.cache)).toEqual(["miss", "hit"]);
+    expect(summary.table_rows).toMatchObject({ mrf_sources: 1, items: 1, rates: 1, mrf_to_ccn: 2 });
+  });
+
   it("keeps the strict default and caches successful MRFs when a download fails", async () => {
     const { dataDir, manifestPath, routes, run, requests } = harness();
     routes.set(ccns[1], notFound);

@@ -2,6 +2,7 @@
  * NDJSON -> ZSTD Parquet builder, content-addressed per-MRF cache, atomic snapshot publisher and
  * snapshot GC. Column types always come from PARQUET_TABLE_COLUMNS, never from DuckDB inference.
  */
+import { randomUUID } from "node:crypto";
 import {
   existsSync,
   lstatSync,
@@ -11,22 +12,27 @@ import {
   renameSync,
   rmSync,
   statSync,
+  writeFileSync,
 } from "node:fs";
-import { join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import type { DuckDBConnection } from "@duckdb/node-api";
 import { sqlString } from "../server/db.js";
 import {
   assertSafeSnapshotsRoot,
   assertValidSnapshotId,
+  loadManifest,
   publishManifest,
   type Snapshot,
 } from "../server/manifest.js";
 import { PARQUET_TABLE_COLUMNS } from "../shared/ingest-schemas.js";
 import { type Manifest, ManifestSchema } from "../shared/schemas.js";
+import { SnapshotWriterLock } from "./snapshot-writer-lock.js";
 
 type Table = keyof Manifest["files"];
 
 const ROW_GROUP_SIZE = 122_880;
+export const ROLLBACK_MANIFEST_FILE = "previous-manifest.json";
+const ROLLBACK_OWNER_FILE = ".rollback-snapshot";
 const RATES_SORT = "_sort_ct, _sort_bc, _sort_setting, amount_basis, payer_canonical";
 const CACHED_MRF_FILES = [
   "mrf_sources.parquet",
@@ -192,6 +198,112 @@ function tryLstat(path: string) {
   }
 }
 
+function manifestFromFile(path: string): Manifest {
+  return ManifestSchema.parse(JSON.parse(readFileSync(path, "utf8")));
+}
+
+function activeSnapshotId(dataDir: string): string | undefined {
+  const path = join(dataDir, "manifest.json");
+  return tryLstat(path) ? manifestFromFile(path).snapshot_id : undefined;
+}
+
+function rollbackBackups(snapshotsRoot: string, ids: Iterable<string>) {
+  const backups: { snapshotId: string; path: string; mtimeMs: number }[] = [];
+  for (const snapshotId of ids) {
+    assertValidSnapshotId(snapshotId);
+    const dir = join(snapshotsRoot, snapshotId);
+    if (!tryLstat(dir)?.isDirectory()) continue;
+    const path = join(dir, ROLLBACK_MANIFEST_FILE);
+    const stat = tryLstat(path);
+    if (stat?.isFile()) backups.push({ snapshotId, path, mtimeMs: stat.mtimeMs });
+  }
+  return backups.sort((a, b) => b.mtimeMs - a.mtimeMs);
+}
+
+function recordedRollbackSnapshotId(dataDir: string): string | null | undefined {
+  const path = join(dataDir, ROLLBACK_OWNER_FILE);
+  if (!tryLstat(path)) return undefined;
+  const id = readFileSync(path, "utf8").trim();
+  if (!id) return null;
+  assertValidSnapshotId(id);
+  return id;
+}
+
+function findRollbackBackup(
+  snapshotsRoot: string,
+  currentId: string | undefined,
+  recorded: string | null | undefined,
+) {
+  // A restored legacy snapshot can have a newer but dangling backup. Only a
+  // usable target may displace the recorded owner. Keep a damaged recorded
+  // owner pinned so GC can fail safely instead of deleting its unknown target.
+  const candidates =
+    recorded === undefined
+      ? readdirSync(snapshotsRoot, { withFileTypes: true })
+          .filter((entry) => entry.isDirectory() && !entry.name.startsWith("."))
+          .map((entry) => entry.name)
+          .sort()
+      : [currentId, recorded].filter((id): id is string => typeof id === "string");
+  return rollbackBackups(snapshotsRoot, candidates).find(({ snapshotId, path }) => {
+    if (snapshotId === recorded) return true;
+    try {
+      loadManifest(dirname(snapshotsRoot), { manifestPath: path });
+      return true;
+    } catch {
+      return false;
+    }
+  });
+}
+
+/**
+ * Remember the latest rollback backup before switching the active manifest away from it.
+ * GC can then distinguish it from a newer refresh candidate abandoned before activation.
+ */
+function recordRollbackBackup(snapshotsRoot: string, currentId: string | undefined) {
+  const dataDir = dirname(snapshotsRoot);
+  const recorded = recordedRollbackSnapshotId(dataDir);
+  const latest = findRollbackBackup(snapshotsRoot, currentId, recorded)?.snapshotId ?? null;
+  if (recorded === latest) return;
+  const path = join(dataDir, ROLLBACK_OWNER_FILE);
+  const tmp = `${path}.${randomUUID()}.tmp`;
+  try {
+    // An empty marker records that this root has no retained backup yet.
+    writeFileSync(tmp, latest === null ? "" : `${latest}\n`, { flag: "wx" });
+    renameSync(tmp, path);
+  } finally {
+    rmSync(tmp, { force: true });
+  }
+}
+
+/** Restore a validated backup under the same lock as the snapshot publishers. */
+export function restoreSnapshotFromBackup(dataDir: string, backupPath: string): Snapshot {
+  const lock = SnapshotWriterLock.acquire(dataDir);
+  try {
+    const manifest = manifestFromFile(backupPath);
+    let currentId: string | undefined;
+    try {
+      currentId = activeSnapshotId(lock.dataDir);
+    } catch {
+      // A damaged live manifest is one of the reasons to restore a backup.
+    }
+    try {
+      const snapshotsRoot = assertSafeSnapshotsRoot(lock.dataDir);
+      const backupDir = dirname(resolve(backupPath));
+      const backupIsLocal =
+        dirname(backupDir) === snapshotsRoot && basename(backupPath) === ROLLBACK_MANIFEST_FILE;
+      recordRollbackBackup(
+        snapshotsRoot,
+        currentId ?? (backupIsLocal ? basename(backupDir) : undefined),
+      );
+    } catch (error) {
+      console.error(`[WARN] Could not record rollback retention (${error})`);
+    }
+    return publishManifest(lock.dataDir, manifest);
+  } finally {
+    lock.release();
+  }
+}
+
 /**
  * Moves a fully built staging dir to `snapshots/<snapshotId>/` (never overwriting: snapshots are
  * immutable) and atomically publishes manifest.json. Stage under the snapshots root (e.g.
@@ -230,6 +342,7 @@ export function publishSnapshotFromStaging(
   if (tryLstat(finalDir)) {
     throw new Error(`Immutable snapshot directory already exists: ${finalDir}`);
   }
+  recordRollbackBackup(snapshotsRoot, activeSnapshotId(dataDir));
   renameSync(staging, finalDir);
 
   const manifest: Manifest = {
@@ -245,8 +358,9 @@ export function publishSnapshotFromStaging(
 }
 
 /**
- * Deletes a snapshot dir only when it is (1) not referenced by manifest.json or `activeSnapshotId`,
- * (2) outside the `keepRecentCount` newest, and (3) strictly older than `minAgeMs`.
+ * Preserves active snapshots and the newest retained refresh backup and its target.
+ * Other snapshots can age out once they fall outside the recent window.
+ * Call under the data directory's writer lock when the root has active publishers.
  */
 export function gcSnapshots(
   dataDir: string,
@@ -266,12 +380,9 @@ export function gcSnapshots(
 
   const protectedIds = new Set<string>();
   if (opts.activeSnapshotId) protectedIds.add(opts.activeSnapshotId);
-  const manifestPath = join(resolve(dataDir), "manifest.json");
-  if (existsSync(manifestPath)) {
-    // A corrupt manifest throws here, aborting GC rather than guessing what is live.
-    const manifest = ManifestSchema.parse(JSON.parse(readFileSync(manifestPath, "utf8")));
-    protectedIds.add(manifest.snapshot_id);
-  }
+  // A corrupt manifest throws here, aborting GC rather than guessing what is live.
+  const currentId = activeSnapshotId(dataDir);
+  if (currentId) protectedIds.add(currentId);
 
   const snapshots = readdirSync(snapshotsRoot, { withFileTypes: true })
     .filter((entry) => !entry.name.startsWith(".") && entry.isDirectory())
@@ -280,6 +391,19 @@ export function gcSnapshots(
       mtimeMs: lstatSync(join(snapshotsRoot, entry.name)).mtimeMs,
     }))
     .sort((a, b) => b.mtimeMs - a.mtimeMs || a.name.localeCompare(b.name));
+
+  const newestBackup = findRollbackBackup(
+    snapshotsRoot,
+    currentId,
+    recordedRollbackSnapshotId(dataDir),
+  );
+  if (newestBackup) {
+    // Parse before deleting anything. A corrupt backup should never unpin an unknown target.
+    const backup = manifestFromFile(newestBackup.path);
+    assertValidSnapshotId(backup.snapshot_id);
+    protectedIds.add(newestBackup.snapshotId);
+    protectedIds.add(backup.snapshot_id);
+  }
 
   const deleted: string[] = [];
   const kept: string[] = [];

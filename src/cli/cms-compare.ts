@@ -1,8 +1,7 @@
-import { createReadStream } from "node:fs";
-import { parse } from "csv-parse";
 import type { HospitalEntryConfig, HospitalRow } from "../shared/ingest-schemas.js";
 import { type QualityMeasure, QualityMeasureSchema } from "../shared/schemas.js";
 import { fetchJson } from "./http.js";
+import { streamReferenceCsv } from "./reference-csv.js";
 
 const DKAN_METASTORE = "https://data.cms.gov/provider-data/api/1/metastore/schemas/dataset/items";
 
@@ -28,7 +27,45 @@ export class UnmappedScoreUnitError extends Error {
 type ScoreUnit = QualityMeasure["score_unit"];
 type Scope = QualityMeasure["scope"];
 type Direction = QualityMeasure["direction"];
-type CsvRow = Record<string, string>;
+
+const GENERAL_INFO_COLUMNS = [
+  "Facility ID",
+  "Facility Name",
+  "Hospital Type",
+  "Address",
+  "City/Town",
+  "State",
+  "ZIP Code",
+  "Hospital overall rating",
+  "Hospital overall rating footnote",
+] as const;
+const COMPLICATION_COLUMNS = [
+  "Facility ID",
+  "Measure ID",
+  "Measure Name",
+  "Score",
+  "Start Date",
+  "End Date",
+  "Compared to National",
+  "Lower Estimate",
+  "Higher Estimate",
+  "Denominator",
+  "Footnote",
+] as const;
+const HCAHPS_COLUMNS = [
+  "Facility ID",
+  "HCAHPS Measure ID",
+  "HCAHPS Question",
+  "HCAHPS Answer Description",
+  "Patient Survey Star Rating",
+  "Patient Survey Star Rating Footnote",
+  "HCAHPS Answer Percent",
+  "HCAHPS Answer Percent Footnote",
+  "HCAHPS Linear Mean Value",
+  "Number of Completed Surveys",
+  "Start Date",
+  "End Date",
+] as const;
 
 // ---------------------------------------------------------------------------------------------
 // Complications and Deaths (ynj2-r877): every measure is lower-is-better.
@@ -67,8 +104,8 @@ const COMPLICATION_MEASURES: ReadonlyMap<string, ComplicationMeta> = new Map([
 // ---------------------------------------------------------------------------------------------
 
 type HcahpsMeta = {
-  valueColumn: string;
-  footnoteColumn: string | null;
+  valueColumn: (typeof HCAHPS_COLUMNS)[number];
+  footnoteColumn: (typeof HCAHPS_COLUMNS)[number] | null;
   score_unit: ScoreUnit;
   direction: Direction | "neutral";
 };
@@ -199,35 +236,20 @@ const HCAHPS_MEASURES = buildHcahpsCatalog();
 // Shared CSV helpers
 // ---------------------------------------------------------------------------------------------
 
-/** Streams a CSV as raw trimmed strings (no casting, so leading-zero CCNs survive). */
-async function* streamCsv(filePath: string): AsyncGenerator<CsvRow> {
-  const input = createReadStream(filePath);
-  const parser = parse({ columns: true, bom: true, trim: true, cast: false });
-  input.on("error", (err) => parser.destroy(err));
-  input.pipe(parser);
-  try {
-    for await (const record of parser) yield record as CsvRow;
-  } finally {
-    // An early throw/return from the consumer must not leak the open file descriptor.
-    input.destroy();
-    parser.destroy();
-  }
+function facilityId(raw: string, dataset: string): string {
+  if (!/^[A-Z0-9]{6}$/.test(raw)) throw new Error(`${dataset}: invalid Facility ID "${raw}"`);
+  return raw;
 }
 
-function col(row: CsvRow, name: string, datasetId: string): string {
-  const value = row[name];
-  if (value === undefined) {
-    throw new Error(`CMS dataset ${datasetId} is missing expected column "${name}"`);
+const NUMERIC = /^-?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?$/;
+
+function toNumberOrNull(raw: string, column: string, dataset: string): number | null {
+  if (raw === "" || raw === "Not Available" || raw === "Not Applicable") return null;
+  const value = Number(raw.replaceAll(",", ""));
+  if (!NUMERIC.test(raw) || !Number.isFinite(value)) {
+    throw new Error(`${dataset}: invalid ${column} "${raw}"`);
   }
   return value;
-}
-
-const NUMERIC = /^-?\d+(\.\d+)?$/;
-
-/** "Not Available" / "Not Applicable" / "" / any non-numeric text -> null. */
-function toNumberOrNull(raw: string): number | null {
-  const cleaned = raw.replaceAll(",", "");
-  return NUMERIC.test(cleaned) ? Number(cleaned) : null;
 }
 
 const emptyToNull = (raw: string): string | null => (raw === "" ? null : raw);
@@ -258,27 +280,30 @@ export async function parseGeneralInfoCsv(
     modifiedDate?: string;
   } = {},
 ): Promise<{ hospitals: HospitalRow[]; qualityMeasures: QualityMeasure[] }> {
-  const ds = CMS_DATASET_IDS.generalInfo;
+  const ds = `CMS dataset ${CMS_DATASET_IDS.generalInfo}`;
   const configByCcn = new Map((opts.hospitalConfigs ?? []).map((h) => [h.ccn, h]));
   const hospitals: HospitalRow[] = [];
   const qualityMeasures: QualityMeasure[] = [];
 
-  for await (const row of streamCsv(filePath)) {
-    const ccn = col(row, "Facility ID", ds);
+  for await (const row of streamReferenceCsv(filePath, ds, GENERAL_INFO_COLUMNS)) {
+    const ccn = facilityId(row["Facility ID"], ds);
+    const ratingRaw = row["Hospital overall rating"];
+    const rating = toNumberOrNull(ratingRaw, "Hospital overall rating", ds);
+    if (!row["Facility Name"].trim() || !row["Hospital Type"].trim()) {
+      throw new Error(`${ds}: missing facility name or hospital type for ${ccn}`);
+    }
     if (!wanted(ccn, opts.targetCcns)) continue;
     const config = configByCcn.get(ccn);
-    const ratingRaw = col(row, "Hospital overall rating", ds);
-    const rating = toNumberOrNull(ratingRaw);
 
     hospitals.push({
       ccn,
-      hospital_name: col(row, "Facility Name", ds),
-      hospital_type: col(row, "Hospital Type", ds),
+      hospital_name: row["Facility Name"],
+      hospital_type: row["Hospital Type"],
       health_system: config?.health_system ?? null,
-      address: emptyToNull(col(row, "Address", ds)) ?? config?.address ?? null,
-      city: emptyToNull(col(row, "City/Town", ds)) ?? config?.city ?? null,
-      state: emptyToNull(col(row, "State", ds)) ?? config?.state ?? null,
-      zip_code: emptyToNull(col(row, "ZIP Code", ds)) ?? config?.zip_code ?? null,
+      address: emptyToNull(row.Address) ?? config?.address ?? null,
+      city: emptyToNull(row["City/Town"]) ?? config?.city ?? null,
+      state: emptyToNull(row.State) ?? config?.state ?? null,
+      zip_code: emptyToNull(row["ZIP Code"]) ?? config?.zip_code ?? null,
       lat: config?.lat ?? null,
       lon: config?.lon ?? null,
       overall_rating: rating,
@@ -301,7 +326,7 @@ export async function parseGeneralInfoCsv(
         lower_estimate: null,
         higher_estimate: null,
         denominator: null,
-        footnote: emptyToNull(col(row, "Hospital overall rating footnote", ds)),
+        footnote: emptyToNull(row["Hospital overall rating footnote"]),
       } satisfies QualityMeasure),
     );
   }
@@ -312,35 +337,41 @@ export async function parseComplicationsCsv(
   filePath: string,
   opts: { targetCcns?: ReadonlySet<string> } = {},
 ): Promise<QualityMeasure[]> {
-  const ds = CMS_DATASET_IDS.complications;
+  const datasetId = CMS_DATASET_IDS.complications;
+  const ds = `CMS dataset ${datasetId}`;
   const out: QualityMeasure[] = [];
 
-  for await (const row of streamCsv(filePath)) {
-    // Validate every row's measure ID before filtering so a new CMS measure never slips through.
-    const measureId = col(row, "Measure ID", ds);
+  for await (const row of streamReferenceCsv(filePath, ds, COMPLICATION_COLUMNS)) {
+    const measureId = row["Measure ID"];
     const meta = COMPLICATION_MEASURES.get(measureId);
-    if (!meta) throw new UnmappedScoreUnitError(ds, measureId);
+    if (!meta) throw new UnmappedScoreUnitError(datasetId, measureId);
 
-    const ccn = col(row, "Facility ID", ds);
+    const ccn = facilityId(row["Facility ID"], ds);
+    const reportingPeriod = `${normalizeDate(row["Start Date"])}..${normalizeDate(row["End Date"])}`;
+    const score = toNumberOrNull(row.Score, "Score", ds);
+    const lowerEstimate = toNumberOrNull(row["Lower Estimate"], "Lower Estimate", ds);
+    const higherEstimate = toNumberOrNull(row["Higher Estimate"], "Higher Estimate", ds);
+    const denominator = toNumberOrNull(row.Denominator, "Denominator", ds);
+    if (!row["Measure Name"].trim())
+      throw new Error(`${ds}: missing measure name for ${measureId}`);
     if (!wanted(ccn, opts.targetCcns)) continue;
 
-    const scoreRaw = col(row, "Score", ds);
     out.push(
       QualityMeasureSchema.parse({
         facility_id: ccn,
         measure_id: measureId,
-        measure_label: col(row, "Measure Name", ds),
-        score_raw: scoreRaw,
-        score_numeric: toNumberOrNull(scoreRaw),
+        measure_label: row["Measure Name"],
+        score_raw: row.Score,
+        score_numeric: score,
         score_unit: meta.score_unit,
         scope: meta.scope,
         direction: "lower_is_better",
-        reporting_period: `${normalizeDate(col(row, "Start Date", ds))}..${normalizeDate(col(row, "End Date", ds))}`,
-        compared_to_national: emptyToNull(col(row, "Compared to National", ds)),
-        lower_estimate: toNumberOrNull(col(row, "Lower Estimate", ds)),
-        higher_estimate: toNumberOrNull(col(row, "Higher Estimate", ds)),
-        denominator: toNumberOrNull(col(row, "Denominator", ds)),
-        footnote: emptyToNull(col(row, "Footnote", ds)),
+        reporting_period: reportingPeriod,
+        compared_to_national: emptyToNull(row["Compared to National"]),
+        lower_estimate: lowerEstimate,
+        higher_estimate: higherEstimate,
+        denominator,
+        footnote: emptyToNull(row.Footnote),
       } satisfies QualityMeasure),
     );
   }
@@ -351,35 +382,45 @@ export async function parseHcahpsCsv(
   filePath: string,
   opts: { targetCcns?: ReadonlySet<string> } = {},
 ): Promise<QualityMeasure[]> {
-  const ds = CMS_DATASET_IDS.hcahps;
+  const datasetId = CMS_DATASET_IDS.hcahps;
+  const ds = `CMS dataset ${datasetId}`;
   const out: QualityMeasure[] = [];
 
-  for await (const row of streamCsv(filePath)) {
-    const measureId = col(row, "HCAHPS Measure ID", ds);
+  for await (const row of streamReferenceCsv(filePath, ds, HCAHPS_COLUMNS)) {
+    const measureId = row["HCAHPS Measure ID"];
     const meta = HCAHPS_MEASURES.get(measureId);
-    if (!meta) throw new UnmappedScoreUnitError(ds, measureId);
+    if (!meta) throw new UnmappedScoreUnitError(datasetId, measureId);
 
-    const ccn = col(row, "Facility ID", ds);
+    const ccn = facilityId(row["Facility ID"], ds);
+    const reportingPeriod = `${normalizeDate(row["Start Date"])}..${normalizeDate(row["End Date"])}`;
+    const scoreRaw = row[meta.valueColumn];
+    const score = toNumberOrNull(scoreRaw, meta.valueColumn, ds);
+    const denominator = toNumberOrNull(
+      row["Number of Completed Surveys"],
+      "Number of Completed Surveys",
+      ds,
+    );
+    const label = row["HCAHPS Question"] || row["HCAHPS Answer Description"];
+    if (!label.trim())
+      throw new Error(`${ds}: missing HCAHPS question and answer for ${measureId}`);
     if (meta.direction === "neutral" || !wanted(ccn, opts.targetCcns)) continue;
 
-    const scoreRaw = col(row, meta.valueColumn, ds);
-    const question = col(row, "HCAHPS Question", ds);
     out.push(
       QualityMeasureSchema.parse({
         facility_id: ccn,
         measure_id: measureId,
-        measure_label: question || col(row, "HCAHPS Answer Description", ds),
+        measure_label: label,
         score_raw: scoreRaw,
-        score_numeric: toNumberOrNull(scoreRaw),
+        score_numeric: score,
         score_unit: meta.score_unit,
         scope: "hospital_wide",
         direction: meta.direction,
-        reporting_period: `${normalizeDate(col(row, "Start Date", ds))}..${normalizeDate(col(row, "End Date", ds))}`,
+        reporting_period: reportingPeriod,
         compared_to_national: null,
         lower_estimate: null,
         higher_estimate: null,
-        denominator: toNumberOrNull(col(row, "Number of Completed Surveys", ds)),
-        footnote: meta.footnoteColumn ? emptyToNull(col(row, meta.footnoteColumn, ds)) : null,
+        denominator,
+        footnote: meta.footnoteColumn ? emptyToNull(row[meta.footnoteColumn]) : null,
       } satisfies QualityMeasure),
     );
   }

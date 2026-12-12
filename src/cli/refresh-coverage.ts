@@ -8,11 +8,8 @@ import {
 import { withConnection } from "../server/db.js";
 import type { Snapshot } from "../server/manifest.js";
 import type { HospitalEntryConfig, HospitalsConfig } from "../shared/ingest-schemas.js";
-import {
-  COMPARABILITY_POLICY_V1,
-  type FinancialAidConfigSchema,
-  FinancialAidPolicySchema,
-} from "../shared/schemas.js";
+import { type FinancialAidConfigSchema, FinancialAidPolicySchema } from "../shared/schemas.js";
+import { NUMERIC_QUALITY_SCORE_SQL, usablePriceMrfsSql } from "./coverage-sql.js";
 
 type HospitalCoverage = {
   ccn: string;
@@ -38,20 +35,13 @@ export async function readRefreshCoverage(
     const hospitalRows = await rows<HospitalCoverageRow>(
       conn,
       `WITH priced_mrfs AS (
-        SELECT DISTINCT i.mrf_id
-        FROM rates r JOIN items i USING (item_id) JOIN mrf_sources s USING (mrf_id)
-        WHERE r.amount_usd IS NOT NULL
-          AND r.amount_usd <> ${COMPARABILITY_POLICY_V1.sentinel_amount_usd}
-          AND NOT coalesce(r.sentinel_excluded, false)
-          AND NOT coalesce(r.low_volume, false)
-          AND NOT coalesce(i.is_package, false)
+        SELECT p.mrf_id FROM (${usablePriceMrfsSql()}) p SEMI JOIN mrf_sources USING (mrf_id)
       )
       SELECT h.ccn, h.health_system,
         EXISTS (SELECT 1 FROM mrf_to_ccn m JOIN priced_mrfs p USING (mrf_id)
                 WHERE m.ccn = h.ccn) AS prices,
-        (coalesce(h.overall_rating BETWEEN 1 AND 5, false)
-          OR EXISTS (SELECT 1 FROM quality_measures q
-                     WHERE q.facility_id = h.ccn AND q.score_numeric IS NOT NULL)) AS cms_quality,
+        EXISTS (SELECT 1 FROM quality_measures q
+                WHERE q.facility_id = h.ccn AND ${NUMERIC_QUALITY_SCORE_SQL}) AS cms_quality,
         ARRAY(SELECT DISTINCT mrf_id FROM mrf_to_ccn m
               WHERE m.ccn = h.ccn ORDER BY mrf_id) AS mrf_ids
       FROM hospitals h ORDER BY h.ccn`,

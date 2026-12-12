@@ -4,7 +4,10 @@ import http from "node:http";
 import net from "node:net";
 import { ChatAnthropic } from "@langchain/anthropic";
 import { ChatOpenAI } from "@langchain/openai";
-import { describe, expect, it, vi } from "vitest";
+import type { ConfigurableModel } from "langchain/chat_models/universal";
+import { MockAgent, Pool } from "undici";
+import { assert, describe, expect, it, vi } from "vitest";
+import { defaultChatModelFactory, readAiConfig } from "../src/server/ai-config.js";
 import { createBriefSelectionSchema } from "../src/shared/schemas.js";
 
 const schema = createBriefSelectionSchema(
@@ -109,6 +112,57 @@ describe.each(providers)("$name adapter + createBriefSelectionSchema", ({ make, 
     await expect(invoke(fetch)).rejects.toMatchObject({ status });
     expect(fetch).toHaveBeenCalledOnce();
   });
+});
+
+it("constructs a tagged Ollama model on loopback despite endpoint overrides", async () => {
+  vi.stubEnv("OLLAMA_BASE_URL", "https://example.invalid");
+  vi.stubEnv("OLLAMA_HOST", "https://example.invalid");
+  try {
+    const config = readAiConfig({ FAIRCARE_AI_MODEL: "ollama:faircare-test:offline" });
+    assert(config.enabled);
+    const model = await defaultChatModelFactory(config);
+    const adapter = await (model as ConfigurableModel)._getModelInstance();
+    expect(adapter).toMatchObject({
+      model: "faircare-test:offline",
+      baseUrl: "http://127.0.0.1:11434",
+    });
+    const runnable = model.withStructuredOutput(schema, { name: "brief_selection" });
+    expect(runnable.invoke).toBeTypeOf("function");
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
+it("uses a direct, redirect-free transport for Ollama and rejects an off-host request", async () => {
+  const config = readAiConfig({ FAIRCARE_AI_MODEL: "ollama:faircare-test:offline" });
+  assert(config.enabled);
+  const model = await defaultChatModelFactory(config);
+  const adapter = await (model as ConfigurableModel)._getModelInstance();
+  const { ChatOllama } = await import("@langchain/ollama");
+  assert(adapter instanceof ChatOllama);
+
+  const mock = new MockAgent();
+  mock.disableNetConnect();
+  const loopback = mock.get("http://127.0.0.1:11434");
+  loopback.intercept({ path: "/api/tags" }).reply(200, { models: [] });
+  loopback.intercept({ path: "/api/tags" }).reply(307, "", {
+    headers: { location: "https://example.invalid" },
+  });
+  const dispatch = vi
+    .spyOn(Pool.prototype, "dispatch")
+    .mockImplementation((options, handler) => mock.dispatch(options, handler));
+  try {
+    await expect(adapter.client.list()).resolves.toEqual({ models: [] });
+    await expect(adapter.client.list()).rejects.toMatchObject({
+      cause: { message: "unexpected redirect" },
+    });
+    await expect(adapter.client.webSearch({ query: "placeholder" })).rejects.toThrow(/loopback/);
+    expect(dispatch).toHaveBeenCalledTimes(2);
+    expect(mock.pendingInterceptors()).toEqual([]);
+  } finally {
+    dispatch.mockRestore();
+    await mock.close();
+  }
 });
 
 describe("offline guard", () => {
