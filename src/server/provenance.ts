@@ -3,6 +3,7 @@ import {
   type ProvenanceQuery,
   type ProvenanceResult,
   ProvenanceResultSchema,
+  parseAllowedPolicyUrl,
   type VerifiedFinancialAidEntry,
 } from "../shared/schemas.js";
 import {
@@ -111,6 +112,21 @@ export async function runProvenanceQuery(
     mrfsByCcn.set(m.ccn, ids);
   }
 
+  // The raw field belongs to the entire file. A shared file must be safe for
+  // every mapped hospital, including mappings outside a scoped request.
+  const sourcePolicyUrl = (mrfId: string) => {
+    const url = aidInputs.mrfPolicyUrls.get(mrfId);
+    if (!url) return null;
+    const mapped = mappings.filter((m) => m.mrf_id === mrfId);
+    return mapped.length &&
+      mapped.every(
+        ({ ccn }) =>
+          parseAllowedPolicyUrl(url, allowedHostsByCcn?.get(ccn) ?? allowedPolicyHosts) !== null,
+      )
+      ? url
+      : null;
+  };
+
   return ProvenanceResultSchema.parse({
     snapshot_id: snapshot.snapshot_id,
     is_synthetic_demo: snapshot.is_synthetic_demo,
@@ -118,7 +134,7 @@ export async function runProvenanceQuery(
     created_at: snapshot.created_at,
     mrf_sources: sources.map((s) => ({
       ...s,
-      financial_aid_policy_url: aidInputs.mrfPolicyUrls.get(s.mrf_id) ?? null,
+      financial_aid_policy_url: sourcePolicyUrl(s.mrf_id),
       dropped_unmapped_code_rows: toSafeNumber(s.dropped_unmapped_code_rows),
       ccn_mappings: mappings.filter((m) => m.mrf_id === s.mrf_id).map(({ mrf_id: _, ...m }) => m),
     })),

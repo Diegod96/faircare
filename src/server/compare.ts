@@ -335,11 +335,16 @@ export function createFinancialAidResolver(
       : verified.get(aidKey({ ...row, pdf_sha256: row.pdf_sha256, page_number: row.page_number }));
   const rank = (row: FinancialAidPolicy) =>
     row.doc_type === "html_link" ? 0 : verifiedFor(row) ? 2 : 1;
+  const failedUrls = new Set([...inputs.lookupFailures.values()].map((f) => f.requested_url_key));
   const byCcn = new Map<string, FinancialAidPolicy>();
   for (const raw of inputs.policies) {
     const parsed = FinancialAidPolicySchema.safeParse(raw);
     if (!parsed.success) continue;
     const row = parsed.data;
+    // A partial retry may leave another hospital's previously saved link in
+    // the snapshot. Retain verified PDF evidence through transient outages.
+    const key = policyLookupUrlKey(row.policy_url);
+    if (key !== null && failedUrls.has(key) && !verifiedFor(row)) continue;
     const prev = byCcn.get(row.ccn);
     if (!prev || rank(row) > rank(prev)) byCcn.set(row.ccn, row);
   }

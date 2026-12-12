@@ -1449,6 +1449,19 @@ it("suppresses failed shared links across refreshes, scoped queries, and a later
       new Map([[failedCcn, { outcome: "failed", requested_url_key: sha(empty) }]]),
     );
     await expectLinks(true);
+    const snapshot = loadManifest(dir);
+    const revoked = createApp({
+      db,
+      snapshot,
+      financialAid: { allowed_policy_hosts: [], entries: [] },
+      ai: { env: {} },
+    });
+    const raw = await revoked.request(
+      `/api/provenance?snapshot_id=${snapshot.snapshot_id}&ccn=${siblingCcn}`,
+    );
+    expect(ProvenanceResultSchema.parse(await raw.json()).mrf_sources).toMatchObject([
+      { mrf_id: "M2", financial_aid_policy_url: null },
+    ]);
 
     const emptySite = mockSite({
       [rejected]: redirectTo(working),
@@ -1458,6 +1471,30 @@ it("suppresses failed shared links across refreshes, scoped queries, and a later
     expect(emptySite.calls).toEqual([rejected, working]);
     expect(await readAidRows(loadManifest(dir).files.financial_aid_policies)).toEqual([]);
     await expectLinks(false);
+
+    // The sibling still has an HTML row when only the first CCN is retried.
+    writeHospitals(
+      dir,
+      [blockedCcn, siblingCcn].map((ccn) => ({
+        ...hospital(ccn, null),
+        health_system: "Synthetic Valley Health System",
+      })),
+    );
+    for (const failedSite of [site, emptySite]) {
+      await runCharityCareIngest({
+        ...options,
+        fetchImpl: mockSite({ [rejected]: body(HTML, "text/html") }).fetchImpl,
+      });
+      await runCharityCareIngest({
+        ...options,
+        ccns: [blockedCcn],
+        fetchImpl: failedSite.fetchImpl,
+      });
+      expect(await readAidRows(loadManifest(dir).files.financial_aid_policies)).toMatchObject([
+        { ccn: siblingCcn, doc_type: "html_link", policy_url: rejected },
+      ]);
+      await expectLinks(false);
+    }
   } finally {
     db.closeSync();
   }
