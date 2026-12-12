@@ -17,7 +17,13 @@ const KIND_HEADING: Record<string, string> = {
   caveat: "Keep in mind",
 };
 
-function SourceDisclosure({ claim }: { claim: BriefClaim }) {
+function SourceDisclosure({
+  claim,
+  onRefreshSnapshot,
+}: {
+  claim: BriefClaim;
+  onRefreshSnapshot?: () => void;
+}) {
   const [open, setOpen] = useState(false);
   const s = claim.source;
   return (
@@ -33,6 +39,7 @@ function SourceDisclosure({ claim }: { claim: BriefClaim }) {
         </p>
         {open && (
           <ProvenancePanel
+            onRefreshSnapshot={onRefreshSnapshot}
             params={{
               snapshot_id: s.snapshot_id,
               mrf_id: claim.mrf_id,
@@ -47,7 +54,13 @@ function SourceDisclosure({ claim }: { claim: BriefClaim }) {
   );
 }
 
-function ClaimList({ claims }: { claims: BriefClaim[] }) {
+function ClaimList({
+  claims,
+  onRefreshSnapshot,
+}: {
+  claims: BriefClaim[];
+  onRefreshSnapshot?: () => void;
+}) {
   return (
     <ul className="space-y-3">
       {claims.map((c) => (
@@ -56,7 +69,7 @@ function ClaimList({ claims }: { claims: BriefClaim[] }) {
             <span className="mr-1 font-semibold">{KIND_HEADING[c.kind]}:</span>
           )}
           {c.text}
-          <SourceDisclosure claim={c} />
+          <SourceDisclosure claim={c} onRefreshSnapshot={onRefreshSnapshot} />
         </li>
       ))}
     </ul>
@@ -146,14 +159,14 @@ export function BriefAndScripts({
             {server.disclosure}
           </p>
         )}
-        <ClaimList claims={main} />
+        <ClaimList claims={main} onRefreshSnapshot={onRefreshSnapshot} />
         {summaries.length > 0 && (
           <details>
             <summary className="cursor-pointer text-sm font-medium">
               Hospital-by-hospital summary ({summaries.length})
             </summary>
             <div className="mt-3">
-              <ClaimList claims={summaries} />
+              <ClaimList claims={summaries} onRefreshSnapshot={onRefreshSnapshot} />
             </div>
           </details>
         )}

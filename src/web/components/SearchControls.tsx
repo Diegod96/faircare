@@ -10,7 +10,9 @@ import {
 } from "../../shared/schemas.js";
 import { friendlyError, interpretQueryApi, SNAPSHOT_UPDATED_MESSAGE } from "../api.js";
 import {
+  drugBillingKey,
   drugBillingOptions,
+  drugModifierOptions,
   formatAmountBasis,
   formatBillingClass,
   formatDrugBilling,
@@ -251,7 +253,7 @@ export function SearchControls(props: {
   selectedProc: Procedure | undefined;
   onSelectProc: (p: Procedure) => void;
   params: SearchParams;
-  onChange: (p: SearchParams) => void;
+  onChange: (p: SearchParams, field?: "billing" | "measure") => void;
   /** Enables the plain-language helper; called only after the patient clicks Apply. */
   onApplyInterpreted?: ApplyInterpreted;
   ai?: AiStatus | null;
@@ -265,21 +267,34 @@ export function SearchControls(props: {
   const hospitalBasis = ["discounted_cash", "gross_charge", "deidentified_min", "deidentified_max"];
   const methods = withCurrent(proc?.available_methodologies ?? [], p.methodology);
   const relaxed = p.tier === "relaxed";
-  const showDrugBilling = proc?.code_type === "NDC" || !!proc?.available_drug_billing.length;
+  const showDrugBilling =
+    proc?.code_type === "NDC" ||
+    !!proc?.available_drug_billing.length ||
+    !!proc?.available_relaxed_drug_billing?.length;
   const drugOptions = drugBillingOptions(proc, p);
-  const drugKey = (pair: Pick<SearchParams, "drug_unit" | "drug_type">) =>
-    JSON.stringify([pair.drug_unit, pair.drug_type]);
+  const modifierOptions = drugModifierOptions(proc, p);
+  const modifiersRelaxed = relaxed && p.relaxed_dimensions.includes("modifiers");
+  const showModifiers =
+    showDrugBilling && (modifiersRelaxed || modifierOptions.some((m) => m !== null));
   const drugChoiceNeeded = !isReadyToCompare(p);
+  const drugChoice = p.relaxed_dimensions.includes("drug_unit")
+    ? "billing unit type"
+    : p.relaxed_dimensions.includes("drug_type")
+      ? "billing quantity"
+      : "billing unit and type";
 
   const setTier = (on: boolean) =>
-    onChange({
-      ...p,
-      tier: on ? "relaxed" : "strict",
-      relaxed_dimensions: on ? ["methodology"] : [],
-    });
+    onChange(
+      syncParamsForDrugBilling(
+        { ...p, tier: on ? "relaxed" : "strict", relaxed_dimensions: on ? ["methodology"] : [] },
+        proc,
+      ),
+    );
   const toggleDim = (d: RelaxableField, on: boolean) => {
     const dims = on ? [...p.relaxed_dimensions, d] : p.relaxed_dimensions.filter((x) => x !== d);
-    if (dims.length > 0) onChange({ ...p, relaxed_dimensions: dims });
+    if (dims.length > 0) {
+      onChange(syncParamsForDrugBilling({ ...p, relaxed_dimensions: dims }, proc));
+    }
   };
 
   return (
@@ -458,6 +473,33 @@ export function SearchControls(props: {
             </select>
           )}
         </Field>
+        {showModifiers && (
+          <Field label="Billing modifiers">
+            {(id) => (
+              <select
+                id={id}
+                className="input"
+                value={modifiersRelaxed ? "" : (p.modifiers ?? "")}
+                disabled={modifiersRelaxed}
+                onChange={(e) =>
+                  onChange(
+                    syncParamsForDrugBilling({ ...p, modifiers: e.target.value || null }, proc),
+                  )
+                }
+              >
+                {modifiersRelaxed ? (
+                  <option value="">Any billing modifiers</option>
+                ) : (
+                  modifierOptions.map((m) => (
+                    <option key={m ?? ""} value={m ?? ""}>
+                      {m ?? "No billing modifiers"}
+                    </option>
+                  ))
+                )}
+              </select>
+            )}
+          </Field>
+        )}
         {showDrugBilling && (
           <Field label="Drug billing unit and type">
             {(id) => (
@@ -465,14 +507,15 @@ export function SearchControls(props: {
                 <select
                   id={id}
                   className="input"
-                  value={drugChoiceNeeded || drugOptions.length === 0 ? "" : drugKey(p)}
+                  value={isReadyToCompare(p) && drugOptions.length > 0 ? drugBillingKey(p) : ""}
                   disabled={drugOptions.length === 0}
                   aria-describedby={drugChoiceNeeded ? `${id}-help` : undefined}
                   onChange={(e) => {
-                    const option = drugOptions.find((pair) => drugKey(pair) === e.target.value);
+                    const option = drugOptions.find(
+                      (pair) => drugBillingKey(pair) === e.target.value,
+                    );
                     if (option) {
-                      const { drug_unit, drug_type } = option;
-                      onChange({ ...p, drug_unit, drug_type });
+                      onChange({ ...p, ...option }, "billing");
                     }
                   }}
                 >
@@ -481,12 +524,12 @@ export function SearchControls(props: {
                   )}
                   {drugOptions.length > 1 && (
                     <option value="" disabled>
-                      Choose a billing unit and type
+                      Choose a {drugChoice}
                     </option>
                   )}
                   {drugOptions.map((pair) => (
-                    <option key={drugKey(pair)} value={drugKey(pair)}>
-                      {formatDrugBilling(pair)}
+                    <option key={drugBillingKey(pair)} value={drugBillingKey(pair)}>
+                      {formatDrugBilling(pair, p.relaxed_dimensions)}
                     </option>
                   ))}
                 </select>
@@ -496,7 +539,7 @@ export function SearchControls(props: {
                     role="status"
                     className="text-xs text-slate-600 dark:text-slate-300"
                   >
-                    Choose the billing unit and type to compare prices.
+                    Choose the {drugChoice} to compare prices.
                   </p>
                 )}
               </>
@@ -514,11 +557,14 @@ export function SearchControls(props: {
                   (x) => `${x.measure_id}|${x.reporting_period}` === e.target.value,
                 );
                 if (m) {
-                  onChange({
-                    ...p,
-                    measure_id: m.measure_id,
-                    reporting_period: m.reporting_period,
-                  });
+                  onChange(
+                    {
+                      ...p,
+                      measure_id: m.measure_id,
+                      reporting_period: m.reporting_period,
+                    },
+                    "measure",
+                  );
                 }
               }}
             >
