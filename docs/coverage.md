@@ -1,10 +1,16 @@
 # Philadelphia snapshot coverage
 
+Update the live data root through [gated refresh](refresh.md). Refresh stages prices and policies
+and checks coverage before activating a new snapshot.
+
+```sh
+pnpm exec tsx src/cli/refresh.ts --data-dir data/raw/phl
+```
+
 Run the inventory check against the active snapshot using the repository's hospital config. The
 config lists 26 CMS Certification Numbers (CCNs) across 10 health systems.
 
 ```sh
-pnpm ingest:phl --data-dir data/raw/phl
 pnpm exec tsx src/cli/report-coverage.ts --data-dir data/raw/phl
 pnpm exec tsx src/cli/report-coverage.ts --data-dir data/raw/phl --require-quality --json
 pnpm report:cohorts --data-dir data/raw/phl --json
@@ -40,20 +46,22 @@ the Strict-Tier policy and counts qualifying services across distinct health sys
 
 ## Partial runs
 
-The full ingest publishes a snapshot after every selected hospital file succeeds. A failed ingest
-retains successfully parsed MRF caches for reuse. To validate a known-good subset, use explicit
-CCNs and a snapshot ID that identifies the subset. Check it against the full config to expose the
+To validate a subset through standalone ingest, use a separate data root and explicit CCNs.
+Standalone ingest publishes after every selected hospital file succeeds. A failed ingest retains
+successfully parsed MRF caches for reuse. Check the subset against the full config to see the
 remaining gaps.
 
 ```sh
-pnpm ingest:phl --data-dir data/raw/phl --ccns <comma-separated-ccns> --snapshot-id phl-subset-<date>
-pnpm exec tsx src/cli/report-coverage.ts --data-dir data/raw/phl --json
-pnpm report:cohorts --data-dir data/raw/phl --json
+subset_dir=data/raw/phl-subset
+pnpm ingest:phl --data-dir "$subset_dir" --ccns 390111,390223
+pnpm exec tsx src/cli/report-coverage.ts --data-dir "$subset_dir" --json
+pnpm report:cohorts --data-dir "$subset_dir" --json
 ```
 
 Use an empty data root to build a subset independently. Reusing a data root with parsed caches can
 avoid reparsing unchanged files, although ingest still downloads the sources to check their hashes.
 Ingest checks each cache's source row, downloaded hash, normalizer version, MRF and item links, and
-usable prices before reuse. It reparses the download when the cached files fail validation and replaces
-the cache after the new files pass. Identical downloads from different URLs can share a cache.
+usable prices before reuse. Every cached item must also have a valid linked code. Ingest reparses the
+download when validation fails and replaces the cache after the new files pass. Identical downloads
+from different URLs can share a cache.
 The manifest points to the latest successfully published snapshot in that root.

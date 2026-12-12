@@ -93,6 +93,20 @@ function harness(count = 2, { shared = false, sameSystem = false } = {}) {
   return { dataDir, configPath, manifestPath, routes, run, requests, log };
 }
 
+async function rewriteCachedParquet(path: string, query: string): Promise<void> {
+  const replacement = `${path}.tmp`;
+  const db = await createDb();
+  try {
+    await withConnection(db, async (conn) => {
+      await conn.run(`CREATE TEMP VIEW cached AS SELECT * FROM read_parquet(${sqlString(path)})`);
+      await conn.run(`COPY (${query}) TO ${sqlString(replacement)} (FORMAT PARQUET)`);
+    });
+  } finally {
+    db.closeSync();
+  }
+  renameSync(replacement, path);
+}
+
 describe("resilient hospital ingest", () => {
   it("repairs a swapped source before mapping two distinct MRFs to hospitals", async () => {
     const { dataDir, run } = harness();
@@ -146,17 +160,7 @@ describe("resilient hospital ingest", () => {
       mrfCacheDir(dataDir, mrf.sha256, baseline.mrf_cache_version),
       `${table}.parquet`,
     );
-    const replacement = `${path}.tmp`;
-    const db = await createDb();
-    try {
-      await withConnection(db, async (conn) => {
-        await conn.run(`CREATE TEMP VIEW cached AS SELECT * FROM read_parquet(${sqlString(path)})`);
-        await conn.run(`COPY (${query}) TO ${sqlString(replacement)} (FORMAT PARQUET)`);
-      });
-    } finally {
-      db.closeSync();
-    }
-    renameSync(replacement, path);
+    await rewriteCachedParquet(path, query);
 
     const repaired = await run("reparsed");
     expect(repaired.mrfs).toEqual([
@@ -169,6 +173,38 @@ describe("resilient hospital ingest", () => {
       }),
     ]);
     expect(log).toHaveBeenCalledWith(expect.stringContaining("reparsing cached MRF"));
+  });
+
+  it.each([
+    ["missing code", "SELECT * FROM cached WHERE billing_code <> '00200'"],
+    [
+      "blank billing code",
+      "SELECT * REPLACE (CASE WHEN billing_code = '00200' THEN chr(9) ELSE billing_code END AS billing_code) FROM cached",
+    ],
+    [
+      "blank code type",
+      "SELECT * REPLACE (CASE WHEN billing_code = '00200' THEN ' ' ELSE code_type END AS code_type) FROM cached",
+    ],
+  ])("reparses an otherwise usable cache with one item's %s", async (_case, query) => {
+    const { dataDir, routes, run } = harness(1);
+    routes.set(
+      ccns[0],
+      () => new Response(`${csv("100")}\nSecond service,00200,CPT,outpatient,facility,200`),
+    );
+    const baseline = await run("two-coded-items");
+    const [mrf] = baseline.mrfs;
+    if (!mrf) throw new Error("Expected one cached MRF");
+    expect(baseline.table_rows).toMatchObject({ items: 2, item_codes: 2, rates: 2 });
+    const path = join(
+      mrfCacheDir(dataDir, mrf.sha256, baseline.mrf_cache_version),
+      "item_codes.parquet",
+    );
+    await rewriteCachedParquet(path, query);
+
+    const repaired = await run("repaired-codes");
+    expect(repaired.mrfs.map(({ cache }) => cache)).toEqual(["miss"]);
+    expect(repaired.table_rows).toMatchObject({ items: 2, item_codes: 2, rates: 2 });
+    expect((await run("reused-codes")).mrfs.map(({ cache }) => cache)).toEqual(["hit"]);
   });
 
   it("reuses a validated cache when distinct source URLs serve identical bytes", async () => {

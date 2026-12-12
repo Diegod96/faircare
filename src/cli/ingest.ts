@@ -49,7 +49,7 @@ import {
   resolveDkanDistribution,
 } from "./cms-compare.js";
 import { type CmsHptParseResult, parseCmsHptTxt } from "./cms-hpt.js";
-import { usablePriceMrfsSql } from "./coverage-sql.js";
+import { codedItemsSql, usablePriceMrfsSql } from "./coverage-sql.js";
 import { AntiBotBlockError, downloadToFile, fetchText } from "./http.js";
 import { parseMrfCsv } from "./mrf-csv.js";
 import { parseMrfJson } from "./mrf-json.js";
@@ -560,12 +560,15 @@ async function readCachedMrfStats(conn: DuckDBConnection, cacheDir: string, cont
                     WHERE mrf_id IS DISTINCT FROM ${sqlString(mrfId)} OR item_id IS NULL)
                OR EXISTS (SELECT 1 FROM ${codes} ANTI JOIN ${items} USING (item_id))
                OR EXISTS (SELECT 1 FROM ${rates} ANTI JOIN ${items} USING (item_id)) AS mismatched_items,
+            EXISTS (SELECT 1 FROM ${items} ANTI JOIN (${codedItemsSql(codes)}) USING (item_id)) AS uncoded_items,
             (SELECT count(*) FROM ${items})::BIGINT AS items,
             (SELECT count(*) FROM ${codes})::BIGINT AS item_codes,
             (SELECT count(*) FROM ${rates})::BIGINT AS rates,
             EXISTS (${usablePriceMrfsSql(rates, items, codes)}) AS usable`,
   );
   if (!stats || stats.mismatched_items) throw new Error("Cached MRF contains mismatched items");
+  // The streaming normalizer emits codes for every item, including items without usable rates.
+  if (stats.uncoded_items) throw new Error("Cached MRF contains items without valid linked codes");
   if (!stats.usable)
     throw new UnusableMrfError("MRF has no usable dollar rates linked to coded items");
   const unmapped = await queryRows(
