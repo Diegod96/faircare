@@ -41,6 +41,7 @@ import {
   formatPercentileRank,
   formatReportingPeriod,
   isReadyToCompare,
+  type SearchParams,
   syncParamsForAmountBasis,
   syncParamsForDrugBilling,
   syncParamsForPayer,
@@ -563,6 +564,71 @@ describe("drug billing selection", () => {
     expect(
       syncParamsForPayer(selected, { ...context, payer_canonical: "aetna", mrf_count: 1 }, proc),
     ).toMatchObject({ drug_unit: null, drug_type: null });
+  });
+
+  it("releases only opted-in drug billing filters and deduplicates equivalent choices", () => {
+    const catalog = phlCatalog();
+    const context = {
+      payer_canonical: "independence_blue_cross",
+      line_of_business: "commercial",
+      billing_class: "facility",
+      amount_basis: "negotiated_dollar",
+      setting: "outpatient",
+      methodology: "fee schedule",
+      modifiers: "JW",
+      drug_unit: "1",
+      drug_type: "ML",
+    };
+    const proc = {
+      ...phlProcedure("00002-0800-01", {
+        code_type: "NDC",
+        available_drug_billing: [
+          context,
+          { ...context, setting: "inpatient", drug_unit: "2" },
+          { ...context, billing_class: "professional", drug_unit: "3" },
+          { ...context, methodology: "case rate", drug_unit: "4" },
+          { ...context, modifiers: "JZ" },
+          { ...context, payer_canonical: "aetna", drug_unit: "9" },
+          { ...context, line_of_business: "exchange", drug_unit: "9" },
+          { ...context, amount_basis: "v3_allowed_median", drug_unit: "9" },
+        ],
+      }),
+      available_relaxed_drug_billing: [{ ...context, drug_unit: null, drug_type: null }],
+    };
+    const initial = deriveInitialParams(catalog);
+    if (!initial) throw new Error("Missing initial comparison");
+    const strict = syncParamsForProcedure(initial, proc, catalog);
+    expect(strict).toMatchObject({ modifiers: "JW", drug_unit: "1", drug_type: "ML" });
+    const relaxed = {
+      ...strict,
+      tier: "relaxed",
+      relaxed_dimensions: [
+        "setting",
+        "billing_class",
+        "methodology",
+        "modifiers",
+        "code_set_signature",
+      ],
+    } satisfies SearchParams;
+    expect(drugBillingOptions(proc, relaxed)).toEqual([
+      { drug_unit: "1", drug_type: "ML" },
+      { drug_unit: "2", drug_type: "ML" },
+      { drug_unit: "3", drug_type: "ML" },
+      { drug_unit: "4", drug_type: "ML" },
+      { drug_unit: null, drug_type: null },
+    ]);
+    expect(isReadyToCompare(syncParamsForDrugBilling(relaxed, proc))).toBe(false);
+    const byType = {
+      ...relaxed,
+      relaxed_dimensions: [...relaxed.relaxed_dimensions, "drug_unit"],
+    } satisfies SearchParams;
+    expect(drugBillingOptions(proc, byType)).toEqual([
+      { drug_unit: null, drug_type: "ML" },
+      { drug_unit: null, drug_type: null },
+    ]);
+    expect(
+      syncParamsForDrugBilling({ ...byType, tier: "strict", relaxed_dimensions: [] }, proc),
+    ).toMatchObject({ modifiers: "JW", drug_unit: "1", drug_type: "ML" });
   });
 });
 

@@ -14,7 +14,12 @@ import type {
 /** Every comparison context dimension, spelled out (no defaults) so keys and URLs are total. */
 export type CompareParams = Required<Omit<CompareQueryInput, "snapshot_id">>;
 
-export type CatalogParams = { q: string; cms70_only: boolean; snapshot_id?: string };
+export type CatalogParams = {
+  q: string;
+  cms70_only: boolean;
+  snapshot_id?: string;
+  code_type?: string;
+};
 
 export type ProvenanceParams = {
   snapshot_id: string;
@@ -126,6 +131,7 @@ export function buildCompareUrl(params: CompareParams, snapshotId?: string | nul
 export function fetchCatalog(query: CatalogParams, signal?: AbortSignal) {
   const entries: [string, string][] = [];
   if (query.q.trim()) entries.push(["q", query.q.trim()]);
+  if (query.code_type) entries.push(["code_type", query.code_type]);
   if (query.cms70_only) entries.push(["cms70_only", "true"]);
   if (query.snapshot_id) entries.push(["snapshot_id", query.snapshot_id]);
   return getJson<CatalogResult>(`/api/catalog?${toQuery(entries)}`, signal);
