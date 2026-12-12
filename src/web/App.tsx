@@ -1,7 +1,14 @@
-import { keepPreviousData, skipToken, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  keepPreviousData,
+  type Query,
+  skipToken,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { useEffect, useId, useRef, useState } from "react";
 import type { ComparisonResult, HospitalResult, InsuranceMode } from "../shared/schemas.js";
 import {
+  ApiError,
   briefQueryKey,
   type CompareParams,
   compareQueryKey,
@@ -376,7 +383,35 @@ type ResultSelection = { key: string | null; hospital: string | null; source: st
 const sameProcedure = (a: Procedure, b: Procedure) =>
   a.code_type === b.code_type && a.billing_code === b.billing_code;
 
+const policyQuery = ({ queryKey }: Query) =>
+  queryKey[0] === "compare" || queryKey[0] === "brief" || queryKey[0] === "provenance";
+
+const failedPolicyQuery = (query: Query) =>
+  policyQuery(query) && query.state.error instanceof ApiError && query.state.error.status === 503;
+
+// All three endpoints share policy authorization. A refetch error leaves old
+// data in React Query, including copies in other panels and insurance modes.
+function usePolicyAvailability() {
+  const client = useQueryClient();
+  const cache = client.getQueryCache();
+  const [blocked, setBlocked] = useState(() => cache.getAll().some(failedPolicyQuery));
+  useEffect(() => {
+    const unsubscribe = cache.subscribe(({ query }) => {
+      if (failedPolicyQuery(query)) setBlocked(true);
+    });
+    if (cache.getAll().some(failedPolicyQuery)) setBlocked(true);
+    return unsubscribe;
+  }, [cache]);
+  return blocked
+    ? () => {
+        void client.resetQueries({ predicate: policyQuery });
+        setBlocked(false);
+      }
+    : null;
+}
+
 export function App() {
+  const retryPolicy = usePolicyAvailability();
   const queryClient = useQueryClient();
   const [theme, setTheme] = useTheme();
   const [searchInput, setSearchInput] = useState("");
@@ -525,6 +560,17 @@ export function App() {
       setSelection({ snapshotId, procedure: nextProc, params: next, explicitBilling });
     }
   };
+
+  if (retryPolicy)
+    return (
+      <main className="mx-auto max-w-6xl p-6">
+        <ErrorCard
+          message="We couldn't verify financial assistance policies. Retry to reload the comparison."
+          action="Retry"
+          onAction={retryPolicy}
+        />
+      </main>
+    );
 
   return (
     <div className="min-h-screen">
