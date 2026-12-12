@@ -58,6 +58,7 @@ test("switches insurance to cash and restores the negotiated comparison via pric
   await insurance.selectOption({ label: "Self-Pay / Uninsured" });
 
   await expect(priceType).toHaveValue("discounted_cash");
+  await page.getByText("Billing and quality filters").click();
   await expect(methodology).toBeDisabled();
   await expect(summary).toContainText("Self-Pay / Uninsured · Discounted cash price");
   await expect(summary).toContainText("Median N/A (single source)");
@@ -337,6 +338,7 @@ test("tabs through keyboard selection and source disclosure with the map offline
   await page.keyboard.press("Enter");
   await expect(disclosure).toHaveAttribute("aria-expanded", "true");
   await expect(source.getByRole("heading", { name: `Source for ${riverside}` })).toBeVisible();
+  await expect(source).toBeFocused();
   await expect(source).toContainText("Price file last updated: 2026-11-01");
   await expect(source).toContainText("Riverside Main Campus");
   await expect(source).toContainText("Code CPT 00100");
@@ -425,4 +427,104 @@ test("keyboard Close focuses the Hospitals heading when the source trigger is de
   await source.getByRole("button", { name: "Close" }).press("Enter");
   await expect(source).toHaveCount(0);
   await expect(hospitals.getByRole("heading", { name: "Hospitals", exact: true })).toBeFocused();
+});
+
+test("keeps the active comparison until a match is chosen and recovers from no matches", async ({
+  page,
+}) => {
+  const search = page.getByRole("searchbox");
+  const procedure = page.getByRole("combobox", { name: "Procedure", exact: true });
+  const summary = page.getByRole("list", { name: "Comparison summary" });
+  await expect(summary).toContainText("Median $1,100.00");
+  await search.fill("inpatient stay group");
+  const match = page.getByRole("button", { name: /inpatient stay group.*MS-DRG 001/i });
+  await expect(match).toBeVisible();
+  await expect(procedure).toHaveValue("CPT|00100");
+  await expect(summary).toContainText("Median $1,100.00");
+  await search.press("Tab");
+  await expect(match).toBeFocused();
+  await match.press("Enter");
+  await expect(procedure).toBeFocused();
+  await expect(procedure).toHaveValue("MS-DRG|001");
+  await expect(summary).toContainText("Median N/A (single source)");
+  await search.fill("zzzzzzzz");
+  await expect(page.getByRole("status").filter({ hasText: "No procedures match" })).toBeVisible();
+  await expect(match).toHaveCount(0);
+  await page.getByRole("button", { name: "Clear search" }).click();
+  await expect(search).toBeFocused();
+  await expect(search).toHaveValue("");
+  await expect(procedure.getByRole("option", { name: /CPT 00100/ })).toHaveCount(1);
+  await expect(procedure).toHaveValue("MS-DRG|001");
+  await expect(summary).toContainText("Median N/A (single source)");
+});
+
+test("jumps between filters and results and sorts within each group without losing selection", async ({
+  page,
+  isMobile,
+}) => {
+  if (isMobile) {
+    await page.getByRole("button", { name: "View results" }).click();
+    await expect(
+      page.getByRole("heading", { name: /Synthetic anesthesia service A/ }),
+    ).toBeFocused();
+  }
+  await page.getByRole("button", { name: "View hospitals" }).press("Enter");
+  await expect(page.getByRole("heading", { name: "Hospitals", exact: true })).toBeFocused();
+  const sort = page.getByRole("combobox", { name: "Sort each hospital group by" });
+  const rated = page.getByRole("radiogroup", { name: "Rated hospitals", exact: true });
+  const radios = rated.getByRole("radio");
+  const selected = rated.getByRole("radio", { name: new RegExp(riverside) });
+  await selected.click();
+  await expect(radios.first()).toContainText("Synthetic Valley General Hospital");
+  await sort.selectOption("highest");
+  // Summit and Harbor tie on median price. Keep their published order.
+  await expect(radios.first()).toContainText(summit);
+  await expect(radios.nth(1)).toContainText(harbor);
+  await expect(selected).toBeChecked();
+  await sort.selectOption("name");
+  await expect(radios.first()).toContainText(harbor);
+  await expect(
+    page.getByRole("radiogroup", { name: "Unrated specialty hospitals" }).getByRole("radio"),
+  ).toHaveCount(1);
+  await sort.selectOption("lowest");
+  await expect(radios.first()).toContainText("Synthetic Valley General Hospital");
+  await expect(selected).toBeChecked();
+  await page.getByRole("button", { name: "Back to filters" }).press("Enter");
+  await expect(page.getByRole("heading", { name: "Find a procedure" })).toBeFocused();
+});
+
+test("shows complete procedure and quality labels with keyboard access to optional controls", async ({
+  page,
+  isMobile,
+}) => {
+  if (isMobile) await page.setViewportSize({ width: 360, height: 800 });
+  const search = page.getByRole("region", { name: "Find a procedure" });
+  const helper = search.getByRole("textbox", { name: /Plain-language search helper/ });
+  await expect(helper).toHaveCount(0);
+  await search.getByText("Plain-language search helper", { exact: true }).press("Enter");
+  await expect(helper).toBeVisible();
+  await expect(search.getByRole("note")).toContainText("AI assistance is off");
+  await search.getByText("Billing and quality filters").press("Space");
+  const procedure = page.getByRole("combobox", { name: "Procedure", exact: true });
+  const measure = page.getByRole("combobox", { name: "CMS quality measure" });
+  for (const control of [procedure, measure]) {
+    const selected = await control.locator("option:checked").textContent();
+    if (!selected) throw new Error("Missing selected label");
+    const label = control
+      .locator("..")
+      .getByText(selected, { exact: true })
+      .filter({ visible: true });
+    await expect(label).toBeVisible();
+    expect(await label.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(
+      true,
+    );
+  }
+  await procedure.pressSequentially("synthetic inj");
+  await expect(procedure).toHaveValue("NDC|00002-0800-01");
+  await search.getByRole("searchbox").fill("00100");
+  const match = search.getByRole("button", { name: /CPT 00100/ });
+  await match.press("Enter");
+  await expect(procedure).toHaveValue("CPT|00100");
+  await expect(procedure).toBeFocused();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 });

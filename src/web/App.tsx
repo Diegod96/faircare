@@ -73,7 +73,7 @@ function useTheme() {
 
 function ThemeSwitcher({ theme, onChange }: { theme: Theme; onChange: (t: Theme) => void }) {
   return (
-    <fieldset className="inline-flex rounded-lg border border-slate-300 p-0.5 text-xs dark:border-slate-700">
+    <fieldset className="ml-auto inline-flex rounded-lg border border-slate-300 p-0.5 text-xs dark:border-slate-700">
       <legend className="sr-only">Color theme</legend>
       {(["system", "light", "dark"] as const).map((t) => (
         <button
@@ -81,7 +81,7 @@ function ThemeSwitcher({ theme, onChange }: { theme: Theme; onChange: (t: Theme)
           type="button"
           aria-pressed={theme === t}
           onClick={() => onChange(t)}
-          className={`rounded-md px-2.5 py-1 capitalize focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 ${
+          className={`min-h-8 rounded-md px-2.5 py-1 capitalize focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 ${
             theme === t
               ? "bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900"
               : "text-slate-600 dark:text-slate-300"
@@ -100,10 +100,10 @@ export function SyntheticDemoBanner() {
   return (
     <p
       role="note"
-      className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm font-medium text-amber-900 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-100"
+      className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-100"
     >
-      Synthetic Demo Data: these hospitals, prices, and ratings are fictional and for demonstration
-      only. Not medical, billing, or insurance advice.
+      <strong>Synthetic Demo Data.</strong> Hospitals, prices and ratings are fictional. This is not
+      medical, billing or insurance advice.
     </p>
   );
 }
@@ -144,10 +144,26 @@ export function SummaryChips({
   query: CompareParams;
 }) {
   return (
-    <ul className="flex flex-wrap gap-2" aria-label="Comparison summary">
-      <li className="chip">
+    <ul
+      className="flex flex-wrap items-center gap-x-4 gap-y-2 text-sm text-slate-700 dark:text-slate-200"
+      aria-label="Comparison summary"
+    >
+      <li className="w-full">
         {formatPayer(query.payer_canonical, query.line_of_business)} ·{" "}
         {formatAmountBasis(query.amount_basis)}
+      </li>
+      <li className="font-semibold text-lg tabular-nums text-teal-800 dark:text-teal-200">
+        {c.price_cohort_n >= 2 && c.cohort_p50 !== null
+          ? `Median ${formatUsd(c.cohort_p50)}`
+          : c.price_cohort_n === 1
+            ? "Median N/A (single source)"
+            : "Median N/A"}
+      </li>
+      <li>
+        {c.price_cohort_n} price file{c.price_cohort_n === 1 ? "" : "s"}
+      </li>
+      <li>
+        {c.rated_ccn_count} rated hospital{c.rated_ccn_count === 1 ? "" : "s"}
       </li>
       <li className="chip">
         {c.policy_tier === "relaxed" ? "Relaxed comparability" : "Strict comparability"}
@@ -160,19 +176,6 @@ export function SummaryChips({
           Relaxed: {formatRelaxableField(d)}
         </li>
       ))}
-      <li className="chip">
-        {c.price_cohort_n} price file{c.price_cohort_n === 1 ? "" : "s"}
-      </li>
-      <li className="chip">
-        {c.rated_ccn_count} rated hospital{c.rated_ccn_count === 1 ? "" : "s"}
-      </li>
-      <li className="chip">
-        {c.price_cohort_n >= 2 && c.cohort_p50 !== null
-          ? `Median ${formatUsd(c.cohort_p50)}`
-          : c.price_cohort_n === 1
-            ? "Median N/A (single source)"
-            : "Median N/A"}
-      </li>
     </ul>
   );
 }
@@ -228,7 +231,14 @@ export function CohortStateNotice(props: {
   return null;
 }
 
+function jumpTo(id: string) {
+  const target = document.getElementById(id);
+  target?.focus({ preventScroll: true });
+  target?.scrollIntoView({ block: "start" });
+}
+
 export function ComparisonView(props: {
+  procedureName?: string | null;
   comparison: ComparisonResult;
   query: CompareParams;
   selectedKey: string | null;
@@ -250,7 +260,8 @@ export function ComparisonView(props: {
   const sourcePanelId = useId();
   useEffect(() => {
     if (sourceFor) {
-      sourceRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      sourceRef.current?.focus({ preventScroll: true });
+      sourceRef.current?.scrollIntoView({ block: "start" });
     }
   }, [sourceFor]);
 
@@ -263,9 +274,31 @@ export function ComparisonView(props: {
 
   return (
     <div className="space-y-6">
-      <div className="space-y-2">
-        <p className="text-sm text-slate-600 dark:text-slate-300">{compareContextLabel(query)}</p>
-        <SummaryChips comparison={c} query={query} />
+      <div className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="min-w-0 flex-1 basis-96 space-y-1">
+            <h2
+              id="results-heading"
+              tabIndex={-1}
+              className="text-2xl font-semibold tracking-tight"
+            >
+              {props.procedureName || "Comparison results"}
+            </h2>
+            <p className="text-sm text-slate-600 dark:text-slate-300">
+              {compareContextLabel(query, false)}
+            </p>
+            <SummaryChips comparison={c} query={query} />
+          </div>
+          {c.price_cohort_n > 0 && (
+            <button
+              type="button"
+              className="btn-primary justify-center gap-3 max-sm:w-full"
+              onClick={() => jumpTo("hospitals-heading")}
+            >
+              View hospitals <span aria-hidden="true">↓</span>
+            </button>
+          )}
+        </div>
         {c.price_cohort_n > 0 &&
           c.relaxed_dimensions.some((d) => d === "drug_unit" || d === "drug_type") && (
             <p role="note" className="text-sm text-amber-800 dark:text-amber-200">
@@ -296,14 +329,23 @@ export function ComparisonView(props: {
             />
           </div>
           <section aria-labelledby="hospitals-heading" className="space-y-3">
-            <h2
-              id="hospitals-heading"
-              ref={hospitalsHeadingRef}
-              tabIndex={-1}
-              className="text-lg font-semibold"
-            >
-              Hospitals
-            </h2>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <h2
+                id="hospitals-heading"
+                ref={hospitalsHeadingRef}
+                tabIndex={-1}
+                className="section-heading"
+              >
+                Hospitals
+              </h2>
+              <button
+                type="button"
+                className="link min-h-10 text-sm"
+                onClick={() => jumpTo("search-heading")}
+              >
+                Back to filters <span aria-hidden="true">↑</span>
+              </button>
+            </div>
             <HospitalList
               comparison={c}
               billingClass={query.billing_class}
@@ -319,7 +361,8 @@ export function ComparisonView(props: {
                 id={sourcePanelId}
                 ref={sourceRef}
                 aria-label="Price source"
-                className="card space-y-2"
+                tabIndex={-1}
+                className="card space-y-2 scroll-mt-4"
               >
                 <div className="flex items-center justify-between gap-2">
                   <h3 className="font-semibold">Source for {sourceFor.hospital_name}</h3>
@@ -380,7 +423,7 @@ type SearchSelection = {
 };
 type ResultSelection = { key: string | null; hospital: string | null; source: string | null };
 
-const sameProcedure = (a: Procedure, b: Procedure) =>
+const sameProcedure = (a: Procedure, b: Pick<Procedure, "code_type" | "billing_code">) =>
   a.code_type === b.code_type && a.billing_code === b.billing_code;
 
 const policyQuery = ({ queryKey }: Query) =>
@@ -596,19 +639,17 @@ export function App() {
   return (
     <div className="min-h-screen">
       <header className="border-b border-slate-200 bg-white/80 dark:border-slate-800 dark:bg-slate-900/80">
-        <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3 px-4 py-4">
-          <div>
-            <h1 className="text-xl font-bold tracking-tight text-teal-700 dark:text-teal-300">
-              FairCare
-            </h1>
-            <p className="text-sm text-slate-600 dark:text-slate-300">
-              Compare published hospital prices with CMS quality ratings.
-            </p>
-          </div>
+        <div className="mx-auto flex max-w-6xl flex-wrap items-center gap-x-4 gap-y-1 px-4 py-3">
+          <h1 className="text-2xl font-bold tracking-tight text-teal-700 dark:text-teal-300">
+            FairCare
+          </h1>
+          <p className="order-last w-full text-sm text-slate-600 md:order-none md:w-auto dark:text-slate-300">
+            Compare published hospital prices with CMS quality ratings.
+          </p>
           <ThemeSwitcher theme={theme} onChange={setTheme} />
         </div>
       </header>
-      <main className="mx-auto max-w-6xl space-y-6 px-4 py-6">
+      <main className="mx-auto max-w-6xl space-y-5 px-4 py-4">
         {isSynthetic && <SyntheticDemoBanner />}
         {base.isPending && (
           <p role="status" className="text-sm">
@@ -630,11 +671,15 @@ export function App() {
             cms70Only={cms70Only}
             onCms70Only={setCms70Only}
             procedures={
-              searchFiltered && results.data?.data.snapshot_id === snapshotId
-                ? results.data.data.procedures
-                : catalog.procedures
+              !searchFiltered
+                ? catalog.procedures
+                : results.data?.data.snapshot_id === snapshotId
+                  ? results.data.data.procedures
+                  : []
             }
-            searching={results.isFetching}
+            searching={searchInput.trim() !== search || results.isFetching}
+            searchFailed={results.isError && searchInput.trim() === search}
+            onViewResults={canAct ? () => jumpTo("results-heading") : undefined}
             catalog={catalog}
             selectedProc={proc}
             onSelectProc={(p) => update(syncParamsForProcedure(params, p, catalog), p)}
@@ -708,6 +753,11 @@ export function App() {
           >
             <ComparisonView
               comparison={displayed.data}
+              procedureName={
+                proc && sameProcedure(proc, displayed.query)
+                  ? (proc.consumer_label ?? proc.description)
+                  : null
+              }
               query={displayed.query}
               selectedKey={canAct ? resultSelection.hospital : null}
               onSelect={(hospital) => {

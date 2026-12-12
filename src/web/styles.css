@@ -34,17 +34,50 @@
 }
 
 @utility input {
-  @apply w-full min-w-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100;
+  @apply w-full min-w-0 min-h-11 rounded-lg border border-slate-300 bg-white px-3 py-2 text-base md:text-sm text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100;
 }
 
 @utility btn-primary {
-  @apply inline-flex items-center rounded-lg border border-teal-700 bg-teal-700 px-3 py-1.5 text-sm font-medium text-white hover:bg-teal-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 disabled:opacity-60 dark:border-teal-500 dark:bg-teal-500 dark:text-slate-950 dark:hover:bg-teal-400;
+  @apply inline-flex min-h-11 items-center rounded-lg border border-teal-700 bg-teal-700 px-3 py-1.5 text-sm font-medium text-white hover:bg-teal-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 disabled:opacity-60 dark:border-teal-500 dark:bg-teal-500 dark:text-slate-950 dark:hover:bg-teal-400;
 }
 
 @utility btn-secondary {
-  @apply inline-flex items-center rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-medium text-slate-800 hover:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 disabled:opacity-60 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700;
+  @apply inline-flex min-h-11 items-center rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-medium text-slate-800 hover:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 disabled:opacity-60 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700;
 }
 
 @utility link {
   @apply font-medium text-teal-700 underline underline-offset-2 hover:text-teal-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 dark:text-teal-300 dark:hover:text-teal-100;
+}
+
+@layer base {
+  button:enabled,
+  summary,
+  select:enabled,
+  label:has(input[type="checkbox"]:enabled) {
+    cursor: pointer;
+  }
+
+  input[type="checkbox"] {
+    @apply size-4 shrink-0 accent-teal-700 dark:accent-teal-400;
+  }
+
+  :focus-visible {
+    @apply outline-2 outline-offset-2 outline-teal-700 dark:outline-teal-300;
+  }
+
+  h2 {
+    @apply scroll-mt-5;
+  }
+
+  main {
+    overflow-wrap: anywhere;
+  }
+}
+
+@utility section-heading {
+  @apply text-xl font-semibold tracking-tight;
+}
+
+@utility filter-toggle {
+  @apply cursor-pointer py-2 text-sm font-semibold text-teal-800 hover:underline dark:text-teal-200;
 }
