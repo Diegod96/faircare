@@ -1,0 +1,353 @@
+import type { Locator, Page } from "@playwright/test";
+import type { CatalogResult } from "../src/shared/schemas.js";
+import { expect, test } from "./fixtures/faircare";
+
+const ndc = "00002-0800-01";
+const summit = "Synthetic Summit Regional Hospital";
+const harbor = "Synthetic Harbor Medical Center";
+
+function signal() {
+  let resolve = () => {};
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+async function delayRequest(
+  page: Page,
+  baseURL: string | undefined,
+  path: "/api/compare" | "/api/catalog",
+  matches: (params: URLSearchParams) => boolean,
+) {
+  const arrived = signal();
+  const release = signal();
+  const origin = new URL(baseURL ?? "").origin;
+  await page.route(
+    (url) => url.origin === origin && url.pathname === path && matches(url.searchParams),
+    async (route) => {
+      arrived.resolve();
+      await release.promise;
+      await route.fallback();
+    },
+  );
+  return { arrived: arrived.promise, release: release.resolve };
+}
+
+async function tryInactiveAction(page: Page, action: Locator) {
+  await action.scrollIntoViewIfNeeded();
+  const bounds = await action.boundingBox();
+  expect(bounds).not.toBeNull();
+  if (!bounds) throw new Error("The stale action should still be visible");
+  await page.mouse.click(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+  await expect(action).not.toBeFocused();
+}
+
+test("blocks source actions while switching drug units and restores them for the current results", async ({
+  page,
+  baseURL,
+}) => {
+  const procedure = page.getByRole("combobox", { name: "Procedure", exact: true });
+  const billing = page.getByRole("combobox", { name: "Drug billing unit and type" });
+  const source = page.getByRole("region", { name: "Price source", exact: true });
+  const rated = page.getByRole("radiogroup", { name: "Rated hospitals", exact: true });
+  const summary = page.getByRole("list", { name: "Comparison summary" });
+  await expect(summary).toContainText("Median $1,100.00");
+  await procedure.selectOption(`NDC|${ndc}`);
+  await billing.selectOption({ label: "1 ML" });
+  const summitRow = rated.getByRole("radio", { name: new RegExp(summit) }).locator("..");
+  await summitRow.getByRole("button", { name: /View source/ }).click();
+  await expect(source.getByRole("heading", { name: `Source for ${summit}` })).toBeVisible();
+  await expect(
+    source.getByRole("link", { name: "Hospital's published price file" }),
+  ).toHaveAttribute("href", "https://mrf.synthetic-health.example/summit.json");
+
+  const delay = await delayRequest(
+    page,
+    baseURL,
+    "/api/compare",
+    (params) => params.get("drug_unit") === "10",
+  );
+  try {
+    await billing.selectOption({ label: "10 ML" });
+    await delay.arrived;
+    await expect(
+      page.getByRole("status").filter({ hasText: "Showing previous results" }),
+    ).toContainText("1 ML");
+    await expect(page.locator('[aria-label="Price source"]')).toHaveCount(0);
+    const stale = page.locator("[inert]");
+    await expect(stale).toHaveAttribute("aria-busy", "true");
+    const staleButton = stale
+      .getByRole("button", { name: /View source/, includeHidden: true })
+      .first();
+    await tryInactiveAction(page, staleButton);
+    await expect(page.locator('[aria-label="Price source"]')).toHaveCount(0);
+  } finally {
+    delay.release();
+  }
+
+  const harborRow = rated.getByRole("radio", { name: new RegExp(harbor) }).locator("..");
+  await expect(harborRow.getByText("$45.00", { exact: true })).toBeVisible();
+  await expect(source).toHaveCount(0);
+  await harborRow.getByRole("button", { name: /View source/ }).click();
+  await expect(source.getByRole("heading", { name: `Source for ${harbor}` })).toBeVisible();
+  await expect(
+    source.getByRole("link", { name: "Hospital's published price file" }),
+  ).toHaveAttribute("href", "https://mrf.synthetic-health.example/harbor.json");
+  await expect(rated.getByRole("radio", { name: new RegExp(summit) })).toHaveCount(0);
+});
+
+test("blocks Explore relaxed comparability from changing searches while a new result is pending", async ({
+  page,
+  baseURL,
+}) => {
+  const procedure = page.getByRole("combobox", { name: "Procedure", exact: true });
+  const insurance = page.getByRole("combobox", { name: "Insurance", exact: true });
+  const summary = page.getByRole("list", { name: "Comparison summary" });
+  const action = "Explore relaxed comparability";
+  await expect(summary).toContainText("Median $1,100.00");
+  await procedure.selectOption(`NDC|${ndc}`);
+  await insurance.selectOption({ label: "Self-Pay / Uninsured" });
+  await expect(page.getByRole("button", { name: action })).toBeEnabled();
+
+  const delay = await delayRequest(
+    page,
+    baseURL,
+    "/api/compare",
+    (params) => params.get("billing_code") === "00100",
+  );
+  const relaxedRequests: string[] = [];
+  page.on("request", (request) => {
+    const url = new URL(request.url());
+    if (url.pathname === "/api/compare" && url.searchParams.get("tier") === "relaxed") {
+      relaxedRequests.push(url.href);
+    }
+  });
+  try {
+    await procedure.selectOption("CPT|00100");
+    await delay.arrived;
+    const stale = page.locator("[inert]");
+    await expect(stale).toHaveAttribute("aria-busy", "true");
+    await tryInactiveAction(page, stale.getByRole("button", { name: action, includeHidden: true }));
+    await expect(procedure).toHaveValue("CPT|00100");
+    await expect(
+      page.getByRole("checkbox", { name: /Allow relaxed comparability/ }),
+    ).not.toBeChecked();
+  } finally {
+    delay.release();
+  }
+  await expect(summary).toContainText("Self-Pay / Uninsured · Discounted cash price");
+  await expect(summary).toContainText("Strict comparability");
+  await expect(page.getByText("$700.00", { exact: true })).toBeVisible();
+  expect(relaxedRequests).toEqual([]);
+});
+
+test("keeps keyboard focus on current matches and Procedure during catalog refetches", async ({
+  page,
+  baseURL,
+  context,
+}) => {
+  const search = page.getByRole("searchbox");
+  const match = page.getByRole("button", { name: /NDC 00002-0800-01/ });
+  const procedure = page.getByRole("combobox", { name: "Procedure", exact: true });
+  const holdSearch = () =>
+    delayRequest(page, baseURL, "/api/catalog", (params) => params.get("q") === ndc);
+  const searchResponse = () =>
+    page.waitForResponse((response) => new URL(response.url()).searchParams.get("q") === ndc);
+  await search.fill(ndc);
+  await expect(match).toBeVisible();
+  await page.keyboard.press("Tab");
+  await expect(match).toBeFocused();
+  const refresh = await holdSearch();
+  const refreshed = searchResponse();
+  try {
+    await page.evaluate(() => window.dispatchEvent(new Event("visibilitychange")));
+    await refresh.arrived;
+    await expect(match).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(procedure).toBeFocused();
+    await expect(procedure).toHaveValue(`NDC|${ndc}`);
+    await expect(page.getByRole("status").filter({ hasText: /selected.*NDC/i })).toBeVisible();
+  } finally {
+    refresh.release();
+  }
+  // Reconnecting during an in-flight refresh reuses that request instead of starting another.
+  await (await refreshed).finished();
+
+  const billing = page.getByRole("combobox", { name: "Drug billing unit and type" });
+  await billing.selectOption({ label: "1 ML" });
+  await expect(match).toHaveAttribute("aria-pressed", "true");
+  await match.click();
+  await expect(billing.locator("option:checked")).toHaveText("1 ML");
+  await expect(procedure).toBeFocused();
+  const reconnect = await holdSearch();
+  const reconnected = searchResponse();
+  try {
+    await context.setOffline(true);
+    await expect.poll(() => page.evaluate(() => navigator.onLine)).toBe(false);
+    await context.setOffline(false);
+    await reconnect.arrived;
+    await expect(procedure).toBeEnabled();
+    await expect(procedure).toBeFocused();
+    await expect(match).toHaveAttribute("aria-pressed", "true");
+  } finally {
+    reconnect.release();
+  }
+  await (await reconnected).finished();
+  await expect(procedure).toBeFocused();
+});
+
+test("explains a paused insurance change and keeps previous results inert until reconnect", async ({
+  page,
+  context,
+}) => {
+  const summary = page.getByRole("list", { name: "Comparison summary" });
+  await expect(summary).toBeVisible();
+  await context.setOffline(true);
+  try {
+    await page
+      .getByRole("combobox", { name: "Insurance", exact: true })
+      .selectOption({ label: "Self-Pay / Uninsured" });
+    await expect(page.locator("[inert]")).toHaveAttribute("aria-busy", "true");
+    const banner = page.getByRole("status").filter({ hasText: "Showing previous results" });
+    await expect(banner).toContainText(/paused/i);
+    await expect(banner).not.toContainText(/loading/i);
+  } finally {
+    await context.setOffline(false);
+  }
+  await expect(summary).toContainText("Self-Pay / Uninsured · Discounted cash price");
+  await expect(page.locator("[inert]")).toHaveCount(0);
+});
+
+test("explains a paused first comparison after the catalog arrives", async ({ page, baseURL }) => {
+  const catalog = await delayRequest(page, baseURL, "/api/catalog", () => true);
+  try {
+    await page.reload();
+    await catalog.arrived;
+    await page.evaluate(() => window.dispatchEvent(new Event("offline")));
+  } finally {
+    catalog.release();
+  }
+  await expect(page.getByRole("status").filter({ hasText: /comparison paused/i })).toBeVisible();
+  await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  await expect(page.getByRole("list", { name: "Comparison summary" })).toBeVisible();
+});
+
+test("names a selected match beyond the shortcuts and drops stale options on a CMS change", async ({
+  page,
+  context,
+}) => {
+  const filters = page.getByRole("region", { name: "Find a procedure" });
+  const procedure = filters.getByRole("combobox", { name: "Procedure", exact: true });
+  await filters.getByRole("searchbox").fill("synthetic");
+  await expect(filters.getByRole("button", { name: /CPT 00100/, pressed: true })).toBeVisible();
+  await procedure.selectOption("RC|0360");
+  await expect(filters.getByRole("status")).toContainText(/selected.*RC 0360/i);
+  await expect(filters.getByRole("button", { pressed: true })).toHaveCount(0);
+  await context.setOffline(true);
+  try {
+    await filters.getByRole("checkbox", { name: /CMS shoppable/ }).check();
+    await expect(filters.getByRole("status")).toContainText("Search paused");
+    await expect(procedure.locator("option")).toHaveCount(1);
+    await expect(procedure).toHaveValue("RC|0360");
+    await expect(procedure).toBeDisabled();
+  } finally {
+    await context.setOffline(false);
+  }
+  await expect(procedure).toBeEnabled();
+});
+
+test("removes cached choices when a filtered refresh fails and shows retry progress", async ({
+  page,
+  baseURL,
+}) => {
+  const search = page.getByRole("searchbox");
+  const procedure = page.getByRole("combobox", { name: "Procedure", exact: true });
+  const origin = new URL(baseURL ?? "").origin;
+  const match = page.getByRole("button", { name: /NDC 00002-0800-01/ });
+  await search.fill(ndc);
+  await expect(match).toBeVisible();
+  const filtered = (url: URL) =>
+    url.origin === origin && url.pathname === "/api/catalog" && url.searchParams.get("q") === ndc;
+  await page.route(filtered, (route) => route.fulfill({ status: 503 }));
+  await page.evaluate(() => window.dispatchEvent(new Event("visibilitychange")));
+  const error = page.getByRole("alert").filter({ hasText: "Procedure search failed" });
+  await expect(error).toBeVisible({ timeout: 12_000 });
+  await expect(procedure.locator("option")).toHaveCount(1);
+  await expect(procedure).toHaveValue("CPT|00100");
+  await page.unroute(filtered);
+  const retry = await delayRequest(
+    page,
+    baseURL,
+    "/api/catalog",
+    (params) => params.get("q") === ndc,
+  );
+  const status = page.getByRole("region", { name: "Find a procedure" }).getByRole("status");
+  try {
+    await page.evaluate(() => window.dispatchEvent(new Event("offline")));
+    await error.getByRole("button", { name: "Retry" }).click();
+    await expect(status).toContainText("Search paused");
+    await expect(procedure).toBeDisabled();
+    await expect(error).toHaveCount(0);
+    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    await retry.arrived;
+    await expect(status).toContainText("Searching procedures");
+    await expect(procedure).toBeDisabled();
+    await expect(error).toHaveCount(0);
+    await expect(procedure.locator("option")).toHaveCount(1);
+    await expect(procedure).toHaveValue("CPT|00100");
+  } finally {
+    retry.release();
+  }
+  await expect(match).toBeVisible();
+  await expect(procedure).toBeEnabled();
+  await search.fill("inpatient stay group");
+  await expect(error).toHaveCount(0);
+  await expect(page.getByRole("button", { name: /MS-DRG 001/ })).toBeVisible();
+});
+
+test("explains offline catalog refresh and exact procedure checks after a snapshot change", async ({
+  page,
+  baseURL,
+  fetchFixtureJson,
+}) => {
+  const origin = new URL(baseURL ?? "").origin;
+  const catalog = await fetchFixtureJson<CatalogResult>("/api/catalog");
+  const base = (url: URL) =>
+    url.origin === origin && url.pathname === "/api/catalog" && !url.search;
+  // A previous catalog triggers the fixture's real snapshot conflict. The current first page omits the NDC.
+  await page.route(base, (route) =>
+    route.fulfill({ json: { ...catalog, snapshot_id: "synthetic-previous" } }),
+  );
+  await page.reload();
+  const procedure = page.getByRole("combobox", { name: "Procedure", exact: true });
+  const billing = page.getByRole("combobox", { name: "Drug billing unit and type" });
+  await procedure.selectOption(`NDC|${ndc}`);
+  await billing.selectOption({ label: "1 ML" });
+  const refresh = page.getByRole("alert").getByRole("button", { name: "Refresh" });
+  await expect(refresh).toBeVisible();
+  await page.unroute(base);
+  const current = {
+    ...catalog,
+    procedures: catalog.procedures.filter((p) => p.code_type !== "NDC"),
+  };
+  await page.route(base, (route) => route.fulfill({ json: current }));
+  const held = await delayRequest(page, baseURL, "/api/catalog", (params) => !params.has("q"));
+  const status = page.getByRole("status");
+  try {
+    await page.evaluate(() => window.dispatchEvent(new Event("offline")));
+    await refresh.click();
+    await expect(status).toContainText(/loading procedures.*paused.*online/i);
+    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    await held.arrived;
+    await page.evaluate(() => window.dispatchEvent(new Event("offline")));
+  } finally {
+    held.release();
+  }
+  await expect(status).toContainText(/procedure check paused.*updated data.*online/i);
+  await expect(procedure).toHaveCount(0);
+  await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  await expect(procedure).toHaveValue(`NDC|${ndc}`);
+  await expect(billing.locator("option:checked")).toHaveText("1 ML");
+  await expect(page.getByRole("list", { name: "Comparison summary" })).toBeVisible();
+});

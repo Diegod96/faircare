@@ -3,7 +3,7 @@
  * content-addressed Parquet cache, validates NPI -> CCN mappings against PECOS, loads CMS Care
  * Compare quality data, and atomically publishes one immutable snapshot under `<dataDir>/snapshots`.
  * It never bypasses anti-bot protection: a blocked cms-hpt.txt falls back to the configured MRF URL,
- * and a blocked MRF fails the run.
+ * and a blocked MRF fails that hospital. Publishing partial results requires explicit opt-in.
  */
 import { createHash, randomBytes } from "node:crypto";
 import {
@@ -17,13 +17,20 @@ import {
   readSync,
   renameSync,
   rmSync,
+  writeFileSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import type { DuckDBConnection } from "@duckdb/node-api";
+import { createSnapshotViews } from "../server/compare.js";
 import { createDb, sqlString } from "../server/db.js";
-import { assertSafeSnapshotsRoot, assertValidSnapshotId } from "../server/manifest.js";
+import {
+  assertSafeSnapshotsRoot,
+  assertValidSnapshotId,
+  loadManifest,
+} from "../server/manifest.js";
 import {
   type HospitalEntryConfig,
   type HospitalRow,
@@ -42,10 +49,12 @@ import {
   resolveDkanDistribution,
 } from "./cms-compare.js";
 import { type CmsHptParseResult, parseCmsHptTxt } from "./cms-hpt.js";
-import { AntiBotBlockError, downloadToFile, fetchText } from "./http.js";
+import { codedItemsSql, usablePriceMrfsSql } from "./coverage-sql.js";
+import { AntiBotBlockError, downloadToFile, fetchText, PartialResponseError } from "./http.js";
 import { parseMrfCsv } from "./mrf-csv.js";
 import { parseMrfJson } from "./mrf-json.js";
 import {
+  computeMrfId,
   createStreamingNdjsonWriter,
   MRF_OUTPUT_FILES,
   type MrfParseResult,
@@ -67,11 +76,25 @@ import {
   writeRatesParquetSorted,
   writeTableParquet,
 } from "./snapshot.js";
+import { type SnapshotWriterLock, withSnapshotWriterLock } from "./snapshot-writer-lock.js";
 
 type Table = keyof Manifest["files"];
 
 const MB = 1024 * 1024;
 const MRF_TABLES = ["mrf_sources", "items", "item_codes", "rates"] as const;
+const MRF_DOWNLOAD_ATTEMPTS = 3;
+const RETRYABLE_HTTP_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
+const RETRYABLE_NETWORK_CODES = new Set([
+  "EAI_AGAIN",
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "EPIPE",
+  "ETIMEDOUT",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT",
+  "UND_ERR_SOCKET",
+]);
 
 export type IngestOptions = {
   configPath?: string;
@@ -86,6 +109,8 @@ export type IngestOptions = {
   skipPecos?: boolean;
   forceReparse?: boolean;
   keepDownloads?: boolean;
+  allowPartial?: boolean;
+  minSuccessfulHospitals?: number;
   fetchImpl?: typeof fetch;
   log?: (line: string) => void;
   now?: () => Date;
@@ -149,8 +174,39 @@ export type CmsSummary =
       hospitals_missing_from_cms: string[];
     };
 
-export type IngestSummary = {
+export type HospitalIngestResult = {
+  ccn: string;
+  hospital_name: string;
+  mrf_url: string;
+} & (
+  | { status: "succeeded"; mrf_id: string; cache: MrfBenchmark["cache"] }
+  | {
+      status: "failed";
+      error: string;
+      stage: "download" | "parse_or_cache" | "coverage";
+      attempts?: number;
+    }
+);
+
+export type IngestCoverage = {
+  selected: number;
+  succeeded: number;
+  failed: number;
+  minimum_successful_hospitals: number;
+  active_snapshot_id: string | null;
+  missing_active_ccns: string[];
+};
+
+type IngestReport = {
+  partial: boolean;
+  hospitals: HospitalIngestResult[];
+  coverage: IngestCoverage | null;
+};
+
+export type IngestSummary = IngestReport & {
+  status: "published";
   snapshot_id: string;
+  coverage: IngestCoverage;
   normalizer_version: string;
   mrf_cache_version: string;
   elapsed_s: number;
@@ -160,8 +216,25 @@ export type IngestSummary = {
   mrfs: MrfBenchmark[];
   pecos: PecosSummary;
   cms: CmsSummary;
-  gc: { deleted: string[]; kept: string[] };
+  gc: { deleted: string[]; kept: string[]; error?: string };
 };
+
+export type IngestFailure = IngestReport & {
+  status: "not_published";
+  snapshot_id: null;
+  error: string;
+};
+
+export class IngestNotPublishedError extends Error {
+  readonly report: IngestFailure;
+
+  constructor(report: IngestReport, cause: unknown) {
+    const error = errorMessage(cause);
+    super(error, { cause });
+    this.name = "IngestNotPublishedError";
+    this.report = { ...report, status: "not_published", snapshot_id: null, error };
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Small helpers
@@ -171,6 +244,15 @@ const toMb = (bytes: number) => Math.round((bytes / MB) * 10) / 10;
 const toSeconds = (ms: number) => Math.round(ms / 100) / 10;
 const sha256Hex = (text: string) => createHash("sha256").update(text).digest("hex");
 const errorMessage = (err: unknown) => (err instanceof Error ? err.message : String(err));
+const defaultLog = (line: string) => console.log(line);
+
+function attemptCleanup(log: (line: string) => void, action: string, clean: () => void): void {
+  try {
+    clean();
+  } catch (err) {
+    log(`[WARN] Could not ${action}: ${errorMessage(err)}`);
+  }
+}
 
 function dirBytes(path: string): number {
   let stat: ReturnType<typeof lstatSync>;
@@ -438,45 +520,157 @@ function installCacheDir(buildDir: string, cacheDir: string): void {
   if (existsSync(cacheDir)) {
     const trash = `${buildDir}.old`;
     renameSync(cacheDir, trash);
-    renameSync(buildDir, cacheDir);
+    try {
+      renameSync(buildDir, cacheDir);
+    } catch (err) {
+      renameSync(trash, cacheDir);
+      throw err;
+    }
     rmSync(trash, { recursive: true, force: true });
   } else {
     renameSync(buildDir, cacheDir);
   }
 }
 
-async function readCachedMrfStats(conn: DuckDBConnection, cacheDir: string) {
-  const pq = (t: string) => sqlString(join(cacheDir, `${t}.parquet`));
-  const [source] = await queryRows(
+async function readCachedMrfStats(conn: DuckDBConnection, cacheDir: string, contentHash: string) {
+  const parquet = (t: string) => `read_parquet(${sqlString(join(cacheDir, `${t}.parquet`))})`;
+  const rates = parquet("rates");
+  const items = parquet("items");
+  const codes = parquet("item_codes");
+  const mrfId = computeMrfId(contentHash, NORMALIZER_VERSION);
+  const [source, extraSource] = await queryRows(
     conn,
-    `SELECT mrf_id, type_2_npis, parse_warnings,
-            dropped_unmapped_code_rows::BIGINT AS dropped,
-            (SELECT count(*) FROM read_parquet(${pq("items")}))::BIGINT AS items,
-            (SELECT count(*) FROM read_parquet(${pq("item_codes")}))::BIGINT AS item_codes,
-            (SELECT count(*) FROM read_parquet(${pq("rates")}))::BIGINT AS rates
-     FROM read_parquet(${pq("mrf_sources")}) LIMIT 1`,
+    `SELECT mrf_id, source_url, mrf_content_hash, normalizer_version, type_2_npis, parse_warnings,
+            dropped_unmapped_code_rows::BIGINT AS dropped
+     FROM ${parquet("mrf_sources")} LIMIT 2`,
   );
-  if (!source) throw new Error(`Cached MRF has no mrf_sources row: ${cacheDir}`);
+  if (!source || extraSource) throw new Error("Cached MRF must have exactly one mrf_sources row");
+  // Identical bytes can come from multiple URLs and retain the URL of the original parse.
+  if (
+    source.mrf_id !== mrfId ||
+    source.mrf_content_hash !== contentHash ||
+    source.normalizer_version !== NORMALIZER_VERSION ||
+    typeof source.source_url !== "string" ||
+    !URL.canParse(source.source_url)
+  ) {
+    throw new Error("Cached MRF source does not match the downloaded file and normalizer");
+  }
+  const [stats] = await queryRows(
+    conn,
+    `SELECT EXISTS (SELECT 1 FROM ${items}
+                    WHERE mrf_id IS DISTINCT FROM ${sqlString(mrfId)} OR item_id IS NULL)
+               OR EXISTS (SELECT 1 FROM ${codes} ANTI JOIN ${items} USING (item_id))
+               OR EXISTS (SELECT 1 FROM ${rates} ANTI JOIN ${items} USING (item_id)) AS mismatched_items,
+            EXISTS (SELECT 1 FROM ${items} ANTI JOIN (${codedItemsSql(codes)}) USING (item_id)) AS uncoded_items,
+            (SELECT count(*) FROM ${items})::BIGINT AS items,
+            (SELECT count(*) FROM ${codes})::BIGINT AS item_codes,
+            (SELECT count(*) FROM ${rates})::BIGINT AS rates,
+            EXISTS (${usablePriceMrfsSql(rates, items, codes)}) AS usable`,
+  );
+  if (!stats || stats.mismatched_items) throw new Error("Cached MRF contains mismatched items");
+  // The streaming normalizer emits codes for every item, including items without usable rates.
+  if (stats.uncoded_items) throw new Error("Cached MRF contains items without valid linked codes");
+  if (!stats.usable)
+    throw new UnusableMrfError("MRF has no usable dollar rates linked to coded items");
   const unmapped = await queryRows(
     conn,
-    `SELECT payer_canonical, count(*)::BIGINT AS n FROM read_parquet(${pq("rates")})
+    `SELECT payer_canonical, count(*)::BIGINT AS n FROM ${rates}
      WHERE payer_canonical LIKE 'unmapped:%'
      GROUP BY payer_canonical ORDER BY n DESC, payer_canonical LIMIT 5`,
   );
   const strings = (v: unknown) => (Array.isArray(v) ? v.map(String) : []);
   return {
-    mrfId: String(source.mrf_id),
+    mrfId,
     type2Npis: strings(source.type_2_npis),
     parseWarnings: strings(source.parse_warnings),
     dropped: Number(source.dropped ?? 0),
-    items: Number(source.items),
-    itemCodes: Number(source.item_codes),
-    rates: Number(source.rates),
+    items: Number(stats.items),
+    itemCodes: Number(stats.item_codes),
+    rates: Number(stats.rates),
     topUnmapped: unmapped.map((r) => ({
       payer: String(r.payer_canonical).replace(/^unmapped:/, ""),
       rates: Number(r.n),
     })),
   };
+}
+
+class UnusableMrfError extends Error {}
+
+class MrfDownloadError extends Error {
+  constructor(
+    message: string,
+    readonly attempts: number,
+    cause: unknown,
+  ) {
+    super(message, { cause });
+  }
+}
+
+function transientNetworkError(err: unknown): boolean {
+  for (let cause = err; cause instanceof Error; cause = cause.cause) {
+    if (cause.name === "TimeoutError" || cause.name === "AbortError") return true;
+    if (cause instanceof TypeError && cause.message === "terminated") return true;
+    if ("code" in cause && RETRYABLE_NETWORK_CODES.has(String(cause.code))) return true;
+  }
+  return false;
+}
+
+function retryDelayMs(retryAfter: string | null, attempt: number): number {
+  const backoff = 250 * 2 ** (attempt - 1);
+  if (retryAfter === null) return backoff;
+  const wait = /^\d+$/.test(retryAfter)
+    ? Number(retryAfter) * 1000
+    : Date.parse(retryAfter) - Date.now();
+  return Number.isNaN(wait) ? backoff : Math.max(backoff, wait);
+}
+
+async function downloadMrf(ctx: Ctx, hospital: HospitalEntryConfig) {
+  const url = hospital.mrf_url;
+  const expectedKind = /\.json$/i.test(new URL(url).pathname) ? "json" : "csv";
+  const path = join(downloadsDir(ctx, "mrf"), downloadName(url));
+  ctx.log(`[INFO] ${hospital.ccn}: downloading ${url}`);
+  for (let attempt = 1; ; attempt++) {
+    let retryableStatus = false;
+    let retryAfter: string | null = null;
+    try {
+      return await downloadToFile(url, path, {
+        expectedKind,
+        fetchImpl: async (...args) => {
+          const response = await (ctx.fetchImpl ?? fetch)(...args);
+          retryableStatus = RETRYABLE_HTTP_STATUSES.has(response.status);
+          retryAfter = response.headers.get("retry-after");
+          return response;
+        },
+      });
+    } catch (err) {
+      if (err instanceof PartialResponseError) {
+        throw new MrfDownloadError(
+          `Incomplete MRF response (HTTP ${err.status}) for ${url}`,
+          attempt,
+          err,
+        );
+      }
+      if (err instanceof AntiBotBlockError) {
+        throw new MrfDownloadError(
+          `Anti-bot block on MRF ${url} (${err.reason}, HTTP ${err.status})`,
+          attempt,
+          err,
+        );
+      }
+      const wait = retryDelayMs(retryAfter, attempt);
+      if (
+        attempt >= MRF_DOWNLOAD_ATTEMPTS ||
+        wait > 5000 ||
+        !(retryableStatus || transientNetworkError(err))
+      ) {
+        throw new MrfDownloadError(errorMessage(err), attempt, err);
+      }
+      ctx.log(
+        `[WARN] ${hospital.ccn}: MRF download attempt ${attempt} failed (${errorMessage(err)}); retrying in ${wait} ms`,
+      );
+      await delay(wait);
+    }
+  }
 }
 
 async function ingestMrf(ctx: Ctx, hospital: HospitalEntryConfig): Promise<ProcessedMrf> {
@@ -485,35 +679,24 @@ async function ingestMrf(ctx: Ctx, hospital: HospitalEntryConfig): Promise<Proce
   const discovery = await discoverMrf(ctx, hospital);
 
   const url = hospital.mrf_url;
-  const expectedKind = /\.json$/i.test(new URL(url).pathname) ? "json" : "csv";
-  ctx.log(`[INFO] ${hospital.ccn}: downloading ${url}`);
-  let download: Awaited<ReturnType<typeof downloadToFile>>;
-  try {
-    download = await downloadToFile(url, join(downloadsDir(ctx, "mrf"), downloadName(url)), {
-      expectedKind,
-      fetchImpl: ctx.fetchImpl,
-    });
-  } catch (err) {
-    if (err instanceof AntiBotBlockError) {
-      throw new Error(
-        `Anti-bot block on MRF ${url} (${err.reason}, HTTP ${err.status}); never bypassing — ${hospital.hospital_name} (${hospital.ccn}) cannot be ingested from this URL`,
-        { cause: err },
-      );
-    }
-    throw err;
-  }
+  const download = await downloadMrf(ctx, hospital);
   const keptBytes = ctx.keepDownloads ? download.bytes : 0;
   let tempBytes = recordTempDisk(ctx, keptBytes);
   const cacheDir = mrfCacheDir(ctx.dataDir, download.sha256, ctx.cacheVersion);
   let format: "csv" | "json";
-  let cacheHit: boolean;
+  let stats: Awaited<ReturnType<typeof readCachedMrfStats>> | undefined;
   let parsed: MrfParseResult | null = null;
   try {
     format = sniffFormat(download.path);
-    cacheHit = !ctx.forceReparse && hasCachedMrf(ctx.dataDir, download.sha256, ctx.cacheVersion);
-    if (cacheHit) {
-      ctx.log(`[CACHE HIT] ${hospital.ccn}: reusing ${cacheDir}`);
-    } else {
+    if (!ctx.forceReparse && hasCachedMrf(ctx.dataDir, download.sha256, ctx.cacheVersion)) {
+      try {
+        stats = await readCachedMrfStats(ctx.conn, cacheDir, download.sha256);
+        ctx.log(`[CACHE HIT] ${hospital.ccn}: reusing ${cacheDir}`);
+      } catch (err) {
+        ctx.log(`[WARN] ${hospital.ccn}: reparsing cached MRF (${errorMessage(err)})`);
+      }
+    }
+    if (!stats) {
       const tag = `${download.sha256.slice(0, 16)}-${randomBytes(3).toString("hex")}`;
       const parseDir = join(ctx.workDir, `parse-${tag}`);
       const buildDir = join(ctx.workDir, `cache-${tag}`);
@@ -530,16 +713,17 @@ async function ingestMrf(ctx: Ctx, hospital: HospitalEntryConfig): Promise<Proce
         await ndjsonToCacheParquet(ctx, parseDir, buildDir);
         // Peak temp disk for this MRF: download + NDJSON + new Parquet, before NDJSON is deleted.
         tempBytes = Math.max(tempBytes, recordTempDisk(ctx, keptBytes));
+        stats = await readCachedMrfStats(ctx.conn, buildDir, download.sha256);
+        installCacheDir(buildDir, cacheDir);
       } finally {
         rmSync(parseDir, { recursive: true, force: true });
+        rmSync(buildDir, { recursive: true, force: true });
       }
-      installCacheDir(buildDir, cacheDir);
     }
   } finally {
     if (!ctx.keepDownloads) rmSync(download.path, { force: true });
   }
 
-  const stats = await readCachedMrfStats(ctx.conn, cacheDir);
   const benchmark: MrfBenchmark = {
     health_system: hospital.health_system,
     ccn: hospital.ccn,
@@ -550,7 +734,7 @@ async function ingestMrf(ctx: Ctx, hospital: HospitalEntryConfig): Promise<Proce
     mrf_id: stats.mrfId,
     sha256: download.sha256,
     format,
-    cache: cacheHit ? "hit" : "miss",
+    cache: parsed ? "miss" : "hit",
     file_size_mb: toMb(download.bytes),
     elapsed_s: toSeconds(performance.now() - startedAt),
     peak_rss_mb: toMb(Math.max(ctx.rss.window, parsed?.peakRssBytes ?? 0)),
@@ -645,9 +829,6 @@ async function runPecos(
     }
     return { status: "ok", dataset_id: urls.datasetId, hospitals };
   } catch (err) {
-    ctx.log(
-      `[WARN] PECOS validation failed (${errorMessage(err)}); keeping config_hospitals_phl mappings`,
-    );
     return { status: "failed", error: errorMessage(err) };
   }
 }
@@ -748,11 +929,62 @@ function defaultSnapshotId(now: Date, parts: readonly string[]): string {
   return `phl-${stamp}-${sha256Hex(parts.join("\n")).slice(0, 8)}`;
 }
 
-export async function runIngest(options: IngestOptions = {}): Promise<IngestSummary> {
+function activeManifestContents(dataDir: string): string | null {
+  try {
+    return readFileSync(join(dataDir, "manifest.json"), "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw err;
+  }
+}
+
+async function missingActiveCcns(
+  conn: DuckDBConnection,
+  active: ReturnType<typeof loadManifest> | null,
+  succeeded: ReadonlySet<string>,
+): Promise<string[]> {
+  if (!active || active.is_synthetic_demo) return [];
+  const mappings = sqlString(active.files.mrf_to_ccn);
+  const mapped = await queryRows(conn, `SELECT DISTINCT ccn FROM read_parquet(${mappings})`);
+  const missing = mapped.map((row) => String(row.ccn)).filter((ccn) => !succeeded.has(ccn));
+  if (missing.length === 0) return [];
+
+  // Older real snapshots could include mappings for MRFs without any usable rates.
+  await createSnapshotViews(conn, active);
+  const rows = await queryRows(
+    conn,
+    `SELECT DISTINCT m.ccn FROM mrf_to_ccn m SEMI JOIN mrf_sources USING (mrf_id)
+     WHERE m.ccn IN (${missing.map(sqlString).join(", ")})
+       AND m.mrf_id IN (${usablePriceMrfsSql()}) ORDER BY m.ccn`,
+  );
+  return rows.map((row) => String(row.ccn));
+}
+
+export async function runIngest(
+  options: IngestOptions = {},
+  heldLock?: SnapshotWriterLock,
+): Promise<IngestSummary> {
+  const report: IngestReport = { partial: false, hospitals: [], coverage: null };
+  try {
+    return await withSnapshotWriterLock(
+      options.dataDir ?? "data/raw/phl",
+      (dataDir) => runLockedIngest(options, dataDir, report),
+      options.log ?? defaultLog,
+      heldLock,
+    );
+  } catch (err) {
+    throw new IngestNotPublishedError(report, err);
+  }
+}
+
+async function runLockedIngest(
+  options: IngestOptions,
+  dataDir: string,
+  report: IngestReport,
+): Promise<IngestSummary> {
   const startedAt = performance.now();
-  const log = options.log ?? ((line: string) => console.log(line));
+  const log = options.log ?? defaultLog;
   const now = options.now ?? (() => new Date());
-  const dataDir = resolve(options.dataDir ?? "data/raw/phl");
   if (options.snapshotId !== undefined) assertValidSnapshotId(options.snapshotId);
 
   const hospitalsConfig = HospitalsConfigSchema.parse(
@@ -766,6 +998,29 @@ export async function runIngest(options: IngestOptions = {}): Promise<IngestSumm
     ccns: options.ccns,
     primaryPerSystem: options.primaryPerSystem,
   });
+  if (new Set(selected.map((hospital) => hospital.ccn)).size !== selected.length) {
+    throw new Error("Selected hospitals contain duplicate CCNs");
+  }
+  if (options.minSuccessfulHospitals !== undefined && !options.allowPartial) {
+    throw new Error("--min-successful-hospitals requires --allow-partial");
+  }
+  const minimum = options.allowPartial
+    ? (options.minSuccessfulHospitals ?? Math.ceil(selected.length * 0.8))
+    : selected.length;
+  if (!Number.isSafeInteger(minimum) || minimum < 1 || minimum > selected.length) {
+    throw new Error(`--min-successful-hospitals must be an integer from 1 to ${selected.length}`);
+  }
+  const manifestContents = activeManifestContents(dataDir);
+  const active = manifestContents === null ? null : loadManifest(dataDir);
+  const coverage: IngestCoverage = {
+    selected: selected.length,
+    succeeded: 0,
+    failed: 0,
+    minimum_successful_hospitals: minimum,
+    active_snapshot_id: active?.snapshot_id ?? null,
+    missing_active_ccns: [],
+  };
+  report.coverage = coverage;
   // payer_canonical is baked into cached rates, so the cache key also covers the alias rules.
   const cacheVersion = `${NORMALIZER_VERSION}-aliases-${sha256Hex(JSON.stringify(aliasesConfig.rules)).slice(0, 12)}`;
   log(
@@ -801,30 +1056,87 @@ export async function runIngest(options: IngestOptions = {}): Promise<IngestSumm
     await conn.run("SET preserve_insertion_order = false");
 
     // 1. MRFs -> per-MRF Parquet cache.
-    const byUrl = new Map<string, ProcessedMrf>();
+    type Outcome = { mrf: ProcessedMrf } | { error: unknown };
+    const byUrl = new Map<string, Outcome>();
     const processed: Array<{ hospital: HospitalEntryConfig; mrf: ProcessedMrf }> = [];
     const failures: string[] = [];
     for (const hospital of selected) {
-      const shared = byUrl.get(hospital.mrf_url);
-      if (shared) {
-        log(`[INFO] ${hospital.ccn}: shares MRF ${shared.mrfId} with an earlier hospital`);
-        processed.push({ hospital, mrf: shared });
-        continue;
+      const { ccn, hospital_name, mrf_url } = hospital;
+      let outcome = byUrl.get(mrf_url);
+      const shared = outcome !== undefined;
+      if (!outcome) {
+        try {
+          outcome = { mrf: await ingestMrf(ctx, hospital) };
+        } catch (error) {
+          outcome = { error };
+        }
+        byUrl.set(mrf_url, outcome);
       }
-      try {
-        const mrf = await ingestMrf(ctx, hospital);
-        byUrl.set(hospital.mrf_url, mrf);
+      if ("mrf" in outcome) {
+        const { mrf } = outcome;
+        if (shared) log(`[INFO] ${ccn}: shares MRF ${mrf.mrfId} with an earlier hospital`);
         processed.push({ hospital, mrf });
-      } catch (err) {
-        log(`[ERROR] ${hospital.ccn} ${hospital.hospital_name}: ${errorMessage(err)}`);
-        failures.push(`${hospital.ccn}: ${errorMessage(err)}`);
+        report.hospitals.push({
+          ccn,
+          hospital_name,
+          mrf_url,
+          status: "succeeded",
+          mrf_id: mrf.mrfId,
+          cache: shared ? "shared" : mrf.benchmark.cache,
+        });
+      } else {
+        const { error } = outcome;
+        const message = errorMessage(error);
+        log(`[ERROR] ${ccn} ${hospital_name}: ${message}`);
+        failures.push(`${ccn}: ${message}`);
+        const failure =
+          error instanceof MrfDownloadError
+            ? { stage: "download" as const, attempts: error.attempts }
+            : {
+                stage:
+                  error instanceof UnusableMrfError
+                    ? ("coverage" as const)
+                    : ("parse_or_cache" as const),
+              };
+        report.hospitals.push({
+          ccn,
+          hospital_name,
+          mrf_url,
+          status: "failed",
+          error: message,
+          ...failure,
+        });
       }
     }
-    if (failures.length > 0) {
+    coverage.succeeded = processed.length;
+    coverage.failed = failures.length;
+    report.partial = failures.length > 0 && processed.length > 0;
+    coverage.missing_active_ccns = await missingActiveCcns(
+      conn,
+      active,
+      new Set(processed.map(({ hospital }) => hospital.ccn)),
+    );
+    if (!options.allowPartial && failures.length > 0) {
       throw new Error(
         `${failures.length} of ${selected.length} MRF(s) failed; no snapshot published (parsed MRFs stay cached):\n  ${failures.join("\n  ")}`,
       );
     }
+    if (coverage.missing_active_ccns.length > 0) {
+      const omitted = coverage.missing_active_ccns.join(", ");
+      const explicitlyScoped = options.primaryPerSystem || Boolean(options.ccns?.length);
+      if (options.allowPartial || !explicitlyScoped) {
+        throw new Error(
+          `Coverage would drop active hospital CCNs ${omitted}. No snapshot published.`,
+        );
+      }
+      log(`[WARN] Explicit hospital selection omits active hospital CCNs ${omitted}`);
+    }
+    if (processed.length < minimum) {
+      throw new Error(
+        `Usable hospital coverage ${processed.length}/${selected.length} is below the minimum ${minimum}; no snapshot published`,
+      );
+    }
+    const included = processed.map(({ hospital }) => hospital);
 
     // 2. mrf_to_ccn, upgraded to pecos_verified when PECOS confirms the hospital's NPIs.
     const pecos: PecosSummary = options.skipPecos
@@ -833,6 +1145,7 @@ export async function runIngest(options: IngestOptions = {}): Promise<IngestSumm
           ctx,
           processed.map(({ hospital, mrf }) => ({ hospital, mrfNpis: mrf.type2Npis })),
         );
+    if (pecos.status === "failed") throw new Error(`PECOS validation failed: ${pecos.error}`);
     const verifiedCcns = new Set(
       pecos.status === "ok" ? pecos.hospitals.filter((h) => h.verified).map((h) => h.ccn) : [],
     );
@@ -850,9 +1163,9 @@ export async function runIngest(options: IngestOptions = {}): Promise<IngestSumm
     let qualityMeasures: QualityMeasure[] = [];
     let cms: CmsSummary = { status: "skipped" };
     if (options.skipCms) {
-      hospitalRows = selected.map(configOnlyHospitalRow);
+      hospitalRows = included.map(configOnlyHospitalRow);
     } else {
-      const result = await runCms(ctx, selected);
+      const result = await runCms(ctx, included);
       hospitalRows = result.hospitals;
       qualityMeasures = result.qualityMeasures;
       cms = result.summary;
@@ -860,13 +1173,17 @@ export async function runIngest(options: IngestOptions = {}): Promise<IngestSumm
 
     // 4. Stage all 8 tables, then publish atomically. Distinct URLs serving identical bytes share
     // one mrf_id / cache dir, so each MRF is merged once (every CCN keeps its mrf_to_ccn rows).
-    const mrfs = [...new Map([...byUrl.values()].map((m) => [m.mrfId, m])).values()];
+    const mrfs = [...new Map(processed.map(({ mrf }) => [mrf.mrfId, mrf])).values()];
     const snapshotId =
       options.snapshotId ??
-      defaultSnapshotId(now(), [cacheVersion, ...mrfs.map((m) => m.sha256).sort()]);
+      defaultSnapshotId(now(), [
+        cacheVersion,
+        ...processed.map(({ hospital, mrf }) => `${hospital.ccn}:${mrf.sha256}`).sort(),
+      ]);
     mkdirSync(assertSafeSnapshotsRoot(dataDir, { allowMissing: true }), { recursive: true });
     const snapshotsRoot = assertSafeSnapshotsRoot(dataDir);
-    if (existsSync(join(snapshotsRoot, snapshotId))) {
+    const finalDir = join(snapshotsRoot, snapshotId);
+    if (existsSync(finalDir)) {
       throw new Error(`Snapshot ${snapshotId} already exists; snapshots are immutable`);
     }
     const staging = join(snapshotsRoot, `.tmp-${randomBytes(6).toString("hex")}`);
@@ -903,6 +1220,13 @@ export async function runIngest(options: IngestOptions = {}): Promise<IngestSumm
       for (const table of Object.keys(PARQUET_TABLE_COLUMNS) as Table[]) {
         tableRows[table] = await parquetRowCount(conn, out(table));
       }
+      writeFileSync(
+        join(staging, "ingest-report.json"),
+        `${JSON.stringify({ ...report, status: "published", snapshot_id: snapshotId }, null, 2)}\n`,
+      );
+      if (activeManifestContents(dataDir) !== manifestContents) {
+        throw new Error("Active manifest changed during ingest; no snapshot published");
+      }
       publishSnapshotFromStaging(dataDir, {
         snapshotId,
         stagingDir: staging,
@@ -911,14 +1235,28 @@ export async function runIngest(options: IngestOptions = {}): Promise<IngestSumm
         createdAt: now().toISOString(),
       });
     } catch (err) {
-      rmSync(staging, { recursive: true, force: true });
+      // The publisher moves staging first, then switches the manifest. Recover either location
+      // if publication failed so the same snapshot ID remains available for a retry.
+      const incomplete = existsSync(staging) ? staging : finalDir;
+      attemptCleanup(log, `remove ${incomplete}`, () =>
+        rmSync(incomplete, { recursive: true, force: true }),
+      );
       throw err;
     }
     log(`[PUBLISHED] snapshot ${snapshotId} -> ${join(dataDir, "manifest.json")}`);
-    const gc = gcSnapshots(dataDir, { activeSnapshotId: snapshotId, nowMs: now().getTime() });
+    let gc: IngestSummary["gc"];
+    try {
+      gc = gcSnapshots(dataDir, { activeSnapshotId: snapshotId, nowMs: now().getTime() });
+    } catch (err) {
+      gc = { deleted: [], kept: [], error: errorMessage(err) };
+      log(`[WARN] Snapshot GC failed after publication (${gc.error})`);
+    }
 
     return {
+      ...report,
+      status: "published",
       snapshot_id: snapshotId,
+      coverage,
       normalizer_version: NORMALIZER_VERSION,
       mrf_cache_version: cacheVersion,
       elapsed_s: toSeconds(performance.now() - startedAt),
@@ -941,13 +1279,15 @@ export async function runIngest(options: IngestOptions = {}): Promise<IngestSumm
     };
   } finally {
     rss.stop();
-    conn.closeSync();
-    db.closeSync();
-    rmSync(workDir, { recursive: true, force: true });
-    const tmpRoot = join(dataDir, ".ingest-tmp");
-    if (existsSync(tmpRoot) && readdirSync(tmpRoot).length === 0) {
-      rmSync(tmpRoot, { recursive: true, force: true });
-    }
+    attemptCleanup(log, "close the DuckDB connection", () => conn.closeSync());
+    attemptCleanup(log, "close DuckDB", () => db.closeSync());
+    attemptCleanup(log, `remove ${workDir}`, () => {
+      rmSync(workDir, { recursive: true, force: true });
+      const tmpRoot = join(dataDir, ".ingest-tmp");
+      if (existsSync(tmpRoot) && readdirSync(tmpRoot).length === 0) {
+        rmSync(tmpRoot, { recursive: true, force: true });
+      }
+    });
   }
 }
 
@@ -965,9 +1305,16 @@ const USAGE = `Usage: pnpm ingest:phl [options]
   --skip-cms              skip CMS Care Compare (config-only hospitals, no quality measures)
   --skip-pecos            skip PECOS NPI -> CCN validation
   --force-reparse         ignore <data-dir>/mrf-cache and re-parse every MRF
-  --keep-downloads        keep source files under <data-dir>/downloads/`;
+  --keep-downloads        keep source files under <data-dir>/downloads/
+  --allow-partial         allow publication with failed hospitals if coverage checks pass
+  --min-successful-hospitals <count>
+                          minimum usable hospitals in partial mode (default: ceil(80%))
+  --json                  emit one JSON run report to stdout and progress to stderr
 
-export function parseCliArgs(argv: readonly string[]): IngestOptions | null {
+Strict runs with an explicit hospital selection publish that scope when all selected hospitals succeed.
+Full strict runs and partial-mode runs preserve active hospital price coverage.`;
+
+export function parseCliArgs(argv: readonly string[]): (IngestOptions & { json?: boolean }) | null {
   const args = argv[0] === "--" ? argv.slice(1) : [...argv];
   const { values } = parseArgs({
     args,
@@ -984,6 +1331,9 @@ export function parseCliArgs(argv: readonly string[]): IngestOptions | null {
       "skip-pecos": { type: "boolean" },
       "force-reparse": { type: "boolean" },
       "keep-downloads": { type: "boolean" },
+      "allow-partial": { type: "boolean" },
+      "min-successful-hospitals": { type: "string" },
+      json: { type: "boolean" },
       help: { type: "boolean", short: "h" },
     },
   });
@@ -992,6 +1342,10 @@ export function parseCliArgs(argv: readonly string[]): IngestOptions | null {
     ?.split(",")
     .map((c) => c.trim())
     .filter((c) => c !== "");
+  const count = values["min-successful-hospitals"];
+  if (count !== undefined && !/^\d+$/.test(count)) {
+    throw new Error("--min-successful-hospitals must be a positive integer");
+  }
   return {
     configPath: values.config,
     aliasesPath: values.aliases,
@@ -1003,20 +1357,35 @@ export function parseCliArgs(argv: readonly string[]): IngestOptions | null {
     skipPecos: values["skip-pecos"],
     forceReparse: values["force-reparse"],
     keepDownloads: values["keep-downloads"],
+    allowPartial: values["allow-partial"],
+    minSuccessfulHospitals: count === undefined ? undefined : Number(count),
+    json: values.json,
   };
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
+  const argv = process.argv.slice(2);
   try {
-    const options = parseCliArgs(process.argv.slice(2));
+    const options = parseCliArgs(argv);
     if (options === null) {
       console.log(USAGE);
     } else {
-      const summary = await runIngest(options);
-      console.log("[SUMMARY]");
+      const summary = await runIngest({
+        ...options,
+        log: options.json ? console.error : undefined,
+      });
+      if (!options.json) console.log("[SUMMARY]");
       console.log(JSON.stringify(summary, null, 2));
     }
   } catch (err) {
+    if (argv.includes("--json")) {
+      const report =
+        err instanceof IngestNotPublishedError
+          ? err.report
+          : new IngestNotPublishedError({ partial: false, hospitals: [], coverage: null }, err)
+              .report;
+      console.log(JSON.stringify(report, null, 2));
+    }
     console.error(`[ERROR] ${errorMessage(err)}`);
     process.exitCode = 1;
   }

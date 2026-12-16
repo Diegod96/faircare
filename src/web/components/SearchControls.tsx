@@ -1,5 +1,12 @@
 import { useMutation } from "@tanstack/react-query";
-import { type FormEvent, type ReactNode, useId, useState } from "react";
+import {
+  type ComponentProps,
+  type FormEvent,
+  type ReactNode,
+  useId,
+  useRef,
+  useState,
+} from "react";
 import type { AmountBasis, BillingClass, Setting } from "../../shared/ingest-schemas.js";
 import {
   type AiStatus,
@@ -8,22 +15,25 @@ import {
   type QueryInterpretResponse,
   type RelaxableField,
 } from "../../shared/schemas.js";
+import { friendlyError, interpretQueryApi, SNAPSHOT_UPDATED_MESSAGE } from "../api.js";
 import {
-  type CompareParams,
-  friendlyError,
-  interpretQueryApi,
-  SNAPSHOT_UPDATED_MESSAGE,
-} from "../api.js";
-import {
+  drugBillingKey,
+  drugBillingOptions,
+  drugModifierOptions,
   formatAmountBasis,
   formatBillingClass,
+  formatDirection,
+  formatDrugBilling,
   formatMethodology,
   formatPayer,
   formatRelaxableField,
   formatReportingPeriod,
   formatSetting,
+  isReadyToCompare,
   type Procedure,
+  type SearchParams,
   syncParamsForAmountBasis,
+  syncParamsForDrugBilling,
   syncParamsForPayer,
   syncParamsForProcedure,
 } from "../format.js";
@@ -37,7 +47,7 @@ function Field(props: { label: string; children: (id: string) => ReactNode }) {
   const id = useId();
   return (
     <div className="flex min-w-0 flex-col gap-1">
-      <label htmlFor={id} className="text-xs font-medium text-slate-600 dark:text-slate-300">
+      <label htmlFor={id} className="text-sm font-medium text-slate-700 dark:text-slate-200">
         {props.label}
       </label>
       {props.children(id)}
@@ -45,7 +55,28 @@ function Field(props: { label: string; children: (id: string) => ReactNode }) {
   );
 }
 
-type ApplyInterpreted = (proc: Procedure | undefined, params: CompareParams) => void;
+/** Keep native selection and type-ahead while allowing the selected label to wrap. */
+function WrappingSelect({ label, ...props }: ComponentProps<"select"> & { label: string }) {
+  return (
+    <div className="input relative flex items-center gap-2 has-disabled:opacity-60 focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-teal-600">
+      <span aria-hidden="true" className="min-w-0 flex-1">
+        {label}
+      </span>
+      <svg className="size-4 shrink-0" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+        <path
+          d="m4 6 4 4 4-4"
+          stroke="currentColor"
+          strokeWidth="1.5"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+      </svg>
+      <select {...props} className="absolute inset-0 h-full w-full opacity-0" />
+    </div>
+  );
+}
+
+type ApplyInterpreted = (proc: Procedure | undefined, params: SearchParams) => void;
 
 const MODE_NOTE: Record<QueryInterpretResponse["mode"], string> = {
   ai: "Suggested by the AI helper from your words. Prices and ratings still come only from the price files.",
@@ -57,7 +88,7 @@ const MODE_NOTE: Record<QueryInterpretResponse["mode"], string> = {
 export function InterpretConfirmationPanel(props: {
   result: QueryInterpretResponse;
   catalog: CatalogResult;
-  params: CompareParams;
+  params: SearchParams;
   selectedProc: Procedure | undefined;
   onApply: ApplyInterpreted;
   onDismiss: () => void;
@@ -75,7 +106,9 @@ export function InterpretConfirmationPanel(props: {
     if (payer) next = syncParamsForPayer(next, payer, proc);
     else if (amount_basis)
       next = syncParamsForAmountBasis(next, amount_basis, proc, catalog.payers);
-    if (settingOk) next = { ...next, setting };
+    if (settingOk && setting !== next.setting) {
+      next = syncParamsForDrugBilling({ ...next, setting }, proc);
+    }
     props.onApply(candidate, next);
   };
   const keep = "Keep your current choice";
@@ -93,7 +126,7 @@ export function InterpretConfirmationPanel(props: {
         <dt className="font-medium">Procedure</dt>
         <dd className="min-w-0">
           {procedures.length === 0 &&
-            "No matching procedure found. Try other words or the search below."}
+            "No matching procedure found. Try other words or search by name or code."}
           {procedures.length === 1 && candidate && procLabel(candidate)}
           {procedures.length > 1 && (
             <Field label="Choose the closest match">
@@ -146,13 +179,19 @@ export function InterpretConfirmationPanel(props: {
 }
 
 const procLabel = (x: Procedure) =>
-  `${x.consumer_label ?? x.description ?? x.billing_code} — ${x.code_type} ${x.billing_code}`;
+  `${x.consumer_label ?? x.description ?? x.billing_code} · ${x.code_type} ${x.billing_code}`;
+
+const procedureOption = (x: Procedure) =>
+  `${procLabel(x)} · ${x.available_mrf_count} price file${x.available_mrf_count === 1 ? "" : "s"}`;
+
+const measureOption = (m: CatalogResult["measures"][number]) =>
+  `${m.measure_label} · ${formatDirection(m)} (${formatReportingPeriod(m.reporting_period)}) · ${m.rated_ccn_count} rated`;
 
 function PlainLanguageHelper(props: {
   ai: AiStatus | null | undefined;
   snapshotId: string | undefined;
   catalog: CatalogResult;
-  params: CompareParams;
+  params: SearchParams;
   selectedProc: Procedure | undefined;
   onApply: ApplyInterpreted;
   onRefreshSnapshot?: () => void;
@@ -191,13 +230,13 @@ function PlainLanguageHelper(props: {
           Suggest filters
         </button>
       </form>
-      <p role="note" className="text-xs text-slate-600 dark:text-slate-300">
-        {!props.ai
-          ? "Checking whether AI assistance is on…"
-          : props.ai.enabled
-            ? props.ai.disclosure
+      {!props.ai?.enabled && (
+        <p role="note" className="text-xs text-slate-600 dark:text-slate-300">
+          {!props.ai
+            ? "Checking whether AI assistance is on…"
             : "AI assistance is off. Your words are only matched against FairCare's price data."}
-      </p>
+        </p>
+      )}
       {interpret.isPending && (
         <p role="status" className="text-xs">
           Looking for matching filters…
@@ -245,272 +284,496 @@ export function SearchControls(props: {
   onCms70Only: (v: boolean) => void;
   procedures: Procedure[];
   searching: boolean;
+  searchPaused?: boolean;
+  searchFailed?: boolean;
+  onViewResults?: () => void;
   catalog: CatalogResult;
   selectedProc: Procedure | undefined;
   onSelectProc: (p: Procedure) => void;
-  params: CompareParams;
-  onChange: (p: CompareParams) => void;
+  params: SearchParams;
+  onChange: (p: SearchParams, field?: "billing" | "measure") => void;
   /** Enables the plain-language helper; called only after the patient clicks Apply. */
   onApplyInterpreted?: ApplyInterpreted;
   ai?: AiStatus | null;
   onRefreshSnapshot?: () => void;
 }) {
   const { params: p, onChange, selectedProc: proc, catalog } = props;
-  const procs =
-    proc && !props.procedures.some((x) => procKey(x) === procKey(proc))
-      ? [proc, ...props.procedures]
-      : props.procedures;
+  const selectedMatch = proc && props.procedures.find((x) => procKey(x) === procKey(proc));
+  const procs = proc && !selectedMatch ? [proc, ...props.procedures] : props.procedures;
   const hospitalBasis = ["discounted_cash", "gross_charge", "deidentified_min", "deidentified_max"];
   const methods = withCurrent(proc?.available_methodologies ?? [], p.methodology);
   const relaxed = p.tier === "relaxed";
+  const showDrugBilling =
+    proc?.code_type === "NDC" ||
+    !!proc?.available_drug_billing.length ||
+    !!proc?.available_relaxed_drug_billing?.length;
+  const drugOptions = drugBillingOptions(proc, p);
+  const modifierOptions = drugModifierOptions(proc, p);
+  const modifiersRelaxed = relaxed && p.relaxed_dimensions.includes("modifiers");
+  const showModifiers =
+    showDrugBilling && (modifiersRelaxed || modifierOptions.some((m) => m !== null));
+  const drugChoiceNeeded = !isReadyToCompare(p);
+  const drugChoice = p.relaxed_dimensions.includes("drug_unit")
+    ? "billing unit type"
+    : p.relaxed_dimensions.includes("drug_type")
+      ? "billing quantity"
+      : "billing unit and type";
 
   const setTier = (on: boolean) =>
-    onChange({
-      ...p,
-      tier: on ? "relaxed" : "strict",
-      relaxed_dimensions: on ? ["methodology"] : [],
-    });
+    onChange(
+      syncParamsForDrugBilling(
+        { ...p, tier: on ? "relaxed" : "strict", relaxed_dimensions: on ? ["methodology"] : [] },
+        proc,
+      ),
+    );
   const toggleDim = (d: RelaxableField, on: boolean) => {
     const dims = on ? [...p.relaxed_dimensions, d] : p.relaxed_dimensions.filter((x) => x !== d);
-    if (dims.length > 0) onChange({ ...p, relaxed_dimensions: dims });
+    if (dims.length > 0) {
+      onChange(syncParamsForDrugBilling({ ...p, relaxed_dimensions: dims }, proc));
+    }
   };
 
+  function searchMessage() {
+    if (props.searchPaused)
+      return "Search paused. Your search will resume when you’re back online.";
+    if (props.searching) return "Searching procedures…";
+    if (props.procedures.length === 0) {
+      return "No procedures match your search. Your selection hasn’t changed.";
+    }
+    const message = selectedMatch
+      ? `Selected procedure: ${procLabel(selectedMatch)}.`
+      : "Choose a match to update prices.";
+    return props.procedures.length > 3 ? `${message} See more in the Procedure menu.` : message;
+  }
+
+  const searchRef = useRef<HTMLInputElement>(null);
+  const procedureRef = useRef<HTMLSelectElement>(null);
+  const filtered = !!props.search.trim() || props.cms70Only;
+  const measure = catalog.measures.find(
+    (m) => m.measure_id === p.measure_id && m.reporting_period === p.reporting_period,
+  );
+
   return (
-    <section aria-labelledby="search-heading" className="card space-y-4">
-      <h2 id="search-heading" className="text-lg font-semibold">
-        Find a procedure
-      </h2>
-      {props.onApplyInterpreted && (
-        <PlainLanguageHelper
-          ai={props.ai}
-          snapshotId={catalog.snapshot_id}
-          catalog={catalog}
-          params={p}
-          selectedProc={proc}
-          onApply={props.onApplyInterpreted}
-          onRefreshSnapshot={props.onRefreshSnapshot}
-        />
-      )}
-      <div className="grid gap-3 md:grid-cols-[1fr_auto]">
-        <Field label="Search procedures (name or code)">
-          {(id) => (
-            <input
-              id={id}
-              type="search"
-              value={props.search}
-              placeholder="e.g. colonoscopy, MRI, 45378"
-              onChange={(e) => props.onSearch(e.target.value)}
-              className="input"
-            />
+    <section aria-labelledby="search-heading" className="card p-0">
+      <div className="grid gap-5 p-4 md:grid-cols-2 md:gap-8 md:p-5">
+        <div className="min-w-0 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 id="search-heading" tabIndex={-1} className="section-heading">
+              Find a procedure
+            </h2>
+            {props.onViewResults && (
+              <button
+                type="button"
+                className="link min-h-9 text-sm md:hidden"
+                onClick={props.onViewResults}
+              >
+                View results <span aria-hidden="true">↓</span>
+              </button>
+            )}
+          </div>
+          <Field label="Search procedures (name or code)">
+            {(id) => (
+              <div className="relative">
+                <svg
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  aria-hidden="true"
+                  className="pointer-events-none absolute top-1/2 left-3 size-5 -translate-y-1/2 text-teal-700 dark:text-teal-300"
+                >
+                  <circle cx="10.5" cy="10.5" r="7" />
+                  <path d="m16 16 5 5" strokeLinecap="round" />
+                </svg>
+                <input
+                  id={id}
+                  ref={searchRef}
+                  type="search"
+                  value={props.search}
+                  placeholder="e.g. colonoscopy, MRI, 45378"
+                  onChange={(e) => props.onSearch(e.target.value)}
+                  className="input pl-10"
+                />
+              </div>
+            )}
+          </Field>
+          {filtered && !props.searchFailed && (
+            <div className="space-y-1 text-sm">
+              <p role="status" className="text-slate-600 dark:text-slate-300">
+                {searchMessage()}
+              </p>
+              {!props.searching &&
+                props.procedures.slice(0, 3).map((match) => (
+                  <button
+                    key={procKey(match)}
+                    type="button"
+                    aria-pressed={match === selectedMatch}
+                    className="block w-full rounded-md border border-transparent bg-teal-50 px-3 py-2 text-left font-medium text-teal-900 hover:underline aria-pressed:border-current dark:bg-teal-950 dark:text-teal-100"
+                    onClick={() => {
+                      if (match !== selectedMatch) props.onSelectProc(match);
+                      procedureRef.current?.focus();
+                    }}
+                  >
+                    {match === selectedMatch && <span aria-hidden="true">✓ </span>}
+                    {procLabel(match)}
+                  </button>
+                ))}
+            </div>
           )}
-        </Field>
-        <label className="flex items-center gap-2 self-end pb-2 text-sm">
-          <input
-            type="checkbox"
-            checked={props.cms70Only}
-            onChange={(e) => props.onCms70Only(e.target.checked)}
-          />
-          CMS shoppable services only
-        </label>
-      </div>
-      <Field label={props.searching ? "Procedure (searching…)" : "Procedure"}>
-        {(id) => (
-          <>
-            <select
-              id={id}
-              className="input"
-              value={proc ? procKey(proc) : ""}
-              onChange={(e) => {
-                const next = procs.find((x) => procKey(x) === e.target.value);
-                if (next) props.onSelectProc(next);
-              }}
-            >
-              {procs.length === 0 && <option value="">No procedures available</option>}
-              {procs.map((x) => (
-                <option key={procKey(x)} value={procKey(x)}>
-                  {x.consumer_label ?? x.description ?? x.billing_code} — {x.code_type}{" "}
-                  {x.billing_code} · {x.available_mrf_count} price file
-                  {x.available_mrf_count === 1 ? "" : "s"}
-                </option>
-              ))}
-            </select>
-            {props.procedures.length === 0 && !props.searching && (
-              <p role="status" className="text-xs text-amber-800 dark:text-amber-200">
-                No procedures match your search — showing your current selection.
+          <Field label="Procedure">
+            {(id) => (
+              <WrappingSelect
+                label={proc ? procedureOption(proc) : "No procedures available"}
+                id={id}
+                ref={procedureRef}
+                disabled={props.searching}
+                value={proc ? procKey(proc) : ""}
+                onChange={(e) => {
+                  const next = procs.find((x) => procKey(x) === e.target.value);
+                  if (next && (!proc || procKey(next) !== procKey(proc))) props.onSelectProc(next);
+                }}
+              >
+                {procs.length === 0 && <option value="">No procedures available</option>}
+                {procs.map((x) => (
+                  <option key={procKey(x)} value={procKey(x)}>
+                    {procedureOption(x)}
+                  </option>
+                ))}
+              </WrappingSelect>
+            )}
+          </Field>
+          <div className="flex flex-wrap items-center justify-between gap-x-3">
+            <label className="flex min-h-9 items-center gap-2 text-sm">
+              <input
+                type="checkbox"
+                checked={props.cms70Only}
+                onChange={(e) => props.onCms70Only(e.target.checked)}
+              />
+              CMS shoppable services only
+            </label>
+            {filtered && (
+              <button
+                type="button"
+                className="link min-h-9 text-sm"
+                onClick={() => {
+                  props.onSearch("");
+                  props.onCms70Only(false);
+                  searchRef.current?.focus();
+                }}
+              >
+                Clear search
+              </button>
+            )}
+          </div>
+          {props.ai?.enabled && (
+            <p role="note" className="text-sm text-slate-600 dark:text-slate-300">
+              {props.ai.disclosure}
+            </p>
+          )}
+          {props.onApplyInterpreted && (
+            <details>
+              <summary className="filter-toggle">Plain-language search helper</summary>
+              <div className="pt-2">
+                <PlainLanguageHelper
+                  ai={props.ai}
+                  snapshotId={catalog.snapshot_id}
+                  catalog={catalog}
+                  params={p}
+                  selectedProc={proc}
+                  onApply={props.onApplyInterpreted}
+                  onRefreshSnapshot={props.onRefreshSnapshot}
+                />
+              </div>
+            </details>
+          )}
+        </div>
+        <div className="min-w-0 space-y-3 border-slate-200 border-t pt-4 md:border-t-0 md:border-l md:pt-0 md:pl-8 dark:border-slate-700">
+          <h2 className="section-heading">Coverage and price</h2>
+          <Field label="Insurance">
+            {(id) => (
+              <select
+                id={id}
+                className="input"
+                value={`${p.payer_canonical}|${p.line_of_business}`}
+                onChange={(e) => {
+                  const payer = catalog.payers.find(
+                    (x) => `${x.payer_canonical}|${x.line_of_business}` === e.target.value,
+                  );
+                  if (payer) onChange(syncParamsForPayer(p, payer, proc));
+                }}
+              >
+                {catalog.payers.map((x) => (
+                  <option
+                    key={`${x.payer_canonical}|${x.line_of_business}`}
+                    value={`${x.payer_canonical}|${x.line_of_business}`}
+                  >
+                    {formatPayer(x.payer_canonical, x.line_of_business)}
+                  </option>
+                ))}
+              </select>
+            )}
+          </Field>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <Field label="Price type">
+              {(id) => (
+                <select
+                  id={id}
+                  className="input"
+                  value={p.amount_basis}
+                  onChange={(e) =>
+                    onChange(
+                      syncParamsForAmountBasis(
+                        p,
+                        e.target.value as AmountBasis,
+                        proc,
+                        catalog.payers,
+                      ),
+                    )
+                  }
+                >
+                  {withCurrent(proc?.available_amount_bases ?? [], p.amount_basis).map((b) => (
+                    <option key={b} value={b}>
+                      {formatAmountBasis(b)}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </Field>
+            <Field label="Care setting">
+              {(id) => (
+                <select
+                  id={id}
+                  className="input"
+                  value={p.setting}
+                  onChange={(e) =>
+                    onChange(
+                      syncParamsForDrugBilling({ ...p, setting: e.target.value as Setting }, proc),
+                    )
+                  }
+                >
+                  {withCurrent(proc?.available_settings ?? [], p.setting).map((s) => (
+                    <option key={s} value={s}>
+                      {formatSetting(s)}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </Field>
+          </div>
+          {showModifiers && (
+            <Field label="Billing modifiers">
+              {(id) => (
+                <select
+                  id={id}
+                  className="input"
+                  value={modifiersRelaxed ? "" : (p.modifiers ?? "")}
+                  disabled={modifiersRelaxed}
+                  onChange={(e) =>
+                    onChange(
+                      syncParamsForDrugBilling({ ...p, modifiers: e.target.value || null }, proc),
+                    )
+                  }
+                >
+                  {modifiersRelaxed ? (
+                    <option value="">Any billing modifiers</option>
+                  ) : (
+                    modifierOptions.map((m) => (
+                      <option key={m ?? ""} value={m ?? ""}>
+                        {m ?? "No billing modifiers"}
+                      </option>
+                    ))
+                  )}
+                </select>
+              )}
+            </Field>
+          )}
+          {showDrugBilling && (
+            <Field label="Drug billing unit and type">
+              {(id) => (
+                <>
+                  <select
+                    id={id}
+                    className="input"
+                    value={isReadyToCompare(p) && drugOptions.length > 0 ? drugBillingKey(p) : ""}
+                    disabled={drugOptions.length === 0}
+                    aria-describedby={drugChoiceNeeded ? `${id}-help` : undefined}
+                    onChange={(e) => {
+                      const option = drugOptions.find(
+                        (pair) => drugBillingKey(pair) === e.target.value,
+                      );
+                      if (option) {
+                        onChange({ ...p, ...option }, "billing");
+                      }
+                    }}
+                  >
+                    {drugOptions.length === 0 && (
+                      <option value="">No options for these filters</option>
+                    )}
+                    {drugOptions.length > 1 && (
+                      <option value="" disabled>
+                        Choose a {drugChoice}
+                      </option>
+                    )}
+                    {drugOptions.map((pair) => (
+                      <option key={drugBillingKey(pair)} value={drugBillingKey(pair)}>
+                        {formatDrugBilling(pair, p.relaxed_dimensions)}
+                      </option>
+                    ))}
+                  </select>
+                  {drugChoiceNeeded && (
+                    <p
+                      id={`${id}-help`}
+                      role="status"
+                      className="text-xs text-slate-600 dark:text-slate-300"
+                    >
+                      Choose the {drugChoice} to compare prices.
+                    </p>
+                  )}
+                </>
+              )}
+            </Field>
+          )}
+          <fieldset className="space-y-1">
+            <legend className="sr-only">Comparability</legend>
+            <label className="flex min-h-9 items-center gap-2 text-sm">
+              <input
+                type="checkbox"
+                checked={relaxed}
+                onChange={(e) => setTier(e.target.checked)}
+              />
+              {relaxed ? "Relaxed comparability (opted in)" : "Allow relaxed comparability"}
+            </label>
+            {!relaxed && (
+              <p className="text-xs text-slate-600 dark:text-slate-300">
+                Strict matching compares like-for-like rates. Relaxing it may mix different rate
+                types.
               </p>
             )}
-          </>
-        )}
-      </Field>
-      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-        <Field label="Insurance">
-          {(id) => (
-            <select
-              id={id}
-              className="input"
-              value={`${p.payer_canonical}|${p.line_of_business}`}
-              onChange={(e) => {
-                const payer = catalog.payers.find(
-                  (x) => `${x.payer_canonical}|${x.line_of_business}` === e.target.value,
-                );
-                if (payer) onChange(syncParamsForPayer(p, payer, proc));
-              }}
-            >
-              {catalog.payers.map((x) => (
-                <option
-                  key={`${x.payer_canonical}|${x.line_of_business}`}
-                  value={`${x.payer_canonical}|${x.line_of_business}`}
+            {relaxed && (
+              <>
+                <p
+                  role="note"
+                  className="rounded-md border border-amber-300 bg-amber-50 p-2 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-100"
                 >
-                  {formatPayer(x.payer_canonical, x.line_of_business)}
-                </option>
-              ))}
-            </select>
-          )}
-        </Field>
-        <Field label="Price type">
-          {(id) => (
-            <select
-              id={id}
-              className="input"
-              value={p.amount_basis}
-              onChange={(e) =>
-                onChange(
-                  syncParamsForAmountBasis(p, e.target.value as AmountBasis, proc, catalog.payers),
-                )
-              }
-            >
-              {withCurrent(proc?.available_amount_bases ?? [], p.amount_basis).map((b) => (
-                <option key={b} value={b}>
-                  {formatAmountBasis(b)}
-                </option>
-              ))}
-            </select>
-          )}
-        </Field>
-        <Field label="Care setting">
-          {(id) => (
-            <select
-              id={id}
-              className="input"
-              value={p.setting}
-              onChange={(e) => onChange({ ...p, setting: e.target.value as Setting })}
-            >
-              {withCurrent(proc?.available_settings ?? [], p.setting).map((s) => (
-                <option key={s} value={s}>
-                  {formatSetting(s)}
-                </option>
-              ))}
-            </select>
-          )}
-        </Field>
-        <Field label="Billing class">
-          {(id) => (
-            <select
-              id={id}
-              className="input"
-              value={p.billing_class}
-              onChange={(e) => onChange({ ...p, billing_class: e.target.value as BillingClass })}
-            >
-              {withCurrent(proc?.available_billing_classes ?? [], p.billing_class).map((b) => (
-                <option key={b} value={b}>
-                  {formatBillingClass(b)}
-                </option>
-              ))}
-            </select>
-          )}
-        </Field>
-        <Field label="Rate methodology">
-          {(id) => (
-            <select
-              id={id}
-              className="input"
-              value={p.methodology ?? ""}
-              disabled={hospitalBasis.includes(p.amount_basis)}
-              onChange={(e) => onChange({ ...p, methodology: e.target.value || null })}
-            >
-              {methods.map((m) => (
-                <option key={m ?? ""} value={m ?? ""}>
-                  {formatMethodology(m)}
-                </option>
-              ))}
-            </select>
-          )}
-        </Field>
-        <Field label="CMS quality measure">
-          {(id) => (
-            <select
-              id={id}
-              className="input"
-              value={`${p.measure_id}|${p.reporting_period}`}
-              onChange={(e) => {
-                const m = catalog.measures.find(
-                  (x) => `${x.measure_id}|${x.reporting_period}` === e.target.value,
-                );
-                if (m) {
-                  onChange({
-                    ...p,
-                    measure_id: m.measure_id,
-                    reporting_period: m.reporting_period,
-                  });
-                }
-              }}
-            >
-              {catalog.measures.map((m) => (
-                <option
-                  key={`${m.measure_id}|${m.reporting_period}`}
-                  value={`${m.measure_id}|${m.reporting_period}`}
-                >
-                  {m.measure_label} ({formatReportingPeriod(m.reporting_period)}) ·{" "}
-                  {m.rated_ccn_count} rated
-                </option>
-              ))}
-            </select>
-          )}
-        </Field>
+                  Relaxed comparability may mix rate types that are not identical. Each relaxed
+                  match is badged on the hospital it affects.
+                </p>
+                <div className="flex flex-wrap gap-x-4 gap-y-1">
+                  {COMPARABILITY_POLICY_V1.relaxable_fields.map((d) => {
+                    const on = p.relaxed_dimensions.includes(d);
+                    const last = on && p.relaxed_dimensions.length === 1;
+                    return (
+                      <label key={d} className="flex min-h-9 items-center gap-1.5 text-sm">
+                        <input
+                          type="checkbox"
+                          checked={on}
+                          disabled={last}
+                          title={last ? "Keep at least one, or switch back to Strict" : undefined}
+                          onChange={(e) => toggleDim(d, e.target.checked)}
+                        />
+                        {formatRelaxableField(d)}
+                      </label>
+                    );
+                  })}
+                </div>
+              </>
+            )}
+          </fieldset>
+        </div>
       </div>
-      <fieldset className="space-y-2 rounded-lg border border-slate-200 p-3 dark:border-slate-700">
-        <legend className="px-1 text-sm font-medium">Comparability</legend>
-        <label className="flex items-center gap-2 text-sm">
-          <input type="checkbox" checked={relaxed} onChange={(e) => setTier(e.target.checked)} />
-          {relaxed
-            ? "Relaxed comparability (opted in)"
-            : "Allow relaxed comparability (opt-in — may mix non-identical rate types)"}
-        </label>
-        {!relaxed && (
-          <p className="text-xs text-slate-600 dark:text-slate-300">
-            Strict comparability is active (recommended — compares only like-for-like rates).
-          </p>
-        )}
-        {relaxed && (
-          <>
-            <p
-              role="note"
-              className="rounded-md border border-amber-300 bg-amber-50 p-2 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-100"
-            >
-              Relaxed comparability may mix rate types that are not identical. Each relaxed match is
-              badged on the hospital it affects.
-            </p>
-            <div className="flex flex-wrap gap-x-4 gap-y-1">
-              {COMPARABILITY_POLICY_V1.relaxable_fields.map((d) => {
-                const on = p.relaxed_dimensions.includes(d);
-                const last = on && p.relaxed_dimensions.length === 1;
-                return (
-                  <label key={d} className="flex items-center gap-1.5 text-sm">
-                    <input
-                      type="checkbox"
-                      checked={on}
-                      disabled={last}
-                      title={last ? "Keep at least one, or switch back to Strict" : undefined}
-                      onChange={(e) => toggleDim(d, e.target.checked)}
-                    />
-                    {formatRelaxableField(d)}
-                  </label>
-                );
-              })}
-            </div>
-          </>
-        )}
-      </fieldset>
+      <details className="border-t border-slate-200 px-4 py-2 md:px-5 dark:border-slate-700">
+        <summary className="filter-toggle">
+          Billing and quality filters
+          <span className="ml-2 font-normal text-slate-600 dark:text-slate-300">
+            {[
+              formatBillingClass(p.billing_class),
+              p.methodology && formatMethodology(p.methodology),
+              measure && `${measure.measure_label} (${formatDirection(measure)})`,
+            ]
+              .filter(Boolean)
+              .join(" · ")}
+          </span>
+        </summary>
+        <div className="grid gap-3 pt-2 pb-3 sm:grid-cols-2 lg:grid-cols-[1fr_1fr_2fr]">
+          <Field label="Billing class">
+            {(id) => (
+              <select
+                id={id}
+                className="input"
+                value={p.billing_class}
+                onChange={(e) =>
+                  onChange(
+                    syncParamsForDrugBilling(
+                      { ...p, billing_class: e.target.value as BillingClass },
+                      proc,
+                    ),
+                  )
+                }
+              >
+                {withCurrent(proc?.available_billing_classes ?? [], p.billing_class).map((b) => (
+                  <option key={b} value={b}>
+                    {formatBillingClass(b)}
+                  </option>
+                ))}
+              </select>
+            )}
+          </Field>
+          <Field label="Rate methodology">
+            {(id) => (
+              <select
+                id={id}
+                className="input"
+                value={p.methodology ?? ""}
+                disabled={hospitalBasis.includes(p.amount_basis)}
+                onChange={(e) =>
+                  onChange(
+                    syncParamsForDrugBilling({ ...p, methodology: e.target.value || null }, proc),
+                  )
+                }
+              >
+                {methods.map((m) => (
+                  <option key={m ?? ""} value={m ?? ""}>
+                    {formatMethodology(m)}
+                  </option>
+                ))}
+              </select>
+            )}
+          </Field>
+          <Field label="CMS quality measure">
+            {(id) => (
+              <WrappingSelect
+                id={id}
+                label={measure ? measureOption(measure) : "No measure available"}
+                value={`${p.measure_id}|${p.reporting_period}`}
+                onChange={(e) => {
+                  const m = catalog.measures.find(
+                    (x) => `${x.measure_id}|${x.reporting_period}` === e.target.value,
+                  );
+                  if (m) {
+                    onChange(
+                      {
+                        ...p,
+                        measure_id: m.measure_id,
+                        reporting_period: m.reporting_period,
+                      },
+                      "measure",
+                    );
+                  }
+                }}
+              >
+                {catalog.measures.map((m) => (
+                  <option
+                    key={`${m.measure_id}|${m.reporting_period}`}
+                    value={`${m.measure_id}|${m.reporting_period}`}
+                  >
+                    {measureOption(m)}
+                  </option>
+                ))}
+              </WrappingSelect>
+            )}
+          </Field>
+        </div>
+      </details>
     </section>
   );
 }

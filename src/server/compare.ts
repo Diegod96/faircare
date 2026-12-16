@@ -17,6 +17,12 @@ import {
 } from "../shared/schemas.js";
 import { sqlString, toSafeNumber, withConnection } from "./db.js";
 import type { Snapshot } from "./manifest.js";
+import {
+  failedPolicyUrlKeys,
+  loadPolicyLookupFailures,
+  type PolicyLookupFailure,
+  policyLookupUrlKey,
+} from "./policy-lookups.js";
 
 // code_type + billing_code select candidate rows; every other strict field gates eligibility.
 const GATE_FIELDS = POLICY.strict_match_fields.filter(
@@ -201,7 +207,7 @@ export async function runComparison(
         "SELECT * FROM quality_measures WHERE measure_id = $measure_id AND reporting_period = $reporting_period",
         { measure_id: query.measure_id, reporting_period: query.reporting_period },
       ),
-      await loadFinancialAidInputs(conn),
+      await loadFinancialAidInputs(conn, snapshot),
     ] as const;
   });
 
@@ -273,20 +279,34 @@ export async function runComparison(
 
 export type FinancialAidInputs = {
   policies: unknown[];
-  mrfPolicyUrls: { mrf_id: string; financial_aid_policy_url: string | null }[];
+  mrfPolicyUrls: ReadonlyMap<string, string>;
+  lookupFailures: ReadonlyMap<string, PolicyLookupFailure>;
 };
 
-/** Reads raw financial-aid rows and MRF-declared policy URLs from the snapshot views. */
-export async function loadFinancialAidInputs(conn: DuckDBConnection): Promise<FinancialAidInputs> {
+/** Reads policy rows, MRF-declared URLs and lookup failures from the same snapshot. */
+export async function loadFinancialAidInputs(
+  conn: DuckDBConnection,
+  snapshot: Snapshot,
+): Promise<FinancialAidInputs> {
+  const lookupFailures = loadPolicyLookupFailures(snapshot);
+  const failedUrlKeys = failedPolicyUrlKeys(lookupFailures);
+  const declaredUrls = await rows<{ mrf_id: string; financial_aid_policy_url: string }>(
+    conn,
+    "SELECT mrf_id, financial_aid_policy_url FROM mrf_sources WHERE financial_aid_policy_url IS NOT NULL ORDER BY mrf_id",
+  );
+  const mrfPolicyUrls = new Map<string, string>();
+  for (const { mrf_id, financial_aid_policy_url } of declaredUrls) {
+    const key = policyLookupUrlKey(financial_aid_policy_url);
+    if (key === null || !failedUrlKeys.has(key))
+      mrfPolicyUrls.set(mrf_id, financial_aid_policy_url);
+  }
   return {
     policies: await rows<unknown>(
       conn,
       "SELECT * FROM financial_aid_policies ORDER BY ccn, page_number NULLS LAST",
     ),
-    mrfPolicyUrls: await rows(
-      conn,
-      "SELECT mrf_id, financial_aid_policy_url FROM mrf_sources WHERE financial_aid_policy_url IS NOT NULL ORDER BY mrf_id",
-    ),
+    mrfPolicyUrls,
+    lookupFailures,
   };
 }
 
@@ -299,7 +319,7 @@ const aidKey = (v: { ccn: string; pdf_sha256: string; page_number: number }) =>
  * (ccn, pdf_sha256, page_number) -> link only. Verified -> link + verified excerpt/FPL fields.
  * "html_link" rows (no PDF hash/page) are never verified: link only. Per CCN a verified PDF row
  * wins over an unverified PDF row, which wins over an html_link row.
- * A CCN with no policy row falls back to its MRF's declared policy URL as a link only.
+ * The MRF-declared URL is a link-only fallback when both the policy row and lookup failure are absent.
  * When `allowedHostsByCcn` has an entry for a CCN, ONLY those hosts are allowed for it.
  * OCR draft fields are never exposed.
  */
@@ -316,22 +336,29 @@ export function createFinancialAidResolver(
       : verified.get(aidKey({ ...row, pdf_sha256: row.pdf_sha256, page_number: row.page_number }));
   const rank = (row: FinancialAidPolicy) =>
     row.doc_type === "html_link" ? 0 : verifiedFor(row) ? 2 : 1;
+  const failedUrls = failedPolicyUrlKeys(inputs.lookupFailures);
   const byCcn = new Map<string, FinancialAidPolicy>();
   for (const raw of inputs.policies) {
     const parsed = FinancialAidPolicySchema.safeParse(raw);
     if (!parsed.success) continue;
     const row = parsed.data;
+    // A partial retry may leave another hospital's previously saved link in
+    // the snapshot. Retain verified PDF evidence through transient outages.
+    const key = policyLookupUrlKey(row.policy_url);
+    if (key !== null && failedUrls.has(key) && !verifiedFor(row)) continue;
     const prev = byCcn.get(row.ccn);
     if (!prev || rank(row) > rank(prev)) byCcn.set(row.ccn, row);
   }
-  const mrfUrls = new Map(inputs.mrfPolicyUrls.map((m) => [m.mrf_id, m.financial_aid_policy_url]));
   const allowed = (ccn: string, policyUrl: string) =>
     parseAllowedPolicyUrl(policyUrl, allowedHostsByCcn?.get(ccn) ?? allowedPolicyHosts) !== null;
 
   return (ccn, mrfIds) => {
     const row = byCcn.get(ccn);
     if (!row) {
-      const fallback = mrfIds.map((id) => mrfUrls.get(id)).find((u) => u && allowed(ccn, u));
+      if (inputs.lookupFailures.has(ccn)) return null;
+      const fallback = mrfIds
+        .map((id) => inputs.mrfPolicyUrls.get(id))
+        .find((u) => u && allowed(ccn, u));
       return fallback ? { status: "unverified_draft", policy_url: fallback } : null;
     }
     if (!allowed(ccn, row.policy_url)) return null;

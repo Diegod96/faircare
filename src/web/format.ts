@@ -9,6 +9,11 @@ import type { CompareParams } from "./api.js";
 
 export type Procedure = CatalogResult["procedures"][number];
 export type Payer = CatalogResult["payers"][number];
+type DrugBillingPair = Pick<CompareParams, "drug_unit" | "drug_type">;
+type CompareContext = Omit<CompareParams, keyof DrugBillingPair>;
+// Undefined means a choice is pending. Null is a published missing value that strict matching can use.
+export type SearchParams = CompareContext &
+  (DrugBillingPair | { drug_unit: undefined; drug_type: undefined });
 
 const usdFormat = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
 const usdCompact = new Intl.NumberFormat("en-US", {
@@ -120,6 +125,9 @@ export function formatRelaxedBadge(badge: string): string {
   if (!m) return badge;
   const [, dim = "", value = "", requested = ""] = m;
   const show = (v: string) => (v === "null" ? "not specified" : v);
+  if ((dim === "drug_unit" || dim === "drug_type") && requested === "null") {
+    return `${formatRelaxableField(dim)}: ${show(value)}`;
+  }
   return `${formatRelaxableField(dim)}: ${show(value)} (you asked for ${show(requested)})`;
 }
 
@@ -145,17 +153,112 @@ export const formatDirection = (q: Pick<QualityMeasure, "direction">) =>
 
 export const formatReportingPeriod = (p: string) => p.replace(/\.\.|\//, " to ");
 
-export function compareContextLabel(p: CompareParams): string {
+export function formatDrugBilling(
+  { drug_unit: unit, drug_type: type }: DrugBillingPair,
+  dimensions: readonly RelaxableField[] = [],
+): string {
+  if (dimensions.includes("drug_unit")) {
+    if (dimensions.includes("drug_type")) return "Any drug billing unit and type";
+    return type === null ? "Any quantity (type not reported)" : `Any quantity (${type})`;
+  }
+  if (dimensions.includes("drug_type")) {
+    return unit === null ? "Any unit type (quantity not reported)" : `${unit} (any unit type)`;
+  }
+  if (unit === null && type === null) return "Unit and type not reported";
+  if (unit === null) return `${type} (unit not reported)`;
+  if (type === null) return `${unit} (type not reported)`;
+  return `${unit} ${type}`;
+}
+
+export function compareContextLabel(p: CompareParams, includeCoverage = true): string {
   return [
     `${p.code_type} ${p.billing_code}`,
-    formatPayer(p.payer_canonical, p.line_of_business),
-    formatAmountBasis(p.amount_basis),
+    ...(includeCoverage
+      ? [formatPayer(p.payer_canonical, p.line_of_business), formatAmountBasis(p.amount_basis)]
+      : []),
     formatSetting(p.setting),
     formatBillingClass(p.billing_class),
+    ...(p.modifiers !== null && !p.relaxed_dimensions.includes("modifiers")
+      ? [`Billing modifiers: ${p.modifiers}`]
+      : []),
+    ...(p.code_type === "NDC" ||
+    p.drug_unit !== null ||
+    p.drug_type !== null ||
+    p.relaxed_dimensions.some((d) => d === "drug_unit" || d === "drug_type")
+      ? [formatDrugBilling(p, p.relaxed_dimensions)]
+      : []),
   ].join(" · ");
 }
 
-// ---- Deriving and syncing valid Strict-tier parameters from the catalog ----
+// ---- Deriving and syncing comparison parameters from the catalog ----
+
+const relaxes = (params: CompareContext, field: RelaxableField) =>
+  params.tier === "relaxed" && params.relaxed_dimensions.includes(field);
+
+function drugBillingContexts(
+  proc: Procedure | undefined,
+  params: CompareContext,
+  matchMethodology = true,
+) {
+  if (proc?.code_type !== params.code_type || proc.billing_code !== params.billing_code) return [];
+  const contexts = relaxes(params, "code_set_signature")
+    ? [...proc.available_drug_billing, ...(proc.available_relaxed_drug_billing ?? [])]
+    : proc.available_drug_billing;
+  return contexts.filter(
+    (option) =>
+      option.payer_canonical === params.payer_canonical &&
+      option.line_of_business === params.line_of_business &&
+      option.amount_basis === params.amount_basis &&
+      (relaxes(params, "setting") || option.setting === params.setting) &&
+      (relaxes(params, "billing_class") || option.billing_class === params.billing_class) &&
+      (!matchMethodology ||
+        relaxes(params, "methodology") ||
+        option.methodology === params.methodology),
+  );
+}
+
+export const drugModifierOptions = (proc: Procedure | undefined, params: CompareContext) => [
+  ...new Set(drugBillingContexts(proc, params).map((option) => option.modifiers)),
+];
+
+export const drugBillingKey = ({ drug_unit, drug_type }: DrugBillingPair) =>
+  JSON.stringify([drug_unit, drug_type]);
+
+export function drugBillingOptions(proc: Procedure | undefined, params: CompareContext) {
+  const options = new Map<string, DrugBillingPair>();
+  for (const context of drugBillingContexts(proc, params)) {
+    if (!relaxes(params, "modifiers") && context.modifiers !== params.modifiers) continue;
+    const pair = {
+      drug_unit: relaxes(params, "drug_unit") ? null : context.drug_unit,
+      drug_type: relaxes(params, "drug_type") ? null : context.drug_type,
+    };
+    options.set(drugBillingKey(pair), pair);
+  }
+  return [...options.values()];
+}
+
+export function syncParamsForDrugBilling(params: CompareContext, proc?: Procedure): SearchParams {
+  const modifiers = drugModifierOptions(proc, params);
+  const context = {
+    ...params,
+    modifiers:
+      relaxes(params, "modifiers") || modifiers.includes(params.modifiers)
+        ? params.modifiers
+        : modifiers.includes(null)
+          ? null
+          : (modifiers[0] ?? null),
+  };
+  const options = drugBillingOptions(proc, context);
+  if (options.length > 1) return { ...context, drug_unit: undefined, drug_type: undefined };
+  return {
+    ...context,
+    drug_unit: options[0]?.drug_unit ?? null,
+    drug_type: options[0]?.drug_type ?? null,
+  };
+}
+
+export const isReadyToCompare = (params: SearchParams): params is CompareParams =>
+  params.drug_unit !== undefined;
 
 /** Bases published by the hospital itself (not per payer), with their canonical payer. */
 const HOSPITAL_BASIS_PAYER: Partial<Record<AmountBasis, string>> = {
@@ -173,10 +276,19 @@ const pick = <T>(list: readonly T[], ...preferred: (T | null | undefined)[]): T 
 
 const FEE_SCHEDULE = ["fee schedule", "fee_schedule"];
 
-function pickMethodology(basis: string, proc: Procedure | undefined, prev?: string | null) {
+function pickMethodology(
+  basis: string,
+  methods: readonly (string | null)[] = [],
+  preferred?: string | null,
+) {
   if (!isPayerSpecificBasis(basis)) return null;
-  const methods = (proc?.available_methodologies ?? []).filter((m): m is string => m !== null);
-  return pick(methods, prev, ...FEE_SCHEDULE) ?? null;
+  if (preferred !== undefined && methods.includes(preferred)) return preferred;
+  return (
+    pick(
+      methods.filter((m) => m !== null),
+      ...FEE_SCHEDULE,
+    ) ?? null
+  );
 }
 
 function payerForBasis(basis: string, payers: readonly Payer[], prev?: Payer): Payer | undefined {
@@ -207,11 +319,11 @@ export function pickInitialProcedure(catalog: CatalogResult): Procedure | undefi
   return cms70.reduce((best, p) => (p.available_mrf_count > best.available_mrf_count ? p : best));
 }
 
-function paramsFor(
+function contextForProcedure(
   proc: Procedure,
   catalog: Pick<CatalogResult, "payers" | "measures">,
-  prev: CompareParams | null,
-): CompareParams | null {
+  prev: SearchParams | null,
+): CompareContext | null {
   const settings = asEnum(proc.available_settings, SettingSchema.options);
   const classes = asEnum(proc.available_billing_classes, BillingClassSchema.options);
   const bases = asEnum(proc.available_amount_bases, AmountBasisSchema.options);
@@ -241,41 +353,83 @@ function paramsFor(
     setting: pick(settings, prev?.setting, "outpatient") ?? "outpatient",
     billing_class: pick(classes, prev?.billing_class, "facility") ?? "facility",
     amount_basis: basis,
-    methodology: pickMethodology(basis, proc, prev?.methodology),
-    modifiers: null,
-    drug_unit: null,
-    drug_type: null,
+    methodology: pickMethodology(
+      basis,
+      proc.available_methodologies,
+      prev?.methodology ?? undefined,
+    ),
+    modifiers:
+      prev?.code_type === proc.code_type && prev.billing_code === proc.billing_code
+        ? prev.modifiers
+        : null,
     payer_canonical: payer.payer_canonical,
     line_of_business: payer.line_of_business,
     measure_id: measure.measure_id,
     reporting_period: measure.reporting_period,
-    tier: "strict",
-    relaxed_dimensions: [],
+    tier: prev?.tier ?? "strict",
+    relaxed_dimensions: prev?.relaxed_dimensions ?? [],
   };
 }
 
-/** A valid Strict-tier starting query for any snapshot (synthetic demo or live). */
-export function deriveInitialParams(catalog: CatalogResult): CompareParams | null {
+/** Starting search for any snapshot, with a drug billing choice pending when needed. */
+export function deriveInitialParams(catalog: CatalogResult): SearchParams | null {
   const proc = pickInitialProcedure(catalog);
-  return proc ? paramsFor(proc, catalog, null) : null;
+  const context = proc && contextForProcedure(proc, catalog, null);
+  return context ? syncParamsForDrugBilling(context, proc) : null;
 }
 
-/** Switch procedure, keeping every prior choice that the new procedure still offers. */
+/** Switch procedure and derive its billing choices from the new comparison context. */
 export function syncParamsForProcedure(
-  prev: CompareParams,
+  prev: SearchParams,
   proc: Procedure,
   catalog: Pick<CatalogResult, "payers" | "measures">,
-): CompareParams {
-  const next = paramsFor(proc, catalog, prev);
-  return next ? { ...next, tier: prev.tier, relaxed_dimensions: prev.relaxed_dimensions } : prev;
+): SearchParams {
+  const context = contextForProcedure(proc, catalog, prev);
+  return context ? syncParamsForDrugBilling(context, proc) : prev;
+}
+
+export function revalidateSearchParams(
+  prev: SearchParams,
+  explicitBilling: boolean,
+  proc: Procedure,
+  catalog: CatalogResult,
+): { params: SearchParams; explicitBilling: boolean } | null {
+  const context = contextForProcedure(proc, catalog, prev);
+  if (!context) return null;
+  const publishedMethods = drugBillingContexts(proc, context, false).map((r) => r.methodology);
+  const methodology = pickMethodology(
+    context.amount_basis,
+    publishedMethods.length > 0 && !relaxes(context, "methodology")
+      ? publishedMethods
+      : proc.available_methodologies,
+    context.amount_basis === prev.amount_basis ? prev.methodology : context.methodology,
+  );
+  const next = syncParamsForDrugBilling({ ...context, methodology }, proc);
+  // A sole option may have been selected explicitly on an earlier snapshot.
+  // Carry that intent only within the same billing context.
+  const sameContext =
+    prev.payer_canonical === next.payer_canonical &&
+    prev.line_of_business === next.line_of_business &&
+    prev.amount_basis === next.amount_basis &&
+    prev.setting === next.setting &&
+    prev.billing_class === next.billing_class &&
+    prev.methodology === next.methodology &&
+    prev.modifiers === next.modifiers;
+  const selected =
+    explicitBilling && sameContext && isReadyToCompare(prev)
+      ? drugBillingOptions(proc, next).find((pair) => drugBillingKey(pair) === drugBillingKey(prev))
+      : undefined;
+  return selected
+    ? { params: { ...next, ...selected }, explicitBilling: true }
+    : { params: next, explicitBilling: false };
 }
 
 /** Switch payer; Self-Pay forces discounted cash (methodology null), plans force a plan basis. */
 export function syncParamsForPayer(
-  prev: CompareParams,
+  prev: SearchParams,
   payer: Payer,
   proc: Procedure | undefined,
-): CompareParams {
+): SearchParams {
   const bases = asEnum(proc?.available_amount_bases ?? [], AmountBasisSchema.options);
   let basis: AmountBasis = prev.amount_basis;
   if (payer.payer_canonical === "self_pay") basis = "discounted_cash";
@@ -290,38 +444,48 @@ export function syncParamsForPayer(
   } else if (!isPayerSpecificBasis(basis)) {
     basis = pick(bases.filter(isPayerSpecificBasis), "negotiated_dollar") ?? "negotiated_dollar";
   }
-  return {
-    ...prev,
-    payer_canonical: payer.payer_canonical,
-    line_of_business: payer.line_of_business,
-    amount_basis: basis,
-    methodology: pickMethodology(
-      basis,
-      proc,
-      basis === prev.amount_basis ? prev.methodology : null,
-    ),
-  };
+  return syncParamsForDrugBilling(
+    {
+      ...prev,
+      payer_canonical: payer.payer_canonical,
+      line_of_business: payer.line_of_business,
+      amount_basis: basis,
+      methodology: pickMethodology(
+        basis,
+        proc?.available_methodologies,
+        basis === prev.amount_basis ? (prev.methodology ?? undefined) : undefined,
+      ),
+    },
+    proc,
+  );
 }
 
 /** Switch amount basis, moving to the payer that publishes that basis. */
 export function syncParamsForAmountBasis(
-  prev: CompareParams,
+  prev: SearchParams,
   basis: AmountBasis,
   proc: Procedure | undefined,
   payers: readonly Payer[],
-): CompareParams {
+): SearchParams {
   const prevPayer = payers.find(
     (p) =>
       p.payer_canonical === prev.payer_canonical && p.line_of_business === prev.line_of_business,
   );
   const payer = payerForBasis(basis, payers, prevPayer);
-  return {
-    ...prev,
-    amount_basis: basis,
-    payer_canonical: payer?.payer_canonical ?? prev.payer_canonical,
-    line_of_business: payer?.line_of_business ?? prev.line_of_business,
-    methodology: pickMethodology(basis, proc, prev.methodology),
-  };
+  return syncParamsForDrugBilling(
+    {
+      ...prev,
+      amount_basis: basis,
+      payer_canonical: payer?.payer_canonical ?? prev.payer_canonical,
+      line_of_business: payer?.line_of_business ?? prev.line_of_business,
+      methodology: pickMethodology(
+        basis,
+        proc?.available_methodologies,
+        prev.methodology ?? undefined,
+      ),
+    },
+    proc,
+  );
 }
 
 export const insuranceModeFor = (p: Pick<CompareParams, "amount_basis" | "payer_canonical">) =>

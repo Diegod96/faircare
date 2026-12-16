@@ -301,6 +301,18 @@ export const CatalogQuerySchema = z.strictObject({
 });
 export type CatalogQuery = z.infer<typeof CatalogQuerySchema>;
 
+const CatalogDrugBillingOptionSchema = z.object({
+  payer_canonical: z.string(),
+  line_of_business: z.string(),
+  amount_basis: z.string(),
+  setting: z.string(),
+  billing_class: z.string(),
+  methodology: z.string().nullable(),
+  modifiers: z.string().nullable(),
+  drug_unit: z.string().min(1).nullable(),
+  drug_type: z.string().min(1).nullable(),
+});
+
 export const CatalogResultSchema = z.object({
   snapshot_id: z.string(),
   is_synthetic_demo: z.boolean(),
@@ -317,6 +329,8 @@ export const CatalogResultSchema = z.object({
       available_settings: z.array(z.string()),
       available_billing_classes: z.array(z.string()),
       available_methodologies: z.array(z.string().nullable()).default([]),
+      available_drug_billing: z.array(CatalogDrugBillingOptionSchema).default([]),
+      available_relaxed_drug_billing: z.array(CatalogDrugBillingOptionSchema).optional(),
       match_score: z.number(),
     }),
   ),

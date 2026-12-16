@@ -1,6 +1,5 @@
-import { createReadStream } from "node:fs";
-import { parse } from "csv-parse";
 import { fetchJson } from "./http.js";
+import { streamReferenceCsv } from "./reference-csv.js";
 
 const CMS_DATA_JSON = "https://data.cms.gov/data.json";
 const CMS_DATASET_RESOURCES = "https://data.cms.gov/data-api/v1/dataset-resources";
@@ -40,28 +39,19 @@ export type NpiValidationResult = {
   matchedEnrollments: Array<{ enrollmentId: string; ccn: string; organizationName: string }>;
 };
 
-type CsvRow = Record<string, string>;
+const ADDITIONAL_COLUMNS = ["ENROLLMENT ID", "NPI"] as const;
+const MAIN_COLUMNS = [
+  ...ADDITIONAL_COLUMNS,
+  "CCN",
+  "ORGANIZATION NAME",
+  "DOING BUSINESS AS NAME",
+  "ADDRESS LINE 1",
+  "CITY",
+  "STATE",
+  "ZIP CODE",
+] as const;
 
-/** Raw trimmed strings only (cast: false) so leading-zero CCNs and ZIPs are never mangled. */
-async function* streamCsv(filePath: string): AsyncGenerator<CsvRow> {
-  const input = createReadStream(filePath);
-  const parser = parse({ columns: true, bom: true, trim: true, cast: false });
-  input.on("error", (err) => parser.destroy(err));
-  input.pipe(parser);
-  try {
-    for await (const record of parser) yield record as CsvRow;
-  } finally {
-    // An early throw/return from the consumer must not leak the open file descriptor.
-    input.destroy();
-    parser.destroy();
-  }
-}
-
-function col(row: CsvRow, name: string, file: string): string {
-  const value = row[name];
-  if (value === undefined) throw new Error(`PECOS file ${file} is missing column "${name}"`);
-  return value;
-}
+const NPI = /^\d{10}$/;
 
 const emptyToNull = (raw: string): string | null => (raw === "" ? null : raw);
 
@@ -81,22 +71,42 @@ export async function loadPecosIndex(
     orphanedAdditionalNpiRows: 0,
   };
 
-  for await (const row of streamCsv(mainCsvPath)) {
-    const enrollmentId = col(row, "ENROLLMENT ID", mainCsvPath);
-    const primaryNpi = emptyToNull(col(row, "NPI", mainCsvPath));
-    // An enrollment can repeat across practice-location rows; the first row is canonical.
+  for await (const row of streamReferenceCsv(
+    mainCsvPath,
+    "PECOS Hospital Enrollments",
+    MAIN_COLUMNS,
+  )) {
+    const enrollmentId = row["ENROLLMENT ID"];
+    const primaryNpi = emptyToNull(row.NPI);
+    const ccn = row.CCN;
+    if (
+      !enrollmentId.trim() ||
+      !/^[a-z0-9]+$/i.test(ccn.trim()) ||
+      !row["ORGANIZATION NAME"].trim()
+    ) {
+      throw new Error(`Malformed PECOS Hospital Enrollments row in ${mainCsvPath}`);
+    }
+    if (primaryNpi && !NPI.test(primaryNpi)) {
+      throw new Error(`Invalid PECOS primary NPI for enrollment ${enrollmentId} in ${mainCsvPath}`);
+    }
+
     let record = index.enrollmentsById.get(enrollmentId);
+    // Practice locations may repeat an enrollment. A different CCN makes that enrollment unsafe
+    // to join to the Additional NPIs file, which identifies enrollments without a CCN.
+    if (record && record.ccn.trim().toUpperCase() !== ccn.trim().toUpperCase()) {
+      throw new Error(`Conflicting PECOS CCNs for enrollment ${enrollmentId} in ${mainCsvPath}`);
+    }
     if (!record) {
       record = {
         enrollmentId,
-        ccn: col(row, "CCN", mainCsvPath),
+        ccn,
         primaryNpi,
-        organizationName: col(row, "ORGANIZATION NAME", mainCsvPath),
-        dbaName: emptyToNull(col(row, "DOING BUSINESS AS NAME", mainCsvPath)),
-        addressLine1: emptyToNull(col(row, "ADDRESS LINE 1", mainCsvPath)),
-        city: emptyToNull(col(row, "CITY", mainCsvPath)),
-        state: emptyToNull(col(row, "STATE", mainCsvPath)),
-        zipCode: emptyToNull(col(row, "ZIP CODE", mainCsvPath)),
+        organizationName: row["ORGANIZATION NAME"],
+        dbaName: emptyToNull(row["DOING BUSINESS AS NAME"]),
+        addressLine1: emptyToNull(row["ADDRESS LINE 1"]),
+        city: emptyToNull(row.CITY),
+        state: emptyToNull(row.STATE),
+        zipCode: emptyToNull(row["ZIP CODE"]),
       };
       index.enrollmentsById.set(enrollmentId, record);
     }
@@ -104,11 +114,18 @@ export async function loadPecosIndex(
   }
 
   if (additionalNpisCsvPath !== undefined) {
-    for await (const row of streamCsv(additionalNpisCsvPath)) {
-      const record = index.enrollmentsById.get(col(row, "ENROLLMENT ID", additionalNpisCsvPath));
-      const npi = col(row, "NPI", additionalNpisCsvPath);
+    for await (const row of streamReferenceCsv(
+      additionalNpisCsvPath,
+      "PECOS Hospital Additional NPIs",
+      ADDITIONAL_COLUMNS,
+    )) {
+      const enrollmentId = row["ENROLLMENT ID"];
+      if (!enrollmentId.trim() || !NPI.test(row.NPI)) {
+        throw new Error(`Malformed PECOS Hospital Additional NPIs row in ${additionalNpisCsvPath}`);
+      }
+      const record = index.enrollmentsById.get(enrollmentId);
       if (!record) index.orphanedAdditionalNpiRows += 1;
-      else if (npi !== "") addNpi(index, npi, record);
+      else addNpi(index, row.NPI, record);
     }
   }
   return index;
@@ -119,6 +136,7 @@ export async function loadPecosIndex(
  * - `390111` / `39009F` -> exact
  * - `390115A` (campus suffix) -> `390115`, suffixed
  * - `39T111` / `39S174` (rehab/psych distinct-part unit) -> `390111` / `390174`, unit
+ * - `39S142A` / `39T142A` (short-term hospital unit with a campus suffix) -> `390142`, unit
  * Unrecognized shapes are returned unchanged as exact, so they can only match verbatim.
  */
 export function normalizeBaseCcn(pecosCcn: string): {
@@ -128,8 +146,14 @@ export function normalizeBaseCcn(pecosCcn: string): {
   const ccn = pecosCcn.trim().toUpperCase();
   const suffixed = /^(\d{6})[A-Z]$/.exec(ccn);
   if (suffixed?.[1]) return { baseCcn: suffixed[1], kind: "suffixed" };
-  if (/^\d{2}[STUMWRZ]\d{3}$/.test(ccn)) {
-    return { baseCcn: `${ccn.slice(0, 2)}0${ccn.slice(3)}`, kind: "unit" };
+  const unitDigits = ccn.slice(3, 6);
+  const unitNumber = Number(unitDigits);
+  // CMS SOM §§2779A and 2779C specify the short-term hospital range and S/T unit codes.
+  // The Nov 2026 PECOS Hospital Enrollments release shows these unit codes with an A suffix.
+  const isShortTermUnitCampus =
+    /^\d{2}[ST]\d{3}A$/.test(ccn) && unitNumber >= 1 && unitNumber <= 879;
+  if (isShortTermUnitCampus || /^\d{2}[STUMWRZ]\d{3}$/.test(ccn)) {
+    return { baseCcn: `${ccn.slice(0, 2)}0${unitDigits}`, kind: "unit" };
   }
   return { baseCcn: ccn, kind: "exact" };
 }
@@ -175,6 +199,9 @@ type DatasetResources = { data?: Array<{ name?: unknown; downloadURL?: unknown }
 const ENROLLMENTS_TITLE = /^Hospital Enrollments(\s*:.*)?$/;
 const DATASET_UUID =
   /\/dataset(?:-resources)?\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/;
+const MAIN_CSV = /^Hospital[ _-]+Enrollments(?:[ _-][^/]*)?\.csv$/i;
+const ADDITIONAL_NPIS_CSV = /^Hospital[ _-]+Additional[ _-]+NPIs(?:[ _-][^/]*)?\.csv$/i;
+const ADDITIONAL_NPIS_LABEL = /(?:^|[^a-z0-9])additional[\s_-]+npis?(?=$|[^a-z0-9])/i;
 
 export async function discoverPecosCsvUrls(
   fetchImpl: typeof fetch = fetch,
@@ -198,12 +225,43 @@ export async function discoverPecosCsvUrls(
   const resources = await fetchJson<DatasetResources>(`${CMS_DATASET_RESOURCES}/${datasetId}`, {
     fetchImpl,
   });
-  const urls = (resources.data ?? [])
-    .map((r) => r.downloadURL)
-    .filter((u): u is string => typeof u === "string");
-  const mainCsvUrl = urls.find((u) => /\/Hospital_Enrollments_[^/]*\.csv$/i.test(u));
+  let mainCsvUrl: string | undefined;
+  let additionalNpisCsvUrl: string | null = null;
+  for (const resource of resources.data ?? []) {
+    const downloadUrl = typeof resource.downloadURL === "string" ? resource.downloadURL : undefined;
+    const url = downloadUrl ? URL.parse(downloadUrl) : null;
+    const isHttp = url?.protocol === "https:" || url?.protocol === "http:";
+    // Inspect malformed links for advertised filenames too, but only download from parsed HTTP(S) URLs.
+    const path = url?.pathname ?? downloadUrl?.split(/[?#]/, 1)[0] ?? "";
+    // Match the decoded filename but fetch the original URL, including its signed query.
+    const decodedPath = decodeURIComponent(path);
+    const filename = decodedPath.slice(decodedPath.lastIndexOf("/") + 1);
+
+    if (isHttp && MAIN_CSV.test(filename)) {
+      if (mainCsvUrl && mainCsvUrl !== downloadUrl) {
+        throw new Error(
+          `Dataset ${datasetId} advertises multiple distinct Hospital Enrollments CSVs`,
+        );
+      }
+      mainCsvUrl = downloadUrl;
+    }
+    const advertisedByName =
+      typeof resource.name === "string" && ADDITIONAL_NPIS_LABEL.test(resource.name);
+    if (!advertisedByName && !ADDITIONAL_NPIS_LABEL.test(filename)) continue;
+
+    if (!downloadUrl || !isHttp || !ADDITIONAL_NPIS_CSV.test(filename)) {
+      throw new Error(
+        `Dataset ${datasetId} advertises Hospital Additional NPIs without a usable CSV URL`,
+      );
+    }
+    // Choosing a single part could drop a conflicting enrollment and falsely verify a provider.
+    if (additionalNpisCsvUrl && additionalNpisCsvUrl !== downloadUrl) {
+      throw new Error(
+        `Dataset ${datasetId} advertises multiple distinct Hospital Additional NPIs CSVs`,
+      );
+    }
+    additionalNpisCsvUrl = downloadUrl;
+  }
   if (!mainCsvUrl) throw new Error(`No Hospital_Enrollments_*.csv in dataset ${datasetId}`);
-  const additionalNpisCsvUrl =
-    urls.find((u) => /\/Hospital_Additional_NPIs_[^/]*\.csv$/i.test(u)) ?? null;
   return { mainCsvUrl, additionalNpisCsvUrl, datasetId };
 }

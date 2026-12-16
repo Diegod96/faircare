@@ -1,13 +1,12 @@
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useCallback, useState } from "react";
 import type { ComparisonResult, HospitalResult, QualityMeasure } from "../../shared/schemas.js";
 import { COMPARABILITY_POLICY_V1 } from "../../shared/schemas.js";
 import { formatDirection, formatQualityScore, formatUsd, formatUsdCompact } from "../format.js";
 
 export const hospitalKey = (h: Pick<HospitalResult, "mrf_id" | "ccn">) => `${h.mrf_id}:${h.ccn}`;
 
-const W = 640;
-const H = 360;
-const M = { l: 56, r: 24, t: 40, b: 46 };
+const M = { l: 56, r: 28, t: 22, b: 28 };
+const PRICE_TICK_SPACING = 54;
 
 type Rated = HospitalResult & { quality: QualityMeasure & { score_numeric: number } };
 type Scale = "linear" | "log";
@@ -128,20 +127,34 @@ export function shortHospitalLabels(names: readonly string[]): string[] {
   const parsed = names.map((name) => {
     const norm = name.trim().replace(/\s+/g, " ").toUpperCase();
     const allCaps = name === name.toUpperCase();
-    const words = name.trim().split(/\s+/);
+    const words = name
+      .trim()
+      .split(/\s+/)
+      .filter((w) => /[\p{L}\p{N}]/u.test(w));
     const cased = allCaps ? words.map(titleCase) : words;
     const core = cased.filter((w) => !GENERIC_WORDS.has(w.toUpperCase().replace(/[.,]/g, "")));
     return { known: KNOWN_SHORT_NAMES[norm], core: core.length ? core : cased, full: cased };
   });
-  const labels = parsed.map((p) => p.known ?? clip(p.core.slice(0, 2).join(" ")));
+  let labels = parsed.map((p) => {
+    if (p.known) return p.known;
+    const label = p.core.slice(0, 2).join(" ");
+    const sharesAlias = parsed.some((other) => other.known && label.startsWith(`${other.known} `));
+    return sharesAlias ? clip(label, 24) : clip(label);
+  });
   for (let pass = 3; pass <= 4; pass++) {
-    const dupes = labels.filter((l, i) => labels.indexOf(l) !== i);
-    if (dupes.length === 0) break;
-    labels.forEach((l, i) => {
+    labels = labels.map((label, i) => {
       const p = parsed[i];
-      if (!p || p.known || !dupes.includes(l)) return;
-      const words = pass === 4 ? p.full : p.core;
-      labels[i] = clip(words.slice(0, pass === 4 ? words.length : pass).join(" "), 24);
+      if (!p || p.known) return label;
+      const prefix = labels.some((other) => other.startsWith(`${label} `));
+      if (!prefix && !labels.some((other, j) => j !== i && other === label)) return label;
+      if (pass === 3) return clip(p.core.slice(0, pass).join(" "), 24);
+      // Keep the word after a shared prefix, even when it was dropped as generic.
+      const full = p.full.join(" ");
+      if (prefix && full.startsWith(`${label} `)) {
+        const end = label.split(" ").length;
+        return clip(p.full.slice(end - 1, end + 1).join(" "), 24);
+      }
+      return clip(full, 24);
     });
   }
   const seen = new Map<string, number>();
@@ -154,8 +167,11 @@ export function shortHospitalLabels(names: readonly string[]): string[] {
 
 type Box = { x0: number; y0: number; x1: number; y1: number };
 const overlaps = (a: Box, b: Box) => a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1;
+const distanceToBox = ({ cx, cy }: { cx: number; cy: number }, box: Box) =>
+  Math.hypot(Math.max(box.x0 - cx, 0, cx - box.x1), Math.max(box.y0 - cy, 0, cy - box.y1));
 const LABEL_H = 12;
-const labelWidth = (s: string) => s.length * 6.5 + 6;
+const LABEL_HALO = 2;
+const labelWidth = (s: string) => s.length * 7.5;
 
 function Notice({ children }: { children: ReactNode }) {
   return (
@@ -212,12 +228,33 @@ export function ParetoChart(props: {
   onSelect: (key: string) => void;
 }) {
   const { comparison: c, selectedKey, onSelect } = props;
+  // Reflow the plot at its container width so SVG text and hit targets stay legible.
+  const [W, setWidth] = useState(640);
+  const H = Math.min(360, Math.max(240, Math.round(W * 0.8)));
+  const observeWidth = useCallback((figure: HTMLElement | null) => {
+    if (!figure) return;
+    const observer = new ResizeObserver(([entry]) => {
+      const width = Math.floor(entry?.contentRect.width ?? 0);
+      if (width > 0) setWidth(Math.max(220, Math.min(640, width)));
+    });
+    observer.observe(figure);
+    return () => observer.disconnect();
+  }, []);
   const [showGuide, setShowGuide] = useState(true);
   const [showLabels, setShowLabels] = useState(true);
   const [showRanges, setShowRanges] = useState(true);
   const [scaleChoice, setScaleChoice] = useState<Scale>("linear");
   const [focusedKey, setFocusedKey] = useState<string | null>(null);
   const [hoveredKey, setHoveredKey] = useState<string | null>(null);
+  // Tab can scroll a new target under a stationary pointer. Preview only on mouse movement.
+  function focusHospital(key: string) {
+    setHoveredKey(null);
+    setFocusedKey(key);
+  }
+  function selectHospital(key: string) {
+    setHoveredKey(null);
+    onSelect(key);
+  }
   const rated = c.hospitals.filter((h): h is Rated => h.quality?.score_numeric != null);
 
   if (c.price_cohort_n === 0) {
@@ -263,12 +300,16 @@ export function ParetoChart(props: {
   if (scale === "log") {
     const [lx0, lx1] = pad(Math.log10(minX), Math.log10(maxX));
     x = (v) => M.l + ((Math.log10(v) - lx0) / (lx1 - lx0)) * plotW;
-    xTicks = logTicks(lx0, lx1);
+    xTicks = [];
+    for (const value of logTicks(lx0, lx1)) {
+      const last = xTicks.at(-1);
+      if (last === undefined || x(value) - x(last) >= PRICE_TICK_SPACING) xTicks.push(value);
+    }
   } else {
     const [x0Raw, x1] = pad(minX, maxX);
     const x0 = minX >= 0 ? Math.max(0, x0Raw) : x0Raw;
     x = (v) => M.l + ((v - x0) / (x1 - x0)) * plotW;
-    xTicks = ticks(x0, x1);
+    xTicks = ticks(x0, x1, Math.min(4, Math.floor(plotW / PRICE_TICK_SPACING)));
   }
   const minY = Math.min(...ys);
   const [y0Raw, y1] = pad(minY, Math.max(...ys));
@@ -352,13 +393,7 @@ export function ParetoChart(props: {
         )
     : [];
   const placed: Box[] = [];
-  const dots: Box[] = points.map((p) => ({
-    x0: p.cx - p.r - 1,
-    y0: p.cy - p.r - 1,
-    x1: p.cx + p.r + 1,
-    y1: p.cy + p.r + 1,
-  }));
-  const labels = labelled.map((p) => {
+  const labels = labelled.flatMap((p) => {
     const w = labelWidth(p.name);
     const d = p.r + 4;
     const candidates = [
@@ -371,24 +406,42 @@ export function ParetoChart(props: {
     ].map((cand) => {
       const left =
         cand.anchor === "start" ? cand.x : cand.anchor === "end" ? cand.x - w : cand.x - w / 2;
-      const box = { x0: left, y0: cand.y - LABEL_H + 2, x1: left + w, y1: cand.y + 2 };
-      const inBounds =
-        box.x0 >= M.l + 2 && box.x1 <= W - 6 && box.y0 >= M.t - 10 && box.y1 <= H - M.b - 2;
-      const hits =
-        placed.filter((b) => overlaps(b, box)).length +
-        dots.filter((b, j) => j !== p.index && overlaps(b, box)).length;
-      return { ...cand, box, inBounds, hits };
+      const box = {
+        x0: left - LABEL_HALO,
+        y0: cand.y - LABEL_H,
+        x1: left + w + LABEL_HALO,
+        y1: cand.y + 2 + LABEL_HALO,
+      };
+      return { ...cand, box };
     });
-    const best =
-      candidates.find((cand) => cand.inBounds && cand.hits === 0) ??
-      candidates.filter((cand) => cand.inBounds).sort((a, b) => a.hits - b.hits)[0] ??
-      (candidates[0] as (typeof candidates)[number]);
-    placed.push(best.box);
+    // A nearby marker, even a dimmed one, can make a label look like it belongs to it.
+    // Only the active overlay can disambiguate markers drawn on top of one another.
+    const unambiguous = (box: Box) => {
+      const own = distanceToBox(p, box);
+      return points.every((other) => {
+        if (other === p) return true;
+        const overlaid = p.active && Math.hypot(p.cx - other.cx, p.cy - other.cy) <= p.r + other.r;
+        return distanceToBox(other, box) >= Math.max(other.r + 1, overlaid ? own : 2 * own);
+      });
+    };
+    const free = candidates.find(
+      ({ box }) =>
+        box.x0 >= M.l + 2 &&
+        box.x1 <= W - 6 &&
+        box.y0 >= M.t - 10 &&
+        box.y1 <= H - M.b - 2 &&
+        !placed.some((b) => overlaps(b, box)) &&
+        unambiguous(box),
+    );
+    if (!free) return [];
+    placed.push(free.box);
     const dim = emphasis && activeKey !== null && !p.active;
-    return { p, x: best.x, y: best.y, anchor: best.anchor, opacity: dim ? 0.6 : 1 };
+    return [{ p, x: free.x, y: free.y, anchor: free.anchor, opacity: dim ? 0.6 : 1 }];
   });
 
-  const measureLabel = clip(q0.measure_label, 56);
+  const details = (h: Rated) =>
+    `${h.hospital_name}: median published rate ${formatUsd(h.mrf_median_usd)} (range ${formatUsd(h.mrf_min_usd)}–${formatUsd(h.mrf_max_usd)}). ${h.quality.measure_label} ${formatQualityScore(h.quality)}, ${formatDirection(h.quality)}.`;
+
   const captionParts = [
     canGuide && showGuide
       ? "Dashed line joins the price–quality frontier: no other hospital is both cheaper and better rated."
@@ -397,7 +450,7 @@ export function ParetoChart(props: {
   ].filter((part): part is string => part !== null);
 
   return (
-    <figure className="space-y-3">
+    <figure ref={observeWidth} className="space-y-3">
       {!distinguishable && (
         <p
           role="note"
@@ -444,14 +497,11 @@ export function ParetoChart(props: {
           ))}
         </div>
       </div>
-      <svg viewBox={`0 0 ${W} ${H}`} className="h-auto w-full text-slate-500 dark:text-slate-400">
+      <p className="text-xs text-slate-600 dark:text-slate-300">
+        <strong>↑ Better · {q0.measure_label}</strong> ({formatDirection(q0)})
+      </p>
+      <svg viewBox={`0 0 ${W} ${H}`} className="h-auto w-full text-slate-600 dark:text-slate-300">
         <title>{`Price versus ${q0.measure_label} for ${rated.length} rated hospitals`}</title>
-        <text x={8} y={18} className="text-xs">
-          <tspan className="fill-slate-800 font-semibold dark:fill-slate-100">
-            {`↑ Better · ${measureLabel}`}
-          </tspan>
-          <tspan className="fill-current">{` (${formatDirection(q0)})`}</tspan>
-        </text>
         {yAxisTicks(y0, y1, q0.score_unit).map((t) => (
           <g key={`y${t}`}>
             <line
@@ -494,14 +544,6 @@ export function ParetoChart(props: {
             </text>
           </g>
         ))}
-        <text
-          x={(M.l + W - M.r) / 2}
-          y={H - 8}
-          textAnchor="middle"
-          className="fill-current text-xs"
-        >
-          {`← Lower price is better · Published price (USD${scale === "log" ? ", log scale" : ""})`}
-        </text>
         {showRanges &&
           staticOrdered.map(({ h, key, color, whisker, cx, cy }) => {
             const { lower_estimate: lo, higher_estimate: hi } = h.quality;
@@ -553,7 +595,7 @@ export function ParetoChart(props: {
               role="button"
               tabIndex={0}
               aria-pressed={selected}
-              aria-label={`${h.hospital_name}: median ${formatUsd(h.mrf_median_usd)}, quality ${formatQualityScore(h.quality)}`}
+              aria-label={`${h.hospital_name}: median ${formatUsd(h.mrf_median_usd)}, quality ${formatQualityScore(h.quality)}, ${formatDirection(h.quality)}`}
               data-frontier={
                 h.pareto_nondominated === true
                   ? distinguishable
@@ -562,15 +604,15 @@ export function ParetoChart(props: {
                   : "false"
               }
               className="cursor-pointer outline-none [&:focus-visible>circle:first-child]:stroke-teal-500"
-              onClick={() => onSelect(key)}
-              onFocus={() => setFocusedKey(key)}
+              onClick={() => selectHospital(key)}
+              onFocus={() => focusHospital(key)}
               onBlur={() => setFocusedKey((prev) => (prev === key ? null : prev))}
-              onMouseEnter={() => setHoveredKey(key)}
+              onMouseMove={() => setHoveredKey(key)}
               onMouseLeave={() => setHoveredKey((prev) => (prev === key ? null : prev))}
               onKeyDown={(e) => {
                 if (e.key === "Enter" || e.key === " ") {
                   e.preventDefault();
-                  onSelect(key);
+                  selectHospital(key);
                 }
               }}
             >
@@ -582,8 +624,10 @@ export function ParetoChart(props: {
                 strokeWidth={2.5}
                 className={selected ? "stroke-teal-600 dark:stroke-teal-400" : "stroke-transparent"}
               />
+              {/* Keep taps on the transparent target when hover replaces the visible dot. */}
               {!active && (
                 <circle
+                  pointerEvents="none"
                   cx={cx}
                   cy={cy}
                   r={r}
@@ -637,22 +681,41 @@ export function ParetoChart(props: {
           </text>
         ))}
       </svg>
+      <p className="text-center text-xs text-slate-600 dark:text-slate-300">
+        {`← Lower price is better · Published price (USD${scale === "log" ? ", log scale" : ""})`}
+      </p>
+      {/* Size one row to the longest wrapped detail so hovering never moves the legend. */}
+      <div className="grid text-sm text-slate-700 dark:text-slate-200">
+        {rated.map((h) => (
+          <span
+            key={hospitalKey(h)}
+            aria-hidden="true"
+            className="invisible col-start-1 row-start-1"
+          >
+            {details(h)}
+          </span>
+        ))}
+        <p aria-live="polite" className="col-start-1 row-start-1">
+          {summary
+            ? details(summary)
+            : "Tap a point or hospital name to see details. With a keyboard, use Tab and Enter."}
+        </p>
+      </div>
       <ul className="flex flex-wrap gap-2" aria-label="Hospitals in chart">
         {points.map((p) => {
           const selected = p.key === selectedKey;
           const muted = emphasis && !p.onFrontier && !p.active;
           return (
-            <li key={`p${p.key}`}>
+            <li key={`p${p.key}`} className="min-w-0 max-w-full">
               <button
                 type="button"
                 aria-pressed={selected}
-                title={p.h.hospital_name}
-                onClick={() => onSelect(p.key)}
-                onMouseEnter={() => setHoveredKey(p.key)}
+                onClick={() => selectHospital(p.key)}
+                onMouseMove={() => setHoveredKey(p.key)}
                 onMouseLeave={() => setHoveredKey((prev) => (prev === p.key ? null : prev))}
-                onFocus={() => setFocusedKey(p.key)}
+                onFocus={() => focusHospital(p.key)}
                 onBlur={() => setFocusedKey((prev) => (prev === p.key ? null : prev))}
-                className={`${PILL} ${
+                className={`${PILL} max-w-full text-left ${
                   selected
                     ? PILL_ON
                     : muted
@@ -660,10 +723,13 @@ export function ParetoChart(props: {
                       : PILL_OFF
                 }`}
               >
-                <span aria-hidden="true" className={`size-2.5 rounded-full ${p.color.bg}`} />
-                {p.name}
+                <span
+                  aria-hidden="true"
+                  className={`size-2.5 shrink-0 rounded-full ${p.color.bg}`}
+                />
+                <span className="min-w-0 wrap-anywhere">{p.h.hospital_name}</span>
                 {p.onFrontier && (
-                  <span className="rounded-full bg-slate-900 px-1.5 text-[10px] font-semibold uppercase tracking-wide text-white dark:bg-slate-100 dark:text-slate-900">
+                  <span className="shrink-0 rounded-full bg-slate-900 px-1.5 text-[10px] font-semibold uppercase tracking-wide text-white dark:bg-slate-100 dark:text-slate-900">
                     Frontier
                   </span>
                 )}
@@ -677,11 +743,6 @@ export function ParetoChart(props: {
           {captionParts.join(" ")}
         </figcaption>
       )}
-      <p aria-live="polite" className="text-sm text-slate-700 dark:text-slate-200">
-        {summary
-          ? `${summary.hospital_name}: median published rate ${formatUsd(summary.mrf_median_usd)} (range ${formatUsd(summary.mrf_min_usd)}–${formatUsd(summary.mrf_max_usd)}); ${summary.quality.measure_label} ${formatQualityScore(summary.quality)}, ${formatDirection(summary.quality)}.`
-          : "Hover or select a hospital (Tab, then Enter) to see its details."}
-      </p>
     </figure>
   );
 }

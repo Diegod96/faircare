@@ -1,4 +1,4 @@
-import type { KeyboardEvent } from "react";
+import { type KeyboardEvent, type Ref, useState } from "react";
 import type { BillingClass } from "../../shared/ingest-schemas.js";
 import type {
   ComparisonResult,
@@ -30,7 +30,11 @@ function billingClassCaveat(billingClass: BillingClass | undefined): string {
 /** Charity-care render gate: drafts get the official link only; verified entries add the excerpt. */
 export function FinancialAidGate({ aid }: { aid: FinancialAidExposure | null }) {
   if (aid === null) {
-    return <span className="text-slate-500 dark:text-slate-400">No verified link on file</span>;
+    return (
+      <span className="text-slate-500 dark:text-slate-400">
+        No verified financial assistance link on file
+      </span>
+    );
   }
   const link = (
     <a className="link" href={aid.policy_url} target="_blank" rel="noopener noreferrer">
@@ -60,7 +64,7 @@ function paretoBadge(h: HospitalResult, distinguishable: boolean) {
   if (h.pareto_nondominated === false) return { text: "Higher cost or lower rated", tone: "muted" };
   if (h.pareto_nondominated === true && distinguishable)
     return { text: "On frontier", tone: "good" };
-  return { text: "N/A", tone: "muted" };
+  return null;
 }
 
 const TONE: Record<string, string> = {
@@ -89,6 +93,8 @@ function HospitalRows(props: {
   rated: boolean;
   selectedKey: string | null;
   sourceKey?: string | null;
+  sourcePanelId?: string;
+  sourceTriggerRef?: Ref<HTMLButtonElement>;
   onSelect: (key: string) => void;
   onViewSource: (h: HospitalResult) => void;
 }) {
@@ -104,11 +110,12 @@ function HospitalRows(props: {
       {rows.map((h, i) => {
         const key = hospitalKey(h);
         const checked = key === selectedKey;
+        const sourceExpanded = key === props.sourceKey;
         const badge = paretoBadge(h, c.quality_distinguishable);
         return (
           <div
             key={key}
-            className={`grid gap-3 px-4 py-3 md:grid-cols-12 md:items-start ${checked ? "bg-teal-50 dark:bg-teal-950/40" : ""}`}
+            className={`grid grid-cols-[minmax(min-content,1fr)_minmax(0,1fr)] gap-4 px-4 py-5 lg:grid-cols-12 lg:items-start ${checked ? "bg-teal-50 dark:bg-teal-950/40" : ""}`}
           >
             {/* biome-ignore lint/a11y/useSemanticElements: a styled button carries the radio role so the whole hospital summary is the hit target. */}
             <button
@@ -118,64 +125,79 @@ function HospitalRows(props: {
               data-key={key}
               tabIndex={checked || (!anySelected && i === 0) ? 0 : -1}
               onClick={() => onSelect(key)}
-              className="min-w-0 rounded-md text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 md:col-span-4"
+              className="group col-span-2 flex min-w-0 items-start gap-2 rounded-md text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 lg:col-span-3"
             >
-              <span className="block font-semibold text-slate-900 dark:text-slate-50">
-                {h.hospital_name}
-              </span>
-              {h.health_system && (
-                <span className="block text-sm text-slate-600 dark:text-slate-300">
-                  {h.health_system}
+              <span
+                aria-hidden="true"
+                className={`mt-1 size-4 shrink-0 rounded-full border group-hover:border-teal-600 ${checked ? "border-5 border-teal-700 dark:border-teal-300" : "border-slate-400"}`}
+              />
+              <span className="min-w-0">
+                <span className="block font-semibold text-slate-900 group-hover:underline dark:text-slate-50">
+                  {h.hospital_name}
                 </span>
-              )}
-              <span className="block text-xs text-slate-500 dark:text-slate-400">
-                {h.campus_names.join(" · ")}
-              </span>
-              {h.shared_mrf_sibling && (
-                <span className={`${TONE.muted} mt-1`}>
-                  Shares a price file with a sibling hospital
+                {h.health_system && (
+                  <span className="block text-sm text-slate-600 dark:text-slate-300">
+                    {h.health_system}
+                  </span>
+                )}
+                <span className="block text-xs text-slate-500 dark:text-slate-400">
+                  {h.campus_names.join(" · ")}
                 </span>
-              )}
+                {h.shared_mrf_sibling && (
+                  <span className={`${TONE.muted} mt-1`}>
+                    Shares a price file with a sibling hospital
+                  </span>
+                )}
+              </span>
             </button>
-            <div className="text-sm md:col-span-3">
-              <p className="text-xs text-slate-500 dark:text-slate-400">Median published rate</p>
-              <p className="text-lg font-semibold tabular-nums">{formatUsd(h.mrf_median_usd)}</p>
-              <p className="text-xs text-slate-600 dark:text-slate-300">
-                Range {formatUsd(h.mrf_min_usd)}–{formatUsd(h.mrf_max_usd)} ({h.eligible_row_count}{" "}
-                rate{h.eligible_row_count === 1 ? "" : "s"})
+            <div className="space-y-1 text-sm lg:col-span-3">
+              <p className="whitespace-nowrap text-xl font-semibold tabular-nums text-teal-800 dark:text-teal-200">
+                {formatUsd(h.mrf_median_usd)}
+              </p>
+              <p className="font-medium">Median published rate</p>
+              <p className="wrap-normal text-xs text-slate-600 dark:text-slate-300">
+                Range {formatUsd(h.mrf_min_usd)}–
+                <wbr />
+                {formatUsd(h.mrf_max_usd)} ({h.eligible_row_count} rate
+                {h.eligible_row_count === 1 ? "" : "s"})
               </p>
               <p className="text-xs text-slate-600 dark:text-slate-300">
                 Price rank: {formatPercentileRank(h.price_percentile_rank, c.price_cohort_n)}
               </p>
             </div>
-            <div className="text-sm md:col-span-3">
+            <div className="space-y-1 text-sm lg:col-span-3">
               {props.rated && h.quality ? (
                 <>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">
-                    {h.quality.measure_label}
+                  <p className="text-xl font-semibold tabular-nums">
+                    {formatQualityScore(h.quality)}
                   </p>
-                  <p className="font-medium">{formatQualityScore(h.quality)}</p>
-                  <p className="text-xs text-slate-600 dark:text-slate-300">
-                    {h.quality.lower_estimate !== null && h.quality.higher_estimate !== null
-                      ? `Interval ${h.quality.lower_estimate}–${h.quality.higher_estimate}, `
-                      : ""}
+                  <p className="font-semibold text-slate-700 dark:text-slate-200">
                     {formatDirection(h.quality)}
                   </p>
+                  <p className="font-medium">{h.quality.measure_label}</p>
+                  {h.quality.lower_estimate !== null && h.quality.higher_estimate !== null && (
+                    <p className="text-xs text-slate-600 dark:text-slate-300">
+                      Interval {h.quality.lower_estimate}–{h.quality.higher_estimate}
+                    </p>
+                  )}
                   {h.quality_note && (
                     <p className="text-xs text-amber-800 dark:text-amber-200">{h.quality_note}</p>
                   )}
-                  <span className={`${TONE[badge.tone]} mt-1`}>{badge.text}</span>
+                  {badge && <span className={`${TONE[badge.tone]} mt-1`}>{badge.text}</span>}
                 </>
               ) : (
                 <p className="text-slate-600 dark:text-slate-300">No CMS acute-care rating</p>
               )}
             </div>
-            <div className="flex flex-col items-start gap-2 text-sm md:col-span-2">
+            <div className="col-span-2 flex flex-col items-start gap-3 text-sm lg:col-span-3">
               <FinancialAidGate aid={h.financial_aid} />
               <button
                 type="button"
                 className="btn-secondary"
-                aria-expanded={props.sourceKey === key}
+                ref={sourceExpanded ? props.sourceTriggerRef : undefined}
+                aria-label={`View source for ${h.hospital_name}`}
+                aria-expanded={sourceExpanded}
+                aria-controls={sourceExpanded ? props.sourcePanelId : undefined}
                 onClick={() => props.onViewSource(h)}
               >
                 View source
@@ -183,7 +205,7 @@ function HospitalRows(props: {
             </div>
             {h.relaxed_badges.length > 0 && (
               <ul
-                className="flex flex-wrap gap-1.5 md:col-span-12"
+                className="flex flex-wrap gap-1.5 col-span-2 lg:col-span-12"
                 aria-label="Relaxed match details"
               >
                 {h.relaxed_badges.map((b) => (
@@ -205,37 +227,61 @@ export function HospitalList(props: {
   billingClass?: BillingClass;
   selectedKey: string | null;
   sourceKey?: string | null;
+  sourcePanelId?: string;
+  sourceTriggerRef?: Ref<HTMLButtonElement>;
   onSelect: (key: string) => void;
   onViewSource: (h: HospitalResult) => void;
 }) {
   const c = props.comparison;
+  const [order, setOrder] = useState("lowest");
+  function ordered(rows: HospitalResult[]) {
+    return [...rows].sort((a, b) => {
+      if (order === "name") return a.hospital_name.localeCompare(b.hospital_name);
+      const difference = a.mrf_median_usd - b.mrf_median_usd;
+      return order === "lowest" ? difference : -difference;
+    });
+  }
   const shared = {
     comparison: c,
     selectedKey: props.selectedKey,
     sourceKey: props.sourceKey,
+    sourcePanelId: props.sourcePanelId,
+    sourceTriggerRef: props.sourceTriggerRef,
     onSelect: props.onSelect,
     onViewSource: props.onViewSource,
   };
   return (
-    <div className="space-y-6">
-      <p
-        role="note"
-        className="rounded-lg border border-sky-200 bg-sky-50 p-3 text-sm text-sky-900 dark:border-sky-800 dark:bg-sky-950 dark:text-sky-100"
-      >
-        {billingClassCaveat(props.billingClass)}
-      </p>
+    <div className="space-y-4">
+      <div className="flex flex-col gap-3 md:flex-row md:items-center md:gap-5">
+        <p
+          role="note"
+          className="rounded-lg border border-sky-200 bg-sky-50 p-3 text-sm text-sky-900 dark:border-sky-800 dark:bg-sky-950 dark:text-sky-100"
+        >
+          {billingClassCaveat(props.billingClass)}
+        </p>
+        {(c.hospitals.length > 1 || c.unrated_hospitals.length > 1) && (
+          <label className="flex shrink-0 flex-col gap-1 text-sm font-medium">
+            Sort each hospital group by
+            <select className="input" value={order} onChange={(e) => setOrder(e.target.value)}>
+              <option value="lowest">Median price, low to high</option>
+              <option value="highest">Median price, high to low</option>
+              <option value="name">Hospital name</option>
+            </select>
+          </label>
+        )}
+      </div>
       {c.hospitals.length > 0 && (
         <section aria-labelledby="rated-heading" className="card p-0">
           <h3 id="rated-heading" className="px-4 pt-4 text-base font-semibold">
             Rated hospitals ({c.hospitals.length})
           </h3>
-          <div className="hidden grid-cols-12 gap-3 px-4 pt-3 pb-1 text-xs font-medium text-slate-500 md:grid dark:text-slate-400">
-            <span className="col-span-4">Hospital</span>
+          <div className="mt-3 hidden grid-cols-12 gap-4 border-y border-slate-200 bg-slate-50 px-4 py-2 text-sm font-semibold text-slate-600 lg:grid dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200">
+            <span className="col-span-3">Hospital</span>
             <span className="col-span-3">Price</span>
             <span className="col-span-3">Quality</span>
-            <span className="col-span-2">Help paying</span>
+            <span className="col-span-3">Help paying</span>
           </div>
-          <HospitalRows label="Rated hospitals" rows={c.hospitals} rated {...shared} />
+          <HospitalRows label="Rated hospitals" rows={ordered(c.hospitals)} rated {...shared} />
         </section>
       )}
       {c.unrated_hospitals.length > 0 && (
@@ -252,7 +298,7 @@ export function HospitalList(props: {
           </div>
           <HospitalRows
             label="Unrated specialty hospitals"
-            rows={c.unrated_hospitals}
+            rows={ordered(c.unrated_hospitals)}
             rated={false}
             {...shared}
           />

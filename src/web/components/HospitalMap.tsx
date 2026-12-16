@@ -99,6 +99,12 @@ export class MapErrorBoundary extends Component<
   }
 }
 
+function qualityText({ quality }: HospitalResult) {
+  return quality && quality.score_numeric !== null
+    ? `Quality: ${formatQualityScore(quality)} (${formatDirection(quality)})`
+    : null;
+}
+
 function HospitalSummary({ h, distinguishable }: { h: HospitalResult; distinguishable: boolean }) {
   const frontier = frontierStatus(h, distinguishable);
   return (
@@ -109,9 +115,7 @@ function HospitalSummary({ h, distinguishable }: { h: HospitalResult; distinguis
       </p>
       <p>Median published rate: {formatUsd(h.mrf_median_usd)}</p>
       <p>
-        {h.quality && h.quality.score_numeric !== null
-          ? `Quality: ${formatQualityScore(h.quality)} (${formatDirection(h.quality)})`
-          : "No CMS acute-care rating"}
+        {qualityText(h) ?? "No CMS acute-care rating"}
         {h.quality?.score_numeric == null && <span className="chip ml-2">Unrated specialty</span>}
       </p>
       {frontier && <p>{frontier}</p>}
@@ -186,10 +190,7 @@ export function HospitalMap({
           role="alert"
           className="space-y-2 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-100"
         >
-          <p>
-            Map tiles couldn't load (offline or blocked). Search, prices, the chart, and call
-            scripts still work.
-          </p>
+          <p>The map couldn't load. Use the hospital list below.</p>
           <button
             type="button"
             className="btn-secondary"
@@ -259,9 +260,7 @@ export function HospitalMap({
                       Median published rate: {formatUsd(selectedPoint.mrf_median_usd)}
                     </p>
                     <p className="text-xs text-slate-700">
-                      {selectedPoint.quality && selectedPoint.quality.score_numeric !== null
-                        ? `Quality: ${formatQualityScore(selectedPoint.quality)}`
-                        : "Unrated specialty"}
+                      {qualityText(selectedPoint) ?? "Unrated specialty"}
                       {frontierStatus(selectedPoint, distinguishable)
                         ? ` · ${frontierStatus(selectedPoint, distinguishable)}`
                         : ""}

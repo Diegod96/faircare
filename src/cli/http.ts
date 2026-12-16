@@ -8,7 +8,7 @@ import { createWriteStream, mkdirSync, renameSync, rmSync } from "node:fs";
 import { dirname } from "node:path";
 import { finished } from "node:stream/promises";
 
-export const FAIRCARE_USER_AGENT = "FairCare/0.2.0 (+https://github.com/Diegod96/faircare)";
+export const FAIRCARE_USER_AGENT = "FairCare/0.3.0 (+https://github.com/Diegod96/faircare)";
 
 export type ExpectedKind = "csv" | "json" | "text";
 
@@ -26,6 +26,16 @@ export class AntiBotBlockError extends Error {
     this.url = url;
     this.status = status;
     this.reason = reason;
+  }
+}
+
+export class PartialResponseError extends Error {
+  constructor(
+    url: string,
+    readonly status: number,
+  ) {
+    super(`Incomplete HTTP response (HTTP ${status}) for ${url}`);
+    this.name = "PartialResponseError";
   }
 }
 
@@ -66,7 +76,7 @@ export function detectAntiBotChallenge(
     return body.includes("access denied") ? "akamai_access_denied" : "forbidden_html";
   }
   const expectsData = expectedKind !== undefined || /csv|json|text\/plain|octet-stream/.test(type);
-  if (expectsData && (head.startsWith("<!doctype html") || head.startsWith("<html"))) {
+  if (expectsData && status >= 200 && status < 300 && isHtml) {
     return "unexpected_html";
   }
   return null;
@@ -78,14 +88,18 @@ async function request(
   url: string,
   opts: FetchOpts & { accept?: string },
   defaultTimeoutMs: number,
-): Promise<{ res: Response; signal: AbortSignal }> {
+): Promise<Response> {
   const signal = AbortSignal.timeout(opts.timeoutMs ?? defaultTimeoutMs);
   const res = await (opts.fetchImpl ?? fetch)(url, {
     headers: { "User-Agent": FAIRCARE_USER_AGENT, Accept: opts.accept ?? "*/*" },
     redirect: "follow",
     signal,
   });
-  return { res, signal };
+  if (res.status === 206 || res.headers.has("content-range")) {
+    await res.body?.cancel().catch(() => {});
+    throw new PartialResponseError(url, res.status);
+  }
+  return res;
 }
 
 function assertNotBlocked(
@@ -108,7 +122,7 @@ export async function fetchText(
   url: string,
   opts: FetchOpts & { accept?: string; expectedKind?: ExpectedKind } = {},
 ): Promise<string> {
-  const { res } = await request(url, opts, DEFAULT_TEXT_TIMEOUT_MS);
+  const res = await request(url, opts, DEFAULT_TEXT_TIMEOUT_MS);
   const text = await res.text();
   assertNotBlocked(url, res, text.slice(0, SNIFF_BYTES), opts.expectedKind);
   return text;
@@ -132,7 +146,7 @@ export async function downloadToFile(
   destPath: string,
   opts: FetchOpts & { expectedKind?: ExpectedKind } = {},
 ): Promise<{ path: string; bytes: number; sha256: string; contentType: string | null }> {
-  const { res } = await request(url, opts, DEFAULT_DOWNLOAD_TIMEOUT_MS);
+  const res = await request(url, opts, DEFAULT_DOWNLOAD_TIMEOUT_MS);
   const contentType = res.headers.get("content-type");
   if (!res.ok || !res.body) {
     const text = res.body ? await res.text() : "";
@@ -173,12 +187,26 @@ export async function downloadToFile(
       }
     }
     if (!sniffed) assertNotBlocked(url, res, sniff + decoder.decode(), opts.expectedKind);
+    if (bytes === 0) throw new Error(`Empty response body for ${url}`);
+    // Fetch decodes compressed bodies, so their Content-Length is the wire size, not bytes written.
+    const encoding = res.headers.get("content-encoding")?.toLowerCase();
+    const contentLength = res.headers.get("content-length");
+    if (
+      (!encoding || encoding === "identity") &&
+      contentLength !== null &&
+      Number(contentLength) !== bytes
+    ) {
+      throw new Error(
+        `Incomplete HTTP response for ${url}: received ${bytes} of ${contentLength} bytes`,
+      );
+    }
     out.end();
     await finished(out);
     renameSync(partPath, destPath);
   } catch (err) {
     await reader.cancel().catch(() => {});
     out.destroy();
+    await finished(out).catch(() => {});
     rmSync(partPath, { force: true });
     throw err;
   }

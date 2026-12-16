@@ -1012,6 +1012,7 @@ describe("GET /api/catalog", () => {
       available_settings: ["inpatient", "outpatient"],
       available_billing_classes: ["facility", "professional", "unknown"],
       available_methodologies: [null, "case rate", "fee schedule"],
+      available_drug_billing: [],
       match_score: 1,
     });
   });
@@ -1042,6 +1043,14 @@ describe("GET /api/catalog", () => {
     const only = await catalog({ cms70_only: "true" });
     expect(new Set(codesOf(only.body))).toEqual(new Set(["45378", "80053"]));
     expect(only.body.procedures.every((p) => p.is_cms70)).toBe(true);
+  });
+
+  it("does not offer a bundled NDC row as a standalone drug billing option", async () => {
+    const { body } = await catalog({ q: "00002080001", code_type: "NDC" });
+    expect(body.procedures[0]).toMatchObject({
+      billing_code: "00002080001",
+      available_drug_billing: [],
+    });
   });
 
   it("lists mapped payers and quality measures with rated CCN and distinct-MRF counts", async () => {

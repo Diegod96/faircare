@@ -36,9 +36,14 @@ import { logTicks, ParetoChart, shortHospitalLabels } from "../src/web/component
 import { SearchControls } from "../src/web/components/SearchControls.js";
 import {
   deriveInitialParams,
+  drugBillingOptions,
   formatPayer,
   formatPercentileRank,
   formatReportingPeriod,
+  isReadyToCompare,
+  type SearchParams,
+  syncParamsForAmountBasis,
+  syncParamsForDrugBilling,
   syncParamsForPayer,
   syncParamsForProcedure,
 } from "../src/web/format.js";
@@ -209,6 +214,35 @@ describe("catalog available_methodologies + derived worked query", () => {
     expect(res.data).toMatchObject({ price_cohort_n: 5, rated_ccn_count: 5, cohort_p50: 1100 });
     expect(res.query).toBe(params);
   });
+
+  it("compares each published NDC pair in its own strict cohort", async () => {
+    vi.stubGlobal("fetch", vi.fn(appFetch));
+    const { data: catalog } = await fetchCatalog({ q: "00002-0800-01", cms70_only: false });
+    const proc = catalog.procedures.find((p) => p.code_type === "NDC");
+    if (!proc) throw new Error("Missing worked NDC procedure");
+    const pending = syncParamsForProcedure(CPT_00100_QUERY, proc, catalog);
+    expect(isReadyToCompare(pending)).toBe(false);
+    const pairs = drugBillingOptions(proc, pending).map(({ drug_unit, drug_type }) => ({
+      drug_unit,
+      drug_type,
+    }));
+    expect(pairs).toEqual([
+      { drug_unit: "1", drug_type: "ML" },
+      { drug_unit: "10", drug_type: "ML" },
+    ]);
+    for (const [index, pair] of pairs.entries()) {
+      const params = { ...pending, ...pair };
+      const request = new URL(buildCompareUrl(params), "http://localhost").searchParams;
+      expect(request.get("drug_unit")).toBe(pair.drug_unit);
+      expect(request.get("drug_type")).toBe(pair.drug_type);
+      const res = await fetchComparison(params, undefined, catalog.snapshot_id);
+      expect(res.data).toMatchObject({ policy_tier: "strict", price_cohort_n: 1 });
+      expect(res.data.hospitals.map((h) => h.mrf_median_usd)).toEqual([index === 0 ? 50 : 45]);
+      expect(res.data.excluded_rows).toEqual([
+        expect.objectContaining({ reason: "drug_unit_mismatch" }),
+      ]);
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -348,6 +382,7 @@ const phlProcedure = (
   available_settings: ["inpatient", "outpatient"],
   available_billing_classes: ["facility", "professional"],
   available_methodologies: [null, "case rate", "fee schedule"],
+  available_drug_billing: [],
   match_score: 0,
   ...over,
 });
@@ -447,6 +482,156 @@ describe("deriveInitialParams", () => {
   });
 });
 
+describe("drug billing selection", () => {
+  it("uses the exact context and clears choices when the context changes", () => {
+    const catalog = phlCatalog();
+    const context = {
+      payer_canonical: "independence_blue_cross",
+      line_of_business: "commercial",
+      billing_class: "facility",
+      amount_basis: "negotiated_dollar",
+      setting: "outpatient",
+      methodology: "fee schedule",
+      modifiers: null,
+    };
+    const proc = phlProcedure("00002-0800-01", {
+      code_type: "NDC",
+      available_drug_billing: [
+        { ...context, drug_unit: "1", drug_type: "ML" },
+        { ...context, drug_unit: null, drug_type: null },
+        { ...context, line_of_business: "exchange", drug_unit: "10", drug_type: "UN" },
+        { ...context, setting: "inpatient", drug_unit: "5", drug_type: "ML" },
+        {
+          ...context,
+          payer_canonical: "self_pay",
+          line_of_business: "self_pay",
+          amount_basis: "discounted_cash",
+          methodology: null,
+          drug_unit: "2",
+          drug_type: "GR",
+        },
+      ],
+    });
+    const initial = deriveInitialParams(catalog);
+    if (!initial) throw new Error("Missing initial comparison");
+    const pending = syncParamsForProcedure(initial, proc, catalog);
+    expect(isReadyToCompare(pending)).toBe(false);
+    const options = drugBillingOptions(proc, pending);
+    expect(options.map(({ drug_unit, drug_type }) => [drug_unit, drug_type])).toEqual([
+      ["1", "ML"],
+      [null, null],
+    ]);
+    const shown = html(
+      createElement(SearchControls, {
+        search: "",
+        onSearch: noop,
+        cms70Only: false,
+        onCms70Only: noop,
+        procedures: [proc],
+        searching: false,
+        catalog,
+        selectedProc: proc,
+        onSelectProc: noop,
+        params: pending,
+        onChange: noop,
+      }),
+    );
+    expect(text(shown)).toContain("Choose the billing unit and type to compare prices");
+    expect(shown).toContain("Unit and type not reported");
+    const selected = { ...pending, drug_unit: "1", drug_type: "ML" };
+    expect(isReadyToCompare({ ...pending, drug_unit: null, drug_type: null })).toBe(true);
+    const exchange = syncParamsForPayer(
+      selected,
+      { ...context, line_of_business: "exchange", mrf_count: 1 },
+      proc,
+    );
+    expect(exchange).toMatchObject({ drug_unit: "10", drug_type: "UN" });
+    const cash = syncParamsForAmountBasis(exchange, "discounted_cash", proc, catalog.payers);
+    expect(cash).toMatchObject({ drug_unit: "2", drug_type: "GR" });
+    expect(syncParamsForDrugBilling({ ...selected, setting: "inpatient" }, proc)).toMatchObject({
+      drug_unit: "5",
+      drug_type: "ML",
+    });
+    const other = phlProcedure("00100");
+    expect(syncParamsForProcedure(selected, other, catalog)).toMatchObject({
+      code_type: "CPT",
+      billing_code: "00100",
+      drug_unit: null,
+      drug_type: null,
+      tier: "strict",
+      relaxed_dimensions: [],
+    });
+    expect(
+      syncParamsForPayer(selected, { ...context, payer_canonical: "aetna", mrf_count: 1 }, proc),
+    ).toMatchObject({ drug_unit: null, drug_type: null });
+  });
+
+  it("releases only opted-in drug billing filters and deduplicates equivalent choices", () => {
+    const catalog = phlCatalog();
+    const context = {
+      payer_canonical: "independence_blue_cross",
+      line_of_business: "commercial",
+      billing_class: "facility",
+      amount_basis: "negotiated_dollar",
+      setting: "outpatient",
+      methodology: "fee schedule",
+      modifiers: "JW",
+      drug_unit: "1",
+      drug_type: "ML",
+    };
+    const proc = {
+      ...phlProcedure("00002-0800-01", {
+        code_type: "NDC",
+        available_drug_billing: [
+          context,
+          { ...context, setting: "inpatient", drug_unit: "2" },
+          { ...context, billing_class: "professional", drug_unit: "3" },
+          { ...context, methodology: "case rate", drug_unit: "4" },
+          { ...context, modifiers: "JZ" },
+          { ...context, payer_canonical: "aetna", drug_unit: "9" },
+          { ...context, line_of_business: "exchange", drug_unit: "9" },
+          { ...context, amount_basis: "v3_allowed_median", drug_unit: "9" },
+        ],
+      }),
+      available_relaxed_drug_billing: [{ ...context, drug_unit: null, drug_type: null }],
+    };
+    const initial = deriveInitialParams(catalog);
+    if (!initial) throw new Error("Missing initial comparison");
+    const strict = syncParamsForProcedure(initial, proc, catalog);
+    expect(strict).toMatchObject({ modifiers: "JW", drug_unit: "1", drug_type: "ML" });
+    const relaxed = {
+      ...strict,
+      tier: "relaxed",
+      relaxed_dimensions: [
+        "setting",
+        "billing_class",
+        "methodology",
+        "modifiers",
+        "code_set_signature",
+      ],
+    } satisfies SearchParams;
+    expect(drugBillingOptions(proc, relaxed)).toEqual([
+      { drug_unit: "1", drug_type: "ML" },
+      { drug_unit: "2", drug_type: "ML" },
+      { drug_unit: "3", drug_type: "ML" },
+      { drug_unit: "4", drug_type: "ML" },
+      { drug_unit: null, drug_type: null },
+    ]);
+    expect(isReadyToCompare(syncParamsForDrugBilling(relaxed, proc))).toBe(false);
+    const byType = {
+      ...relaxed,
+      relaxed_dimensions: [...relaxed.relaxed_dimensions, "drug_unit"],
+    } satisfies SearchParams;
+    expect(drugBillingOptions(proc, byType)).toEqual([
+      { drug_unit: null, drug_type: "ML" },
+      { drug_unit: null, drug_type: null },
+    ]);
+    expect(
+      syncParamsForDrugBilling({ ...byType, tier: "strict", relaxed_dimensions: [] }, proc),
+    ).toMatchObject({ modifiers: "JW", drug_unit: "1", drug_type: "ML" });
+  });
+});
+
 // ---------------------------------------------------------------------------------------------
 // The five frozen consumer states
 // ---------------------------------------------------------------------------------------------
@@ -528,7 +713,8 @@ describe("frozen consumer states", () => {
     const out = view(ratedComparison(false), IBX, { mapInitialStatus: "offline" });
     expect(out).toContain('data-map-status="offline"');
     expect(text(out)).toContain("Retry map");
-    expect(text(out)).toContain("Map tiles couldn't load");
+    expect(text(out)).toMatch(/hospital list/i);
+    expect(text(out)).not.toContain("scripts still work");
     expect(out).toContain("<svg");
     expect(text(out)).toContain("Median published rate");
     expect(text(out)).toContain("Questions to ask when you call");
@@ -540,8 +726,8 @@ describe("frozen consumer states", () => {
 // ---------------------------------------------------------------------------------------------
 
 describe("ParetoChart", () => {
-  const chart = (c: ComparisonResult) =>
-    html(createElement(ParetoChart, { comparison: c, selectedKey: null, onSelect: noop }));
+  const chart = (c: ComparisonResult, selectedKey: string | null = null) =>
+    html(createElement(ParetoChart, { comparison: c, selectedKey, onSelect: noop }));
 
   it("draws price whiskers, CI whiskers, discrete frontier points, and a dashed diagonal frontier line", () => {
     const c = ratedComparison(false);
@@ -552,6 +738,7 @@ describe("ParetoChart", () => {
     expect(count(out, 'data-frontier="true"')).toBe(2);
     expect(count(out, 'data-frontier="false"')).toBe(1);
     expect(count(out, 'role="button"')).toBe(3);
+    expect(out).toMatch(/aria-label="Synthetic Hospital 990101: median [^"]*lower is better"/);
     expect(count(out, 'tabindex="0"')).toBe(3);
     expect(out).toMatch(/data-guide="frontier-line" d="M[\d.]+,[\d.]+L[\d.]+,[\d.]+"/);
     expect(out).not.toContain("frontier-step");
@@ -617,6 +804,25 @@ describe("ParetoChart", () => {
     ).toEqual(["Temple", "Temple (2)"]);
   });
 
+  it("keeps identifying words when hospitals share a prefix or use a separator", () => {
+    const labels = shortHospitalLabels([
+      "Synthetic Valley General Hospital",
+      "Synthetic Valley Community Hospital",
+      "TEMPLE UNIVERSITY HOSPITAL",
+      "Temple Health - Chestnut Hill Hospital",
+      "THOMAS JEFFERSON UNIVERSITY HOSPITAL",
+      "Jefferson Health - Northeast",
+    ]);
+    expect(labels).toEqual([
+      expect.stringContaining("General"),
+      expect.stringContaining("Community"),
+      "Temple",
+      expect.stringContaining("Chestnut"),
+      "Jefferson",
+      expect.stringContaining("Northeast"),
+    ]);
+  });
+
   it("computes unique, in-bounds logTicks across narrow, equal, normal, and wide spreads", () => {
     const cases: [number, number][] = [
       [Math.log10(200) - 0.1, Math.log10(4000) + 0.1],
@@ -646,7 +852,7 @@ describe("ParetoChart", () => {
     const legend = out.split('aria-label="Hospitals in chart"')[1] ?? "";
     expect(count(legend, "<button")).toBe(3);
     expect(count(legend, ">Frontier<")).toBe(2);
-    expect(text(legend)).toContain("Synthetic 990103");
+    expect(text(legend)).toContain("Synthetic Hospital 990103");
 
     // Selecting a dominated hospital labels it too and presses its pill.
     const sel = html(
@@ -659,12 +865,47 @@ describe("ParetoChart", () => {
     expect(count(sel, "data-label=")).toBe(3);
     const selLegend = sel.split('aria-label="Hospitals in chart"')[1] ?? "";
     expect(count(selLegend, 'aria-pressed="true"')).toBe(1);
-    expect(sel).toContain("Synthetic Hospital 990103: median published rate");
+    expect(sel).toMatch(/aria-live="polite"[^>]*>Synthetic Hospital 990103: median published rate/);
 
-    // Without a frontier every hospital is labelled and no pill claims a frontier spot.
+    // Without a frontier each of these three labels fits and no pill claims a frontier spot.
     const overlap = chart(ratedComparison(true));
     expect(count(overlap, "data-label=")).toBe(3);
     expect(overlap).not.toContain(">Frontier<");
+  });
+
+  it("uses the available label space for the active hospital and keeps every crowded hospital discoverable", () => {
+    // Place thirteen markers together at the lower-left edge, with one isolated higher up.
+    const hospitals = Array.from({ length: 13 }, (_, index) =>
+      hospital(String(990201 + index), 0, {
+        hospital_name: `Synthetic Jefferson Health Medical Center at Campus ${index + 1}`,
+        mrf_min_usd: 0,
+        quality: quality(2, null, null),
+      }),
+    );
+    hospitals.push(hospital("990214", 1800, { quality: quality(0.5, null, null) }));
+    const c = comparison({
+      hospitals,
+      price_cohort_n: 14,
+      rated_ccn_count: 14,
+      rated_distinct_mrf_count: 14,
+      quality_distinguishable: false,
+    });
+    const initial = chart(c);
+    const selected = chart(c, "M990213:990213");
+    const labelKeys = (markup: string) =>
+      Array.from(markup.matchAll(/data-label="([^"]+)"/g), (match) => match[1]);
+    expect(labelKeys(initial)).toEqual(["M990214:990214"]);
+    expect(labelKeys(selected)).toEqual(["M990213:990213", "M990214:990214"]);
+
+    for (const out of [initial, selected]) {
+      expect(count(out, 'role="button" tabindex="0"')).toBe(14);
+      const legend = out.split('aria-label="Hospitals in chart"')[1] ?? "";
+      expect(count(legend, "<button")).toBe(14);
+      for (const { hospital_name: name } of hospitals) {
+        expect(out).toContain(`aria-label="${name}: median`);
+        expect(text(legend)).toContain(` ${name} `);
+      }
+    }
   });
 
   it("dims dominated hospitals only when quality is distinguishable", () => {
@@ -728,10 +969,78 @@ describe("ParetoChart", () => {
       ),
     );
     expect(list).not.toContain("On frontier");
+    expect(list).not.toContain("N/A");
+    expect(list).toMatch(/0\.8 \(ratio\)\s+lower is better/i);
+    expect(list).toContain("Interval 0.7–0.9");
   });
 });
 
 describe("HospitalList", () => {
+  it("sorts each group stably without toSorted or mutating the comparison", () => {
+    const c = ratedComparison(false);
+    const [first, second, third] = c.hospitals;
+    if (!first || !second || !third) throw new Error("Missing rated fixture rows");
+    const tied = hospital(second.ccn, first.mrf_median_usd, { quality: second.quality });
+    c.hospitals = [third, tied, first];
+    c.unrated_hospitals = [
+      hospital("993301", second.mrf_median_usd),
+      hospital("993302", first.mrf_median_usd),
+    ];
+    Object.freeze(c.hospitals);
+    Object.freeze(c.unrated_hospitals);
+    const original = Object.getOwnPropertyDescriptor(Array.prototype, "toSorted");
+    let out: string;
+    try {
+      Reflect.deleteProperty(Array.prototype, "toSorted");
+      out = html(
+        createElement(HospitalList, {
+          comparison: c,
+          selectedKey: null,
+          onSelect: noop,
+          onViewSource: noop,
+        }),
+      );
+    } finally {
+      if (original) Object.defineProperty(Array.prototype, "toSorted", original);
+    }
+    expect(text(out).match(/Synthetic Hospital \d+/g)).toEqual([
+      tied.hospital_name,
+      first.hospital_name,
+      third.hospital_name,
+      "Synthetic Hospital 993302",
+      "Synthetic Hospital 993301",
+    ]);
+  });
+
+  it("associates the expanded hospital button with the inline source panel", () => {
+    const rated = hospital("990101", 800, { quality: quality(1, null, null) });
+    const unrated = hospital("993301", 800, { mrf_id: rated.mrf_id });
+    const cohort = ratedComparison(false, { hospitals: [rated], unrated_hospitals: [unrated] });
+    const props = { comparison: cohort, query: IBX, selectedKey: null, onSelect: noop };
+    const sourceLabel = (h: HospitalResult) => `aria-label="View source for ${h.hospital_name}"`;
+
+    for (const [sourceFor, sibling] of [
+      [rated, unrated],
+      [unrated, rated],
+    ] as const) {
+      const out = html(createElement(ComparisonView, { ...props, sourceFor }));
+      const panelId = out.match(/<section id="([^"]+)" aria-label="Price source"/)?.[1];
+      expect(panelId).toBeTruthy();
+      expect(out).toContain(
+        `${sourceLabel(sourceFor)} aria-expanded="true" aria-controls="${panelId}">View source`,
+      );
+      expect(count(out, 'aria-expanded="true"')).toBe(1);
+      expect(out).toContain(`${sourceLabel(sibling)} aria-expanded="false">View source`);
+      expect(text(out)).toContain(`Source for ${sourceFor.hospital_name}`);
+      expect(out).toContain('id="hospitals-heading" tabindex="-1"');
+      expect(out).not.toContain('role="dialog"');
+    }
+
+    const collapsed = html(createElement(ComparisonView, props));
+    expect(count(collapsed, 'aria-expanded="false">View source')).toBe(2);
+    expect(collapsed).not.toContain('aria-label="Price source"');
+  });
+
   it("renders the unrated specialty lane separately with its cohort explanation", () => {
     const c = ratedComparison(false, {
       price_cohort_n: 4,
@@ -752,6 +1061,7 @@ describe("HospitalList", () => {
     expect(count(out, 'role="radiogroup"')).toBe(2);
     expect(count(out, 'role="radio"')).toBe(4);
     expect(count(text(out), "View source")).toBe(4);
+    expect(count(text(out), "No verified financial assistance link on file")).toBe(4);
     expect(text(out)).toContain("On frontier");
   });
 
@@ -779,7 +1089,7 @@ describe("HospitalList", () => {
 
     const none = html(createElement(FinancialAidGate, { aid: null }));
     expect(none).not.toContain("<a");
-    expect(text(none)).toContain("No verified link on file");
+    expect(text(none)).toContain("No verified financial assistance link on file");
   });
 });
 
@@ -965,6 +1275,9 @@ describe("patient-clean output", () => {
     expect(chartOut).not.toMatch(/>2\.92</);
     expect(chartOut).toContain(">3<");
     expect(chartOut).toContain(">4<");
+    expect(chartOut).toMatch(
+      /aria-label="Synthetic Hospital 990101: median [^"]*higher is better"/,
+    );
 
     const tiedStarCohort = ratedComparison(false, {
       hospitals: [
@@ -989,6 +1302,7 @@ describe("patient-clean output", () => {
       }),
     );
     expect(count(listOut, 'aria-expanded="true"')).toBe(1);
+    expect(text(listOut)).toMatch(/3 of 5 stars\s+higher is better/i);
     expect(count(listOut, 'aria-expanded="false"')).toBe(1);
 
     const catalog = phlCatalog();
