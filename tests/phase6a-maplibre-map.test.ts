@@ -285,7 +285,7 @@ describe("HospitalMap", () => {
     expect(t).toContain("Median published rate: $900.00");
   });
 
-  it("State 5: offline tiles keep the table, chart, and brief working, with Retry map", () => {
+  it("State 5: map failures point to the hospital list and offer a retry", () => {
     const c = cohort(false);
     const out = html(
       createElement(ComparisonView, {
@@ -297,7 +297,8 @@ describe("HospitalMap", () => {
       }),
     );
     expect(out).toContain('data-map-status="offline"');
-    expect(out).toMatch(/role="alert"[^>]*>[\s\S]*Map tiles couldn&#x27;t load/);
+    expect(out).toMatch(/role="alert"[^>]*>[\s\S]*Use the hospital list below/);
+    expect(text(out)).not.toContain("scripts still work");
     expect(text(out)).toContain("Retry map");
     expect(text(out)).not.toContain("Test offline fallback");
     expect(out).toContain("<svg"); // Pareto chart

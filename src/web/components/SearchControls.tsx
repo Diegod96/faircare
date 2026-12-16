@@ -22,6 +22,7 @@ import {
   drugModifierOptions,
   formatAmountBasis,
   formatBillingClass,
+  formatDirection,
   formatDrugBilling,
   formatMethodology,
   formatPayer,
@@ -184,7 +185,7 @@ const procedureOption = (x: Procedure) =>
   `${procLabel(x)} · ${x.available_mrf_count} price file${x.available_mrf_count === 1 ? "" : "s"}`;
 
 const measureOption = (m: CatalogResult["measures"][number]) =>
-  `${m.measure_label} (${formatReportingPeriod(m.reporting_period)}) · ${m.rated_ccn_count} rated`;
+  `${m.measure_label} · ${formatDirection(m)} (${formatReportingPeriod(m.reporting_period)}) · ${m.rated_ccn_count} rated`;
 
 function PlainLanguageHelper(props: {
   ai: AiStatus | null | undefined;
@@ -297,10 +298,8 @@ export function SearchControls(props: {
   onRefreshSnapshot?: () => void;
 }) {
   const { params: p, onChange, selectedProc: proc, catalog } = props;
-  const procs =
-    proc && !props.procedures.some((x) => procKey(x) === procKey(proc))
-      ? [proc, ...props.procedures]
-      : props.procedures;
+  const selectedMatch = proc && props.procedures.find((x) => procKey(x) === procKey(proc));
+  const procs = proc && !selectedMatch ? [proc, ...props.procedures] : props.procedures;
   const hospitalBasis = ["discounted_cash", "gross_charge", "deidentified_min", "deidentified_max"];
   const methods = withCurrent(proc?.available_methodologies ?? [], p.methodology);
   const relaxed = p.tier === "relaxed";
@@ -341,9 +340,10 @@ export function SearchControls(props: {
     if (props.procedures.length === 0) {
       return "No procedures match your search. Your selection hasn’t changed.";
     }
-    return props.procedures.length > 3
-      ? "Choose a match to update prices. See more in the Procedure menu."
+    const message = selectedMatch
+      ? `Selected procedure: ${procLabel(selectedMatch)}.`
       : "Choose a match to update prices.";
+    return props.procedures.length > 3 ? `${message} See more in the Procedure menu.` : message;
   }
 
   const searchRef = useRef<HTMLInputElement>(null);
@@ -407,12 +407,14 @@ export function SearchControls(props: {
                   <button
                     key={procKey(match)}
                     type="button"
-                    className="block w-full rounded-md bg-teal-50 px-3 py-2 text-left font-medium text-teal-900 hover:underline dark:bg-teal-950 dark:text-teal-100"
+                    aria-pressed={match === selectedMatch}
+                    className="block w-full rounded-md border border-transparent bg-teal-50 px-3 py-2 text-left font-medium text-teal-900 hover:underline aria-pressed:border-current dark:bg-teal-950 dark:text-teal-100"
                     onClick={() => {
-                      if (!proc || procKey(proc) !== procKey(match)) props.onSelectProc(match);
+                      if (match !== selectedMatch) props.onSelectProc(match);
                       procedureRef.current?.focus();
                     }}
                   >
+                    {match === selectedMatch && <span aria-hidden="true">✓ </span>}
                     {procLabel(match)}
                   </button>
                 ))}
@@ -428,7 +430,7 @@ export function SearchControls(props: {
                 value={proc ? procKey(proc) : ""}
                 onChange={(e) => {
                   const next = procs.find((x) => procKey(x) === e.target.value);
-                  if (next) props.onSelectProc(next);
+                  if (next && (!proc || procKey(next) !== procKey(proc))) props.onSelectProc(next);
                 }}
               >
                 {procs.length === 0 && <option value="">No procedures available</option>}
@@ -686,7 +688,7 @@ export function SearchControls(props: {
             {[
               formatBillingClass(p.billing_class),
               p.methodology && formatMethodology(p.methodology),
-              measure?.measure_label,
+              measure && `${measure.measure_label} (${formatDirection(measure)})`,
             ]
               .filter(Boolean)
               .join(" · ")}
