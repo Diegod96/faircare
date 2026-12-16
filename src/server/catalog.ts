@@ -1,4 +1,4 @@
-import type { DuckDBInstance } from "@duckdb/node-api";
+import type { DuckDBConnection, DuckDBInstance } from "@duckdb/node-api";
 import type { z } from "zod";
 import {
   CatalogQuerySchema,
@@ -25,30 +25,26 @@ const tokenSimilarity = (expr: string) =>
 
 const like = (expr: string, pattern: string) => `${expr} ILIKE ${pattern} ESCAPE '\\'`;
 
-// Both pickers use the same rate predicate so unselectable payers never enter option aggregation.
-const SELECTABLE_PAYER_RATE = `
+const AVAILABLE_RATE = "NOT coalesce(r.sentinel_excluded, false) AND r.amount_usd IS NOT NULL";
+const SELECTABLE_PAYER = `
   r.payer_canonical IS NOT NULL AND r.line_of_business IS NOT NULL
-  AND NOT starts_with(r.payer_canonical, 'unmapped:')
-  AND NOT coalesce(r.sentinel_excluded, false) AND r.amount_usd IS NOT NULL`;
+  AND NOT starts_with(r.payer_canonical, 'unmapped:')`;
+
+// Ranking needs only the existence of an eligible rate per item, not every payer row.
+const PROCEDURE_INDEX_SQL = `
+SELECT c.code_type, c.billing_code, min(nullif(i.description, '')) AS description,
+  count(DISTINCT i.mrf_id)::INTEGER AS available_mrf_count
+FROM item_codes c JOIN items i USING (item_id)
+JOIN (SELECT DISTINCT item_id FROM rates r WHERE ${AVAILABLE_RATE}) USING (item_id)
+GROUP BY c.code_type, c.billing_code`;
 
 // Rank with DuckDB core string functions, then collect drug billing options for the hits.
 // Keep signature mismatches (including legacy NULLs) in a separate list for opt-in relaxation.
 const PROCEDURES_SQL = `
-WITH procs AS (
-  SELECT c.code_type, c.billing_code, min(nullif(i.description, '')) AS description,
-    count(DISTINCT i.mrf_id)::INTEGER AS available_mrf_count,
-    coalesce(list(DISTINCT r.amount_basis ORDER BY r.amount_basis) FILTER (WHERE r.amount_basis IS NOT NULL), []) AS available_amount_bases,
-    coalesce(list(DISTINCT i.setting ORDER BY i.setting) FILTER (WHERE i.setting IS NOT NULL), []) AS available_settings,
-    coalesce(list(DISTINCT r.billing_class ORDER BY r.billing_class) FILTER (WHERE r.billing_class IS NOT NULL), []) AS available_billing_classes,
-    coalesce(list(DISTINCT r.methodology ORDER BY r.methodology NULLS FIRST), []) AS available_methodologies
-  FROM item_codes c JOIN items i USING (item_id) JOIN rates r USING (item_id)
-  WHERE NOT coalesce(r.sentinel_excluded, false) AND r.amount_usd IS NOT NULL
-    AND ($code_type::VARCHAR IS NULL OR c.code_type = $code_type)
-  GROUP BY c.code_type, c.billing_code
-),
-enriched AS (
+WITH enriched AS (
   SELECT p.*, m.consumer_label, m.category AS cms70_category, m.billing_code IS NOT NULL AS is_cms70
-  FROM procs p LEFT JOIN cms70 m USING (code_type, billing_code)
+  FROM catalog_procedures p LEFT JOIN cms70 m USING (code_type, billing_code)
+  WHERE $code_type::VARCHAR IS NULL OR p.code_type = $code_type
 ),
 fuzzy AS (
   SELECT e.*, CASE WHEN $q::VARCHAR IS NOT NULL THEN greatest(
@@ -72,27 +68,42 @@ scored AS (
 ),
 selected AS (
   SELECT code_type, billing_code, consumer_label, description, is_cms70, cms70_category,
-    available_mrf_count, available_amount_bases, available_settings, available_billing_classes,
-    available_methodologies, match_score::DOUBLE AS match_score
+    available_mrf_count, match_score::DOUBLE AS match_score
   FROM scored
   WHERE match_score IS NOT NULL AND (NOT $cms70_only OR is_cms70)
   ORDER BY match_score DESC, is_cms70 DESC, available_mrf_count DESC, billing_code, code_type
   LIMIT $limit
 ),
-drug_options AS (
-  SELECT p.code_type, p.billing_code, i.drug_unit, i.drug_type,
-    i.code_set_signature IS NOT DISTINCT FROM (p.code_type || ':' || p.billing_code) AS strict_signature,
-    struct_pack(payer_canonical := r.payer_canonical, line_of_business := r.line_of_business,
-      amount_basis := r.amount_basis, setting := i.setting, billing_class := r.billing_class,
-      methodology := r.methodology, modifiers := r.modifiers,
-      drug_unit := i.drug_unit, drug_type := i.drug_type) AS billing
+selected_rates AS (
+  SELECT p.code_type, p.billing_code, i.setting, i.code_set_signature, i.drug_unit, i.drug_type,
+    i.is_package, r.amount_basis, r.billing_class, r.methodology, r.modifiers, r.payer_canonical,
+    r.line_of_business, r.amount_usd, r.low_volume
   FROM selected p JOIN item_codes c USING (code_type, billing_code)
   JOIN items i USING (item_id) JOIN rates r USING (item_id)
-  WHERE ${SELECTABLE_PAYER_RATE}
-    AND NOT coalesce(i.is_package, false) AND NOT coalesce(r.low_volume, false)
+  WHERE ${AVAILABLE_RATE}
+),
+facets AS (
+  SELECT code_type, billing_code,
+    coalesce(list(DISTINCT amount_basis ORDER BY amount_basis) FILTER (WHERE amount_basis IS NOT NULL), []) AS available_amount_bases,
+    coalesce(list(DISTINCT setting ORDER BY setting) FILTER (WHERE setting IS NOT NULL), []) AS available_settings,
+    coalesce(list(DISTINCT billing_class ORDER BY billing_class) FILTER (WHERE billing_class IS NOT NULL), []) AS available_billing_classes,
+    coalesce(list(DISTINCT methodology ORDER BY methodology NULLS FIRST), []) AS available_methodologies
+  FROM selected_rates
+  GROUP BY code_type, billing_code
+),
+drug_options AS (
+  SELECT r.code_type, r.billing_code, r.drug_unit, r.drug_type,
+    r.code_set_signature IS NOT DISTINCT FROM (r.code_type || ':' || r.billing_code) AS strict_signature,
+    struct_pack(payer_canonical := r.payer_canonical, line_of_business := r.line_of_business,
+      amount_basis := r.amount_basis, setting := r.setting, billing_class := r.billing_class,
+      methodology := r.methodology, modifiers := r.modifiers,
+      drug_unit := r.drug_unit, drug_type := r.drug_type) AS billing
+  FROM selected_rates r
+  WHERE ${SELECTABLE_PAYER}
+    AND NOT coalesce(r.is_package, false) AND NOT coalesce(r.low_volume, false)
     AND r.amount_usd <> ${COMPARABILITY_POLICY_V1.sentinel_amount_usd}
-    AND r.amount_basis IS NOT NULL AND i.setting IS NOT NULL AND r.billing_class IS NOT NULL
-    AND i.drug_unit IS DISTINCT FROM '' AND i.drug_type IS DISTINCT FROM ''
+    AND r.amount_basis IS NOT NULL AND r.setting IS NOT NULL AND r.billing_class IS NOT NULL
+    AND r.drug_unit IS DISTINCT FROM '' AND r.drug_type IS DISTINCT FROM ''
 ),
 drug_billing AS (
   SELECT code_type, billing_code,
@@ -102,15 +113,17 @@ drug_billing AS (
   GROUP BY code_type, billing_code
   HAVING code_type = 'NDC' OR bool_or(drug_unit IS NOT NULL OR drug_type IS NOT NULL)
 )
-SELECT p.*, coalesce(d.strict_options, []) AS available_drug_billing,
+SELECT p.*, f.available_amount_bases, f.available_settings, f.available_billing_classes,
+  f.available_methodologies, coalesce(d.strict_options, []) AS available_drug_billing,
   d.relaxed_options AS available_relaxed_drug_billing
-FROM selected p LEFT JOIN drug_billing d USING (code_type, billing_code)
+FROM selected p LEFT JOIN facets f USING (code_type, billing_code)
+LEFT JOIN drug_billing d USING (code_type, billing_code)
 ORDER BY p.match_score DESC, p.is_cms70 DESC, p.available_mrf_count DESC, p.billing_code, p.code_type`;
 
 const PAYERS_SQL = `
 SELECT r.payer_canonical, r.line_of_business, count(DISTINCT i.mrf_id)::INTEGER AS mrf_count
 FROM rates r JOIN items i USING (item_id)
-WHERE ${SELECTABLE_PAYER_RATE}
+WHERE ${AVAILABLE_RATE} AND ${SELECTABLE_PAYER}
 GROUP BY ALL
 ORDER BY mrf_count DESC, r.payer_canonical, r.line_of_business`;
 
@@ -122,6 +135,36 @@ FROM quality_measures q JOIN mrf_to_ccn m ON m.ccn = q.facility_id
 WHERE q.score_numeric IS NOT NULL
 GROUP BY ALL
 ORDER BY rated_distinct_mrf_count DESC, rated_ccn_count DESC, q.measure_id, q.reporting_period`;
+
+async function buildCatalog(conn: DuckDBConnection, temporary: boolean) {
+  const payers = await rows(conn, PAYERS_SQL);
+  const measures = await rows(conn, MEASURES_SQL);
+  // Publish last, in one atomic statement, so a failed build can be retried.
+  await conn.run(
+    `CREATE ${temporary ? "TEMP " : ""}TABLE catalog_procedures AS ${PROCEDURE_INDEX_SQL}`,
+  );
+  return { payers, measures };
+}
+
+type CatalogEntry = { snapshot: Snapshot; ready: ReturnType<typeof buildCatalog> };
+const catalogs = new WeakMap<DuckDBInstance, CatalogEntry>();
+
+function sharedCatalog(db: DuckDBInstance, snapshot: Snapshot) {
+  // One immutable serving snapshot per DB. Other snapshots use a connection-local
+  // table that shadows the shared table and disappears when the connection closes.
+  const entry = catalogs.get(db);
+  if (entry) return entry.snapshot === snapshot ? entry.ready : undefined;
+
+  const ready = withConnection(db, async (conn) => {
+    await createSnapshotViews(conn, snapshot);
+    return buildCatalog(conn, false);
+  }).catch((error) => {
+    catalogs.delete(db);
+    throw error;
+  });
+  catalogs.set(db, { snapshot, ready });
+  return ready;
+}
 
 /** Procedure/payer/measure pickers for the compare form, scored deterministically in DuckDB. */
 export async function runCatalogQuery(
@@ -142,8 +185,10 @@ export async function runCatalogQuery(
     }
   }
 
-  const [procedures, payers, measures] = await withConnection(db, async (conn) => {
+  const shared = await sharedCatalog(db, snapshot);
+  const { procedures, payers, measures } = await withConnection(db, async (conn) => {
     await createSnapshotViews(conn, snapshot);
+    const pickers = shared ?? (await buildCatalog(conn, true));
     await conn.run(
       "CREATE OR REPLACE TEMP TABLE cms70 (code_type VARCHAR, billing_code VARCHAR, category VARCHAR, consumer_label VARCHAR)",
     );
@@ -152,17 +197,18 @@ export async function runCatalogQuery(
         `INSERT INTO cms70 VALUES ${[...cms70Rows.values()].map((r) => `(${r})`).join(", ")}`,
       );
     }
-    return [
-      await rows<{ available_relaxed_drug_billing: unknown }>(conn, PROCEDURES_SQL, {
+    const procedures = await rows<{ available_relaxed_drug_billing: unknown }>(
+      conn,
+      PROCEDURES_SQL,
+      {
         q,
         like: q === null ? null : q.replace(/[\\%_]/g, "\\$&"),
         code_type: query.code_type ?? null,
         cms70_only: query.cms70_only,
         limit: query.limit,
-      }),
-      await rows(conn, PAYERS_SQL),
-      await rows(conn, MEASURES_SQL),
-    ] as const;
+      },
+    );
+    return { procedures, ...pickers };
   });
 
   return CatalogResultSchema.parse({

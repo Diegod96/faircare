@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DuckDBInstance } from "@duckdb/node-api";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { runCatalogQuery } from "../src/server/catalog.js";
 import { runComparison } from "../src/server/compare.js";
 import { createDb } from "../src/server/db.js";
@@ -132,7 +132,7 @@ beforeAll(async () => {
       basis: "discounted_cash",
       methodology: null,
     }),
-    rate("missing-payer", "volume", 1, { payer: null }),
+    rate("missing-payer", "volume", 1, { payer: null, methodology: "other" }),
     rate("missing-business", "volume", 1, { lineOfBusiness: null }),
     rate("missing-amount", "volume", null, { modifiers: "JZ" }),
     rate("sentinel", "volume", 999_999_999, { modifiers: "JZ" }),
@@ -209,6 +209,69 @@ function compareDrug(code: string, option: BillingOption | undefined, relaxSigna
 }
 
 describe("drug billing catalog", () => {
+  it("shares a failed cold start across searches and retries on the same snapshot", async () => {
+    const fresh = await createDb();
+    try {
+      const failure = new Error("catalog unavailable");
+      vi.spyOn(fresh, "connect").mockRejectedValueOnce(failure);
+      const search = (q: string) => runCatalogQuery(fresh, snapshot, { q, limit: 1 });
+      const results = await Promise.allSettled([search(DRUG), search("J0001")]);
+      expect(results).toEqual([
+        { status: "rejected", reason: failure },
+        { status: "rejected", reason: failure },
+      ]);
+
+      const [ndc, hcpcs] = await Promise.all([search(DRUG), search("J0001")]);
+      expect(ndc.procedures[0]?.billing_code).toBe(DRUG);
+      expect(hcpcs.procedures[0]?.billing_code).toBe("J0001");
+      expect(await search(DRUG)).toEqual(ndc);
+      expect(await runCatalogQuery(db, snapshot, { q: DRUG, limit: 1 })).toEqual(ndc);
+    } finally {
+      fresh.closeSync();
+    }
+  });
+
+  it("isolates different snapshots with the same ID on one database", async () => {
+    const alternate = loadManifest(
+      await buildWorkedFixture(join(dir, "alternate"), { snapshotId: snapshot.snapshot_id }),
+    );
+    const query = { code_type: "NDC", q: DRUG, limit: 1 };
+    const original = await runCatalogQuery(db, snapshot, query);
+    const [other, again] = await Promise.all([
+      runCatalogQuery(db, alternate, query),
+      runCatalogQuery(db, snapshot, query),
+    ]);
+    expect(other.procedures[0]).toMatchObject({
+      description: "Synthetic injectable drug X",
+      available_mrf_count: 2,
+    });
+    expect(other.payers).not.toEqual(original.payers);
+    expect(again).toEqual(original);
+    expect(await runCatalogQuery(db, snapshot, query)).toEqual(original);
+  });
+
+  it("applies the current CMS labels and filters before limiting each search", async () => {
+    const query = { code_type: "HCPCS", cms70_only: true, limit: 1 };
+    const result = await runCatalogQuery(db, snapshot, query, {
+      version: "test",
+      source: "synthetic",
+      services: [
+        {
+          service_id: "test-service",
+          category: "medicine_and_surgery",
+          code_type: "HCPCS",
+          billing_codes: ["J0002"],
+          consumer_label: "Synthetic service",
+          code_status: "active",
+        },
+      ],
+    });
+    expect(result.procedures).toMatchObject([
+      { billing_code: "J0002", consumer_label: "Synthetic service" },
+    ]);
+    expect((await runCatalogQuery(db, snapshot, query)).procedures).toEqual([]);
+  });
+
   it.each(["J0001", "J0002"])(
     "keeps unreported %s billing when only one signature group reports units",
     async (code) => {
@@ -244,6 +307,7 @@ describe("drug billing catalog", () => {
 
   it("removes high-cardinality unmapped contexts and keeps mapped and cash choices", async () => {
     const { catalog, procedure } = await catalogFor(DRUG);
+    expect(procedure.available_methodologies).toEqual([null, "fee_schedule", "other"]);
     const options = procedure.available_drug_billing;
     expect(options).toHaveLength(6);
     expect(options).toContainEqual(
