@@ -2,7 +2,7 @@
 
 Local-first **Hospital Procedure Price vs. Clinical Quality Navigator** built for the **CMS Hospital Price Transparency v3.0** (`cms-hpt.txt`) era, configured for **26 Greater Philadelphia hospitals across 10 health systems** (Penn Medicine, Jefferson Health, Temple Health, CHOP, Main Line Health, Redeemer Health, Cooper, Virtua Health, Tower Health, Prime Healthcare) and joining published hospital negotiated/cash prices to CMS Hospital Compare quality ratings and public charity-care policies.
 
-Actual coverage depends on the loaded snapshot. See the [coverage report](docs/coverage.md), [browser tests](docs/browser-tests.md), [container runbook](docs/deployment.md) and [development checklist](docs/development-checklist.md).
+Actual coverage depends on the loaded snapshot. See the [coverage report](docs/coverage.md), [browser tests](docs/browser-tests.md), [container runbook](docs/deployment.md), [Vercel runbook](docs/vercel-deployment.md) and [development checklist](docs/development-checklist.md).
 
 ## What It Does
 - **Streaming MRF Ingestion (`pnpm ingest:phl`):** Streams real hospital Machine-Readable Files (v2.x and v3.0 Wide CSV & JSON via `cms-hpt.txt`) into content-addressed ZSTD Parquet snapshots with atomic `manifest.json` swaps and PECOS NPI→CCN validation.

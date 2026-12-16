@@ -1,8 +1,14 @@
 import { type DuckDBConnection, DuckDBInstance } from "@duckdb/node-api";
 import type { Snapshot } from "./manifest.js";
 
-export function createDb(): Promise<DuckDBInstance> {
+export function createDb({ vercel = false } = {}): Promise<DuckDBInstance> {
   return DuckDBInstance.create(":memory:", {
+    ...(vercel && {
+      threads: "1",
+      memory_limit: "1GB",
+      max_temp_directory_size: "384MB",
+      temp_directory: `/tmp/faircare-duckdb-${process.pid}`,
+    }),
     autoinstall_known_extensions: "false",
     autoload_known_extensions: "false",
   });

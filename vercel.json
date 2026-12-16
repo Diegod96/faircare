@@ -1,0 +1,13 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": "vite",
+  "fluid": true,
+  "buildCommand": "pnpm exec vite build",
+  "outputDirectory": "dist/web",
+  "rewrites": [{ "source": "/api/(.*)", "destination": "/api/index" }],
+  "functions": {
+    "api/index.js": {
+      "includeFiles": "{dist/vercel-snapshot/**,config/hospitals.phl.json,config/financial-aid-verified.json,config/shoppable-cms70.json}"
+    }
+  }
+}
