@@ -112,6 +112,7 @@ export function SyntheticDemoBanner() {
 export function PayerSwitchBanner(props: {
   displayedQuery: CompareParams;
   requestedQuery: CompareParams;
+  paused?: boolean;
 }) {
   const shown = formatPayer(
     props.displayedQuery.payer_canonical,
@@ -121,10 +122,10 @@ export function PayerSwitchBanner(props: {
     props.requestedQuery.payer_canonical,
     props.requestedQuery.line_of_business,
   );
-  const label =
-    shown === next
-      ? `Showing previous results for ${compareContextLabel(props.displayedQuery)} while loading your updated search…`
-      : `Showing previous results for ${shown} while loading ${next}…`;
+  const previous = shown === next ? compareContextLabel(props.displayedQuery) : shown;
+  const label = props.paused
+    ? `Showing previous results for ${previous}. Comparison paused until you’re back online.`
+    : `Showing previous results for ${previous} while loading ${shown === next ? "your updated search" : next}…`;
   return (
     <p
       role="status"
@@ -514,6 +515,15 @@ export function App() {
             fetchCatalog({ q: search, cms70_only: cms70Only, snapshot_id: snapshotId }, signal)
         : skipToken,
   });
+  const debouncing = searchInput.trim() !== search;
+  // A retry with cached data keeps its error status until the next successful response.
+  const retryingSearch = results.isError && results.fetchStatus !== "idle";
+  const searching = debouncing || (searchFiltered && (results.isPending || retryingSearch));
+  const searchFailed = !searching && searchFiltered && results.isError;
+  const filteredProcedures =
+    results.isSuccess && results.data.data.snapshot_id === snapshotId
+      ? results.data.data.procedures
+      : [];
   const previousSelection = catalog && selection?.snapshotId !== snapshotId ? selection : null;
   const previousProc = previousSelection?.procedure;
   const listedProc =
@@ -652,7 +662,9 @@ export function App() {
         {isSynthetic && <SyntheticDemoBanner />}
         {base.isPending && (
           <p role="status" className="text-sm">
-            Loading procedures…
+            {base.isPaused
+              ? "Loading procedures is paused until you’re back online."
+              : "Loading procedures…"}
           </p>
         )}
         {base.isError && (
@@ -669,16 +681,10 @@ export function App() {
             onSearch={setSearchInput}
             cms70Only={cms70Only}
             onCms70Only={setCms70Only}
-            procedures={
-              !searchFiltered
-                ? catalog.procedures
-                : results.data?.data.snapshot_id === snapshotId
-                  ? results.data.data.procedures
-                  : []
-            }
-            searching={searchInput.trim() !== search || results.fetchStatus !== "idle"}
-            searchPaused={results.isPaused && searchInput.trim() === search}
-            searchFailed={results.isError && searchInput.trim() === search}
+            procedures={searching ? [] : searchFiltered ? filteredProcedures : catalog.procedures}
+            searching={searching}
+            searchPaused={!debouncing && searching && results.isPaused}
+            searchFailed={searchFailed}
             onViewResults={canAct ? () => jumpTo("results-heading") : undefined}
             catalog={catalog}
             selectedProc={proc}
@@ -696,9 +702,11 @@ export function App() {
             onRefreshSnapshot={refresh}
           />
         )}
-        {lookupProc && revalidation.isFetching && (
+        {lookupProc && (revalidation.isFetching || revalidation.isPaused) && (
           <p role="status" className="text-sm">
-            Checking your procedure in the updated data…
+            {revalidation.isPaused
+              ? "Procedure check paused. We’ll check the updated data when you’re back online."
+              : "Checking your procedure in the updated data…"}
           </p>
         )}
         {lookupProc && revalidation.isError && (
@@ -717,7 +725,7 @@ export function App() {
         {catalog && !params && !previousSelection && (
           <p className="card text-sm">This data snapshot has no procedures to compare yet.</p>
         )}
-        {results.isError && (
+        {searchFailed && (
           <ErrorCard
             message={`Procedure search failed: ${friendlyError(results.error)}`}
             action={friendlyError(results.error) === SNAPSHOT_UPDATED_MESSAGE ? "Refresh" : "Retry"}
@@ -738,11 +746,17 @@ export function App() {
           />
         )}
         {switching && readyParams && (
-          <PayerSwitchBanner displayedQuery={displayed.query} requestedQuery={readyParams} />
+          <PayerSwitchBanner
+            displayedQuery={displayed.query}
+            requestedQuery={readyParams}
+            paused={compare.isPaused}
+          />
         )}
-        {!displayed && compare.isFetching && readyParams && (
+        {!displayed && readyParams && (compare.isFetching || compare.isPaused) && (
           <p role="status" className="text-sm">
-            Loading hospital prices…
+            {compare.isPaused
+              ? "Comparison paused until you’re back online."
+              : "Loading hospital prices…"}
           </p>
         )}
         {displayed && (

@@ -713,7 +713,8 @@ describe("frozen consumer states", () => {
     const out = view(ratedComparison(false), IBX, { mapInitialStatus: "offline" });
     expect(out).toContain('data-map-status="offline"');
     expect(text(out)).toContain("Retry map");
-    expect(text(out)).toContain("Map tiles couldn't load");
+    expect(text(out)).toMatch(/hospital list/i);
+    expect(text(out)).not.toContain("scripts still work");
     expect(out).toContain("<svg");
     expect(text(out)).toContain("Median published rate");
     expect(text(out)).toContain("Questions to ask when you call");
@@ -737,6 +738,7 @@ describe("ParetoChart", () => {
     expect(count(out, 'data-frontier="true"')).toBe(2);
     expect(count(out, 'data-frontier="false"')).toBe(1);
     expect(count(out, 'role="button"')).toBe(3);
+    expect(out).toMatch(/aria-label="Synthetic Hospital 990101: median [^"]*lower is better"/);
     expect(count(out, 'tabindex="0"')).toBe(3);
     expect(out).toMatch(/data-guide="frontier-line" d="M[\d.]+,[\d.]+L[\d.]+,[\d.]+"/);
     expect(out).not.toContain("frontier-step");
@@ -802,6 +804,25 @@ describe("ParetoChart", () => {
     ).toEqual(["Temple", "Temple (2)"]);
   });
 
+  it("keeps identifying words when hospitals share a prefix or use a separator", () => {
+    const labels = shortHospitalLabels([
+      "Synthetic Valley General Hospital",
+      "Synthetic Valley Community Hospital",
+      "TEMPLE UNIVERSITY HOSPITAL",
+      "Temple Health - Chestnut Hill Hospital",
+      "THOMAS JEFFERSON UNIVERSITY HOSPITAL",
+      "Jefferson Health - Northeast",
+    ]);
+    expect(labels).toEqual([
+      expect.stringContaining("General"),
+      expect.stringContaining("Community"),
+      "Temple",
+      expect.stringContaining("Chestnut"),
+      "Jefferson",
+      expect.stringContaining("Northeast"),
+    ]);
+  });
+
   it("computes unique, in-bounds logTicks across narrow, equal, normal, and wide spreads", () => {
     const cases: [number, number][] = [
       [Math.log10(200) - 0.1, Math.log10(4000) + 0.1],
@@ -844,7 +865,7 @@ describe("ParetoChart", () => {
     expect(count(sel, "data-label=")).toBe(3);
     const selLegend = sel.split('aria-label="Hospitals in chart"')[1] ?? "";
     expect(count(selLegend, 'aria-pressed="true"')).toBe(1);
-    expect(sel).toContain("Synthetic Hospital 990103: median published rate");
+    expect(sel).toMatch(/aria-live="polite"[^>]*>Synthetic Hospital 990103: median published rate/);
 
     // Without a frontier each of these three labels fits and no pill claims a frontier spot.
     const overlap = chart(ratedComparison(true));
@@ -873,7 +894,7 @@ describe("ParetoChart", () => {
     const selected = chart(c, "M990213:990213");
     const labelKeys = (markup: string) =>
       Array.from(markup.matchAll(/data-label="([^"]+)"/g), (match) => match[1]);
-    expect(labelKeys(initial)).toEqual(["M990201:990201", "M990214:990214"]);
+    expect(labelKeys(initial)).toEqual(["M990214:990214"]);
     expect(labelKeys(selected)).toEqual(["M990213:990213", "M990214:990214"]);
 
     for (const out of [initial, selected]) {
@@ -948,10 +969,49 @@ describe("ParetoChart", () => {
       ),
     );
     expect(list).not.toContain("On frontier");
+    expect(list).not.toContain("N/A");
+    expect(list).toMatch(/0\.8 \(ratio\)\s+lower is better/i);
+    expect(list).toContain("Interval 0.7–0.9");
   });
 });
 
 describe("HospitalList", () => {
+  it("sorts each group stably without toSorted or mutating the comparison", () => {
+    const c = ratedComparison(false);
+    const [first, second, third] = c.hospitals;
+    if (!first || !second || !third) throw new Error("Missing rated fixture rows");
+    const tied = hospital(second.ccn, first.mrf_median_usd, { quality: second.quality });
+    c.hospitals = [third, tied, first];
+    c.unrated_hospitals = [
+      hospital("993301", second.mrf_median_usd),
+      hospital("993302", first.mrf_median_usd),
+    ];
+    Object.freeze(c.hospitals);
+    Object.freeze(c.unrated_hospitals);
+    const original = Object.getOwnPropertyDescriptor(Array.prototype, "toSorted");
+    let out: string;
+    try {
+      Reflect.deleteProperty(Array.prototype, "toSorted");
+      out = html(
+        createElement(HospitalList, {
+          comparison: c,
+          selectedKey: null,
+          onSelect: noop,
+          onViewSource: noop,
+        }),
+      );
+    } finally {
+      if (original) Object.defineProperty(Array.prototype, "toSorted", original);
+    }
+    expect(text(out).match(/Synthetic Hospital \d+/g)).toEqual([
+      tied.hospital_name,
+      first.hospital_name,
+      third.hospital_name,
+      "Synthetic Hospital 993302",
+      "Synthetic Hospital 993301",
+    ]);
+  });
+
   it("associates the expanded hospital button with the inline source panel", () => {
     const rated = hospital("990101", 800, { quality: quality(1, null, null) });
     const unrated = hospital("993301", 800, { mrf_id: rated.mrf_id });
@@ -1001,6 +1061,7 @@ describe("HospitalList", () => {
     expect(count(out, 'role="radiogroup"')).toBe(2);
     expect(count(out, 'role="radio"')).toBe(4);
     expect(count(text(out), "View source")).toBe(4);
+    expect(count(text(out), "No verified financial assistance link on file")).toBe(4);
     expect(text(out)).toContain("On frontier");
   });
 
@@ -1028,7 +1089,7 @@ describe("HospitalList", () => {
 
     const none = html(createElement(FinancialAidGate, { aid: null }));
     expect(none).not.toContain("<a");
-    expect(text(none)).toContain("No verified link on file");
+    expect(text(none)).toContain("No verified financial assistance link on file");
   });
 });
 
@@ -1214,6 +1275,9 @@ describe("patient-clean output", () => {
     expect(chartOut).not.toMatch(/>2\.92</);
     expect(chartOut).toContain(">3<");
     expect(chartOut).toContain(">4<");
+    expect(chartOut).toMatch(
+      /aria-label="Synthetic Hospital 990101: median [^"]*higher is better"/,
+    );
 
     const tiedStarCohort = ratedComparison(false, {
       hospitals: [
@@ -1238,6 +1302,7 @@ describe("patient-clean output", () => {
       }),
     );
     expect(count(listOut, 'aria-expanded="true"')).toBe(1);
+    expect(text(listOut)).toMatch(/3 of 5 stars\s+higher is better/i);
     expect(count(listOut, 'aria-expanded="false"')).toBe(1);
 
     const catalog = phlCatalog();

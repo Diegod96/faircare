@@ -30,7 +30,11 @@ function billingClassCaveat(billingClass: BillingClass | undefined): string {
 /** Charity-care render gate: drafts get the official link only; verified entries add the excerpt. */
 export function FinancialAidGate({ aid }: { aid: FinancialAidExposure | null }) {
   if (aid === null) {
-    return <span className="text-slate-500 dark:text-slate-400">No verified link on file</span>;
+    return (
+      <span className="text-slate-500 dark:text-slate-400">
+        No verified financial assistance link on file
+      </span>
+    );
   }
   const link = (
     <a className="link" href={aid.policy_url} target="_blank" rel="noopener noreferrer">
@@ -60,7 +64,7 @@ function paretoBadge(h: HospitalResult, distinguishable: boolean) {
   if (h.pareto_nondominated === false) return { text: "Higher cost or lower rated", tone: "muted" };
   if (h.pareto_nondominated === true && distinguishable)
     return { text: "On frontier", tone: "good" };
-  return { text: "N/A", tone: "muted" };
+  return null;
 }
 
 const TONE: Record<string, string> = {
@@ -111,7 +115,7 @@ function HospitalRows(props: {
         return (
           <div
             key={key}
-            className={`grid grid-cols-2 gap-4 px-4 py-5 lg:grid-cols-12 lg:items-start ${checked ? "bg-teal-50 dark:bg-teal-950/40" : ""}`}
+            className={`grid grid-cols-[minmax(min-content,1fr)_minmax(0,1fr)] gap-4 px-4 py-5 lg:grid-cols-12 lg:items-start ${checked ? "bg-teal-50 dark:bg-teal-950/40" : ""}`}
           >
             {/* biome-ignore lint/a11y/useSemanticElements: a styled button carries the radio role so the whole hospital summary is the hit target. */}
             <button
@@ -147,13 +151,15 @@ function HospitalRows(props: {
               </span>
             </button>
             <div className="space-y-1 text-sm lg:col-span-3">
-              <p className="text-xl font-semibold tabular-nums text-teal-800 dark:text-teal-200">
+              <p className="whitespace-nowrap text-xl font-semibold tabular-nums text-teal-800 dark:text-teal-200">
                 {formatUsd(h.mrf_median_usd)}
               </p>
               <p className="font-medium">Median published rate</p>
-              <p className="text-xs text-slate-600 dark:text-slate-300">
-                Range {formatUsd(h.mrf_min_usd)}–{formatUsd(h.mrf_max_usd)} ({h.eligible_row_count}{" "}
-                rate{h.eligible_row_count === 1 ? "" : "s"})
+              <p className="wrap-normal text-xs text-slate-600 dark:text-slate-300">
+                Range {formatUsd(h.mrf_min_usd)}–
+                <wbr />
+                {formatUsd(h.mrf_max_usd)} ({h.eligible_row_count} rate
+                {h.eligible_row_count === 1 ? "" : "s"})
               </p>
               <p className="text-xs text-slate-600 dark:text-slate-300">
                 Price rank: {formatPercentileRank(h.price_percentile_rank, c.price_cohort_n)}
@@ -165,17 +171,19 @@ function HospitalRows(props: {
                   <p className="text-xl font-semibold tabular-nums">
                     {formatQualityScore(h.quality)}
                   </p>
-                  <p className="font-medium">{h.quality.measure_label}</p>
-                  <p className="text-xs text-slate-600 dark:text-slate-300">
-                    {h.quality.lower_estimate !== null && h.quality.higher_estimate !== null
-                      ? `Interval ${h.quality.lower_estimate}–${h.quality.higher_estimate}, `
-                      : ""}
+                  <p className="font-semibold text-slate-700 dark:text-slate-200">
                     {formatDirection(h.quality)}
                   </p>
+                  <p className="font-medium">{h.quality.measure_label}</p>
+                  {h.quality.lower_estimate !== null && h.quality.higher_estimate !== null && (
+                    <p className="text-xs text-slate-600 dark:text-slate-300">
+                      Interval {h.quality.lower_estimate}–{h.quality.higher_estimate}
+                    </p>
+                  )}
                   {h.quality_note && (
                     <p className="text-xs text-amber-800 dark:text-amber-200">{h.quality_note}</p>
                   )}
-                  <span className={`${TONE[badge.tone]} mt-1`}>{badge.text}</span>
+                  {badge && <span className={`${TONE[badge.tone]} mt-1`}>{badge.text}</span>}
                 </>
               ) : (
                 <p className="text-slate-600 dark:text-slate-300">No CMS acute-care rating</p>
@@ -227,7 +235,7 @@ export function HospitalList(props: {
   const c = props.comparison;
   const [order, setOrder] = useState("lowest");
   function ordered(rows: HospitalResult[]) {
-    return rows.toSorted((a, b) => {
+    return [...rows].sort((a, b) => {
       if (order === "name") return a.hospital_name.localeCompare(b.hospital_name);
       const difference = a.mrf_median_usd - b.mrf_median_usd;
       return order === "lowest" ? difference : -difference;
