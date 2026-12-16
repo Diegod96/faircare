@@ -11,15 +11,13 @@ Actual coverage depends on the loaded snapshot. See the [coverage report](docs/c
 - **Grounded AI Navigation (Optional, Vendor-Agnostic):** Plain-language query interpretation (`POST /api/query/interpret` with explicit user confirmation and raw-term local fallback) and a stateless LangGraph brief builder (`POST /api/brief`) whose LLM may only select precomputed deterministic claim/script IDs — never invent dollar amounts or clinical ratings. Works with zero API keys in deterministic baseline mode.
 - **[Financial assistance policies](docs/financial-aid.md)** are checked against human-reviewed hospital IDs, PDF hashes and page numbers. The default import needs no API key. Optional OCR produces drafts for review.
 
-## What's New in `v0.2.0`
-- **Coverage:** 26 hospitals across 10 health systems in `config/hospitals.phl.json` (adds Virtua Health, Tower Health incl. St. Christopher's, Prime Healthcare's Roxborough Memorial, Doylestown, and three more Jefferson campuses).
-- **Redesigned Pareto frontier chart** with a diagonal price-vs-quality frontier and controls.
-- **9 source-verified Philadelphia charity-care policies** in `config/financial-aid-verified.json`.
-- **Zero-key `/api/brief` shortcut:** deterministic briefs without any LLM API key.
-- **Ingest binary format guard:** content-sniffed MRFs; zip/xlsx/xls/gzip archives are rejected with a clear error.
-- **Offline GitHub Actions CI:** lint, typecheck, test, and build on `develop` and `main`.
+## What's New in `v0.3.0`
+- Procedure search leaves the current comparison in place until you choose a match. The hospital list sorts by median price or hospital name within each group, and search controls show a "Drug billing unit and type" filter for applicable procedures.
+- Offline coverage reports check any local snapshot against the configured hospital list for usable rates and CMS quality scores, and default policy imports match downloaded financial-assistance PDFs against reviewed records without OCR or an API key.
+- A manual local refresh stages price and policy updates and checks CMS-70 comparability, coverage, and reviewed policies before activation. It blocks concurrent writers and keeps the previous manifest for rollback.
+- Container packaging builds a non-root image for the web app and API with a bundled synthetic demo snapshot and AI disabled by default. Startup checks sample each Parquet file before serving, and CI runs container smoke and offline Playwright browser tests.
 
-## Stack (`v0.2.0`)
+## Stack (`v0.3.0`)
 - **Web:** Vite 8 + React 19 + Tailwind CSS 4 + TanStack Query + MapLibre GL v6 (`@vis.gl/react-maplibre`, same-origin ES worker)
 - **API:** Hono on Node ≥ 22.12 (compiled ESM in production, no `tsx` at runtime)
 - **Data:** In-process DuckDB 2.0.1 LTS (`@duckdb/node-api`, `:memory:`, extension auto-install/auto-load off) over atomic `manifest.json` + ZSTD Parquet snapshots
