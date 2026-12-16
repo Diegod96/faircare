@@ -11,6 +11,8 @@
   "scripts": {
     "dev": "trap 'kill 0' EXIT; tsx watch src/server/index.ts & vite",
     "build": "vite build && tsc -p tsconfig.server.json",
+    "vercel-build": "tsx src/cli/vercel-build.ts && tsc -p tsconfig.server.json",
+    "vercel:pack": "tsx src/cli/vercel-archive.ts",
     "start": "node dist/server/server/index.js",
     "fixture:build": "tsx tests/fixtures/worked-comparison/build-fixture.ts",
     "ingest:phl": "tsx src/cli/ingest.ts",
@@ -56,6 +58,7 @@
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.3.1",
     "tailwindcss": "^4.3.5",
+    "tar": "^7.5.24",
     "tsx": "^4.23.15",
     "typescript": "6.0.3",
     "vite": "^8.4.1",

@@ -8,6 +8,7 @@ out/
 dist/
 build/
 .vite/
+.vercel/
 *.tsbuildinfo
 
 # Environment & secrets
