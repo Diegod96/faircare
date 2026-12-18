@@ -116,10 +116,18 @@ export function hasProviderApiKey(
   return vars.some((name) => Boolean(env[name]?.trim()));
 }
 
+// Literal dynamic imports so Vercel's NFT tracer bundles every installed provider adapter.
+const PROVIDER_ADAPTER_LOADERS: Record<string, () => Promise<unknown>> = {
+  anthropic: () => import("@langchain/anthropic"),
+  openai: () => import("@langchain/openai"),
+  ollama: () => import("@langchain/ollama"),
+};
+
 /** Vendor-agnostic model via LangChain's `initChatModel`; one attempt per call (no SDK retries). */
 export async function defaultChatModelFactory(
   config: EnabledAiConfig,
 ): Promise<StructuredChatModel> {
+  await PROVIDER_ADAPTER_LOADERS[config.provider]?.();
   // Lazy: zero-key and AI-off requests never load LangChain's universal provider loader.
   const { initChatModel } = await import("langchain/chat_models/universal");
   const transport =
