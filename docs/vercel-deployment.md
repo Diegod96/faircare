@@ -49,6 +49,40 @@ Deploy synthetic Preview with `npx --yes vercel@69.2.0 deploy` and repeat those 
 
 Stop here if you only need the synthetic demo (protected, AI off, zero Blob storage).
 
+## Optional grounded AI on a protected deployment
+
+Continue only after the synthetic AI-off checks pass. Keep Vercel Authentication enabled for All Deployments and use a dedicated provider workspace (for example, `faircare-demo` in Claude Console) with a monthly spend cap (about $5 to $10), conservative RPM/TPM rate limits, and no auto-reload.
+
+Enable on Preview first from the linked clean export:
+
+```sh
+printf '%s' 'anthropic:claude-haiku-5-5' | npx --yes vercel@69.2.0 env add FAIRCARE_AI_MODEL --environment preview --type config
+npx --yes vercel@69.2.0 env add ANTHROPIC_API_KEY --environment preview --type secret
+npx --yes vercel@69.2.0 deploy
+```
+
+Enter `ANTHROPIC_API_KEY` interactively on stdin so it stays out of shell history and `.env*` files (which `.vercelignore` excludes). Changing Vercel environment variables requires a redeploy. Leave `FAIRCARE_AI_TEMPERATURE` unset for `claude-haiku-5-5` because it rejects non-default temperature. FairCare stays vendor-agnostic: another configured provider such as `openai:gpt-5-mini` with `OPENAI_API_KEY` uses the same flow. Enabling Production (`--environment production` plus `deploy --prod --skip-domain`) is optional only after Preview passes, still behind All Deployments protection.
+
+Verify AI ran instead of silently falling back:
+
+1. Unauthenticated `/` and `/api/health` still hit Vercel Authentication.
+2. Signed-in `/api/health` returns `ai.enabled` true with the configured `provider` and `model`.
+3. Plain-language search helper (`POST /api/query/interpret`) returns `mode: "ai"`, non-null `interpreted_terms`, and `fallback_reason: null`.
+4. Comparison brief (`POST /api/brief` and the Technical details drawer) returns `mode: "ai"` with `attempts` 1 or 2 (`brief_mode: ai`), never `0`.
+5. Vercel Runtime Logs show no `[faircare:ai] fallback` warnings, and token usage appears in the provider Console workspace.
+
+Disable or roll back with:
+
+```sh
+npx --yes vercel@69.2.0 env rm FAIRCARE_AI_MODEL --environment preview
+npx --yes vercel@69.2.0 env rm ANTHROPIC_API_KEY --environment preview
+npx --yes vercel@69.2.0 deploy
+```
+
+Or roll back to the AI-off deployment in Vercel Dashboard.
+
+FairCare has no in-app rate limiting on `POST /api/query/interpret` or `POST /api/brief`. Behind All Deployments authentication, Vercel Authentication plus provider Console spend and rate limits protect credits. Shared or edge rate limiting (such as Vercel Firewall or KV-backed limits) is required before any public launch.
+
 ## Optional private real snapshot in Preview
 
 Continue only after synthetic checks pass in a dedicated trusted-build project. Keep Production synthetic and never promote real Previews. In Dashboard, attach a private Preview-only Blob store with "Add a read-write token env var" unchecked (no CLI store or static `BLOB_READ_WRITE_TOKEN`).
