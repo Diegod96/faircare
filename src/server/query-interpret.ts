@@ -8,6 +8,7 @@ import {
   type ShoppableCms70Config,
 } from "../shared/schemas.js";
 import { type ChatModelFactory, defaultChatModelFactory, readAiConfig } from "./ai-config.js";
+import { warnAiFallback } from "./ai-log.js";
 import { runCatalogQuery } from "./catalog.js";
 import type { Snapshot } from "./manifest.js";
 
@@ -143,6 +144,12 @@ export async function interpretQuery(opts: {
     );
     terms = QueryTermsSchema.parse(raw);
   } catch (err) {
+    warnAiFallback({
+      route: "/api/query/interpret",
+      provider: config.provider,
+      model: config.model,
+      error: err,
+    });
     return local("fallback_local", fallbackReason(err));
   }
 

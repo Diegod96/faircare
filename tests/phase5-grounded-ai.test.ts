@@ -9,7 +9,7 @@ import { ChatOpenAI } from "@langchain/openai";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createElement, type ReactElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   type ChatModelFactory,
   defaultChatModelFactory,
@@ -76,9 +76,9 @@ function scriptedFetch(replies: Reply[]) {
   });
 }
 
-const errorReply = (status: number): Reply => ({
+const errorReply = (status: number, message = `status ${status}`): Reply => ({
   status,
-  body: { type: "error", error: { type: "api_error", message: `status ${status}` } },
+  body: { type: "error", error: { type: "api_error", message } },
 });
 
 const providers = [
@@ -199,6 +199,35 @@ async function interpret(ai: Parameters<typeof makeApp>[0], query: string) {
 }
 
 const ids = (xs: readonly { id: string }[]) => xs.map((x) => x.id);
+
+type CapturedWarning = { raw: string; payload: Record<string, unknown> };
+let warnCalls: string[] = [];
+let aiWarnings: CapturedWarning[] = [];
+let warnSpy: ReturnType<typeof vi.spyOn> | undefined;
+
+beforeEach(() => {
+  warnCalls = [];
+  aiWarnings = [];
+  warnSpy = vi.spyOn(console, "warn").mockImplementation((...args: unknown[]) => {
+    const raw = args.map((a) => (typeof a === "string" ? a : String(a))).join(" ");
+    warnCalls.push(raw);
+    if (args[0] === "[faircare:ai] fallback" && typeof args[1] === "string") {
+      aiWarnings.push({ raw, payload: JSON.parse(args[1]) as Record<string, unknown> });
+    }
+  });
+});
+afterEach(() => {
+  warnSpy?.mockRestore();
+  warnSpy = undefined;
+});
+
+function singleWarning(): CapturedWarning {
+  expect(warnCalls).toHaveLength(1);
+  expect(aiWarnings).toHaveLength(1);
+  const warning = aiWarnings[0];
+  if (!warning) throw new Error("expected one AI fallback warning");
+  return warning;
+}
 
 beforeAll(async () => {
   dir = await buildWorkedFixture(mkdtempSync(join(tmpdir(), "faircare-ai-")));
@@ -593,6 +622,210 @@ describe("BriefGraph selection, retry, and fallback", () => {
     );
     expect(res.status).toBe(409);
     expect(createChatModel).not.toHaveBeenCalled();
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// Redacted AI fallback logging
+// ---------------------------------------------------------------------------------------------
+
+describe("redacted AI fallback logging", () => {
+  it("query interpret emits exactly one redacted warning on HTTP 500 fallback", async () => {
+    const fetch = scriptedFetch([errorReply(500)]);
+    const out = await interpret(
+      { env: ANTHROPIC_ENV, createChatModel: factoryFor(anthropic.make, fetch) },
+      "anesthesia",
+    );
+    expect(out.mode).toBe("fallback_local");
+    const { payload, raw } = singleWarning();
+    expect(payload).toMatchObject({
+      route: "/api/query/interpret",
+      provider: "anthropic",
+      model: "claude-haiku-5-5",
+      status: 500,
+    });
+    expect(typeof payload.error_name).toBe("string");
+    expect(payload.error_name).not.toBe("");
+    expect(raw.startsWith("[faircare:ai] fallback ")).toBe(true);
+    expect(raw).not.toContain("api_error");
+  });
+
+  it("query interpret emits exactly one redacted warning on timeout fallback", async () => {
+    const fetch = scriptedFetch(["hang"]);
+    const out = await interpret(
+      { env: ANTHROPIC_ENV, createChatModel: factoryFor(anthropic.make, fetch), timeoutMs: 50 },
+      "anesthesia",
+    );
+    expect(out.mode).toBe("fallback_local");
+    const { payload, raw } = singleWarning();
+    expect(payload).toMatchObject({
+      route: "/api/query/interpret",
+      provider: "anthropic",
+      model: "claude-haiku-5-5",
+    });
+    expect(payload.error_name).toMatch(/TimeoutError|AbortError/);
+    expect("status" in payload).toBe(false);
+    expect(raw.toLowerCase()).not.toContain("aborted");
+  });
+
+  it("query interpret never logs API keys, error messages, or patient query text", async () => {
+    const createChatModel = vi.fn<ChatModelFactory>(() => {
+      throw Object.assign(new Error("bad key sk-ant-secret-999 for patient-secret-knee-query"), {
+        name: "AuthenticationError",
+        status: 401,
+      });
+    });
+    const out = await interpret(
+      { env: ANTHROPIC_ENV, createChatModel },
+      "patient-secret-knee-query",
+    );
+    expect(out.mode).toBe("fallback_local");
+    const { payload, raw } = singleWarning();
+    expect(payload).toEqual({
+      route: "/api/query/interpret",
+      provider: "anthropic",
+      model: "claude-haiku-5-5",
+      error_name: "AuthenticationError",
+      status: 401,
+    });
+    expect(raw).not.toContain("sk-ant-secret-999");
+    expect(raw).not.toContain("patient-secret-knee-query");
+    expect(raw).not.toContain("bad key");
+  });
+
+  it("brief emits exactly one redacted warning for persistent HTTP 500 fallback", async () => {
+    const fetch = scriptedFetch([errorReply(500, "upstream failed sk-ant-secret-999")]);
+    const out = await brief({
+      env: ANTHROPIC_ENV,
+      createChatModel: factoryFor(anthropic.make, fetch),
+      timeoutMs: 50,
+    });
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(out).toMatchObject({ mode: "deterministic_fallback", attempts: 2 });
+    const { payload, raw } = singleWarning();
+    expect(payload).toMatchObject({
+      route: "/api/brief",
+      provider: "anthropic",
+      model: "claude-haiku-5-5",
+      attempt: 2,
+      retryable: true,
+      status: 500,
+    });
+    expect(typeof payload.error_name).toBe("string");
+    expect(payload.error_name).not.toBe("");
+    expect(raw).not.toContain("sk-ant-secret-999");
+    expect(raw).not.toContain("upstream failed");
+  });
+
+  it("brief emits exactly one redacted warning for a non-retryable 401 on attempt 1", async () => {
+    const fetch = scriptedFetch([errorReply(401, "invalid x-api-key sk-ant-secret-999")]);
+    const out = await brief({
+      env: ANTHROPIC_ENV,
+      createChatModel: factoryFor(anthropic.make, fetch),
+    });
+    expect(fetch).toHaveBeenCalledOnce();
+    expect(out).toMatchObject({ mode: "deterministic_fallback", attempts: 1 });
+    const { payload, raw } = singleWarning();
+    expect(payload).toMatchObject({
+      route: "/api/brief",
+      provider: "anthropic",
+      model: "claude-haiku-5-5",
+      attempt: 1,
+      retryable: false,
+      status: 401,
+    });
+    expect(typeof payload.error_name).toBe("string");
+    expect(raw).not.toContain("sk-ant-secret-999");
+    expect(raw).not.toContain("x-api-key");
+  });
+
+  it("brief emits exactly one redacted warning for a missing provider package", async () => {
+    const createChatModel = vi.fn<ChatModelFactory>(() => {
+      throw Object.assign(new Error("Cannot find package '@langchain/ollama' sk-ant-secret-999"), {
+        code: "ERR_MODULE_NOT_FOUND",
+      });
+    });
+    const out = await brief({ env: ANTHROPIC_ENV, createChatModel });
+    expect(out).toMatchObject({ mode: "deterministic_fallback", attempts: 1 });
+    const { payload, raw } = singleWarning();
+    expect(payload).toEqual({
+      route: "/api/brief",
+      provider: "anthropic",
+      model: "claude-haiku-5-5",
+      attempt: 1,
+      retryable: false,
+      error_name: "Error",
+      code: "ERR_MODULE_NOT_FOUND",
+    });
+    expect(raw).not.toContain("sk-ant-secret-999");
+    expect(raw).not.toContain("Cannot find package");
+  });
+
+  it("brief emits exactly one redacted warning when selection is invalid on both attempts", async () => {
+    const createChatModel = vi.fn<ChatModelFactory>(
+      () =>
+        ({
+          withStructuredOutput: () => ({
+            invoke: async () => ({ claim_ids: ["claim:invented"], script_prompt_ids: [] }),
+          }),
+        }) as unknown as Awaited<ReturnType<ChatModelFactory>>,
+    );
+    const out = await brief({ env: ANTHROPIC_ENV, createChatModel });
+    expect(createChatModel).toHaveBeenCalledTimes(2);
+    expect(out).toMatchObject({ mode: "deterministic_fallback", attempts: 2 });
+    const { payload, raw } = singleWarning();
+    expect(payload).toEqual({
+      route: "/api/brief",
+      provider: "anthropic",
+      model: "claude-haiku-5-5",
+      attempt: 2,
+      retryable: true,
+      reason: "invalid_selection",
+    });
+    expect(raw).not.toContain("claim:invented");
+  });
+
+  it("brief emits exactly one redacted warning on the zero-key shortcut", async () => {
+    const out = await brief({ env: ANTHROPIC_ENV });
+    expect(out).toMatchObject({ mode: "deterministic_fallback", attempts: 0 });
+    const { payload, raw } = singleWarning();
+    expect(payload).toEqual({
+      route: "/api/brief",
+      provider: "anthropic",
+      model: "claude-haiku-5-5",
+      reason: "missing_api_key",
+    });
+    expect(raw).not.toContain("ANTHROPIC_API_KEY");
+    expect(raw).not.toContain("secret");
+  });
+
+  it("emits zero warnings when AI is off", async () => {
+    const ai = { env: {} };
+    expect((await interpret(ai, "anesthesia")).mode).toBe("disabled_local");
+    expect((await brief(ai)).mode).toBe("deterministic_baseline");
+    expect(warnCalls).toEqual([]);
+  });
+
+  it("emits zero warnings on successful AI calls, including retry-then-succeed on attempt 2", async () => {
+    const queryFetch = scriptedFetch([anthropic.ok("query_terms", TERMS)]);
+    const queryOut = await interpret(
+      { env: ANTHROPIC_ENV, createChatModel: factoryFor(anthropic.make, queryFetch) },
+      "how much is anesthesia 00100",
+    );
+    expect(queryOut.mode).toBe("ai");
+    expect(warnCalls).toEqual([]);
+
+    const briefFetch = scriptedFetch([
+      errorReply(429, "slow down sk-ant-secret-999"),
+      anthropic.ok("brief_selection", SELECTION),
+    ]);
+    const briefOut = await brief({
+      env: ANTHROPIC_ENV,
+      createChatModel: factoryFor(anthropic.make, briefFetch),
+    });
+    expect(briefFetch).toHaveBeenCalledTimes(2);
+    expect(briefOut).toMatchObject({ mode: "ai", attempts: 2 });
+    expect(warnCalls).toEqual([]);
   });
 });
 
