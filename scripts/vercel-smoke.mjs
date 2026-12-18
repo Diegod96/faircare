@@ -7,6 +7,13 @@ assert.equal(config.supportsResponseStreaming, true);
 assert.match(readFileSync("dist/web/index.html", "utf8"), /src="\/assets\/.*\.js"/);
 assert.deepEqual(readdirSync("dist/web").sort(), ["assets", "index.html"]);
 
+// Vercel's NFT tracer only sees literal dynamic imports of every provider adapter.
+const aiConfigSource = readFileSync("dist/server/server/ai-config.js", "utf8");
+for (const pkg of ["@langchain/anthropic", "@langchain/openai", "@langchain/ollama"]) {
+  assert.ok(aiConfigSource.includes(`import("${pkg}")`), `missing literal import of ${pkg}`);
+  assert.ok(import.meta.resolve(pkg), `${pkg} must resolve locally`);
+}
+
 const snapshotId = "synthetic-worked-v1";
 async function request(path, body, status = 200) {
   const init = body && {

@@ -26,6 +26,7 @@ import {
   isNonRetryableAiError,
   readAiConfig,
 } from "./ai-config.js";
+import { warnAiFallback } from "./ai-log.js";
 import { createSnapshotViews, rows, runComparison } from "./compare.js";
 import { withConnection } from "./db.js";
 import type { Snapshot } from "./manifest.js";
@@ -101,6 +102,8 @@ export async function runBriefSelectionGraph(opts: {
     `Claims:\n${allClaims.map((c) => `- ${c.id}: ${c.text}`).join("\n")}\n\n` +
     `Script prompts:\n${allPrompts.map((p) => `- ${p.id}: ${p.topic}: ${p.question}`).join("\n")}`;
 
+  let lastFailure: { error?: unknown; reason?: string } = {};
+
   const { lg, BriefState } = await loadGraphKit();
   const { END, START, StateGraph } = lg;
   const graph = new StateGraph(BriefState)
@@ -121,8 +124,10 @@ export async function runBriefSelectionGraph(opts: {
             ],
             { signal: AbortSignal.timeout(opts.timeoutMs ?? config.timeoutMs) },
           );
+        lastFailure = {};
         return { attempts, raw_selection: raw, select_error: null, retryable: true };
       } catch (err) {
+        lastFailure = { error: err };
         const retryable = !isNonRetryableAiError(err);
         const detail = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
         return {
@@ -140,17 +145,28 @@ export async function runBriefSelectionGraph(opts: {
       }
       const parsed = requestSchema.safeParse(s.raw_selection);
       if (!parsed.success) {
+        lastFailure = { reason: "invalid_selection" };
         return { valid: false, last_error: z.prettifyError(parsed.error), retryable: true };
       }
       const ids = [...new Set(parsed.data.claim_ids)];
       const prompts = [...new Set(parsed.data.script_prompt_ids)];
       return { valid: true, last_error: null, claim_ids: ids, script_prompt_ids: prompts };
     })
-    .addNode("deterministic_template_fallback", () => ({
-      used_fallback: true,
-      claim_ids: claimIds,
-      script_prompt_ids: promptIds,
-    }))
+    .addNode("deterministic_template_fallback", (s) => {
+      warnAiFallback({
+        route: "/api/brief",
+        provider: config.provider,
+        model: config.model,
+        attempt: s.attempts,
+        retryable: s.retryable,
+        ...lastFailure,
+      });
+      return {
+        used_fallback: true,
+        claim_ids: claimIds,
+        script_prompt_ids: promptIds,
+      };
+    })
     .addNode("hydrate_brief", (s) =>
       hydrateBrief(allClaims, allPrompts, insuranceMode, s.claim_ids, s.script_prompt_ids),
     )
@@ -262,6 +278,12 @@ export async function generateBrief(opts: {
   // Zero-key shortcut: a hosted provider with no API key cannot answer, so skip the graph (and
   // the model loader) and serve the full deterministic brief. Injected factories still run.
   if (!opts.createChatModel && !hasProviderApiKey(config, env)) {
+    warnAiFallback({
+      route: "/api/brief",
+      provider: config.provider,
+      model: config.model,
+      reason: "missing_api_key",
+    });
     return BriefResponseSchema.parse({
       ...base,
       mode: "deterministic_fallback",

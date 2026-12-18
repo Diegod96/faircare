@@ -7,7 +7,13 @@ import {
   QueryTermsSchema,
   type ShoppableCms70Config,
 } from "../shared/schemas.js";
-import { type ChatModelFactory, defaultChatModelFactory, readAiConfig } from "./ai-config.js";
+import {
+  type ChatModelFactory,
+  defaultChatModelFactory,
+  hasProviderApiKey,
+  readAiConfig,
+} from "./ai-config.js";
+import { warnAiFallback } from "./ai-log.js";
 import { runCatalogQuery } from "./catalog.js";
 import type { Snapshot } from "./manifest.js";
 
@@ -94,7 +100,8 @@ export async function interpretQuery(opts: {
   timeoutMs?: number;
 }): Promise<QueryInterpretResponse> {
   const { db, snapshot, query, cms70 } = opts;
-  const config = readAiConfig(opts.env);
+  const env = opts.env ?? process.env;
+  const config = readAiConfig(env);
   const catalogFor = (q: string) => runCatalogQuery(db, snapshot, { q, limit: 10 }, cms70);
   const base = {
     snapshot_id: snapshot.snapshot_id,
@@ -131,6 +138,21 @@ export async function interpretQuery(opts: {
 
   if (!config.enabled) return local("disabled_local", null);
 
+  // Zero-key shortcut: a hosted provider with no API key cannot answer, so skip the model loader
+  // and fall back directly to local search. Injected factories still run.
+  if (!opts.createChatModel && !hasProviderApiKey(config, env)) {
+    warnAiFallback({
+      route: "/api/query/interpret",
+      provider: config.provider,
+      model: config.model,
+      reason: "missing_api_key",
+    });
+    return local(
+      "fallback_local",
+      "The AI helper wasn't available, so we searched your words directly.",
+    );
+  }
+
   let terms: QueryTerms;
   try {
     const model = await (opts.createChatModel ?? defaultChatModelFactory)(config);
@@ -143,6 +165,12 @@ export async function interpretQuery(opts: {
     );
     terms = QueryTermsSchema.parse(raw);
   } catch (err) {
+    warnAiFallback({
+      route: "/api/query/interpret",
+      provider: config.provider,
+      model: config.model,
+      error: err,
+    });
     return local("fallback_local", fallbackReason(err));
   }
 

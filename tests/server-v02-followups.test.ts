@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DuckDBInstance } from "@duckdb/node-api";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { type EnabledAiConfig, hasProviderApiKey, readAiConfig } from "../src/server/ai-config.js";
 import { createApp, loadFinancialAidConfig } from "../src/server/app.js";
 import { createDb } from "../src/server/db.js";
@@ -96,9 +96,17 @@ describe("hasProviderApiKey", () => {
 describe("POST /api/brief without a provider API key", () => {
   const ids = (xs: readonly { id: string }[]) => xs.map((x) => x.id);
   const baselines = new Map<string, BriefResponse>();
+  let warnSpy: ReturnType<typeof vi.spyOn> | undefined;
 
   beforeAll(async () => {
     for (const mode of ["insured", "self_pay"] as const) baselines.set(mode, await brief({}, mode));
+  });
+  beforeEach(() => {
+    warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+  });
+  afterEach(() => {
+    warnSpy?.mockRestore();
+    warnSpy = undefined;
   });
 
   it("keeps the AI-off baseline when FAIRCARE_AI_MODEL is unset", () => {
