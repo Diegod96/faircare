@@ -79,7 +79,7 @@ npx --yes vercel@69.2.0 env rm ANTHROPIC_API_KEY --environment preview
 npx --yes vercel@69.2.0 deploy
 ```
 
-Or roll back to the AI-off deployment in Vercel Dashboard.
+Existing deployments keep their old variables. Delete the AI-enabled deployment or revoke the key in the provider Console to stop all use. For Preview, return to the retained AI-off Preview URL; Dashboard rollback applies to Production only.
 
 FairCare has no in-app rate limiting on `POST /api/query/interpret` or `POST /api/brief`. Behind All Deployments authentication, Vercel Authentication plus provider Console spend and rate limits protect credits. Shared or edge rate limiting (such as Vercel Firewall or KV-backed limits) is required before any public launch.
 

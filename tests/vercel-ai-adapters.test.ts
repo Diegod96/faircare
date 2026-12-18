@@ -32,7 +32,7 @@ describe("defaultChatModelFactory provider adapter preloading", () => {
   ];
 
   it.each(providers)(
-    "preloads and constructs the $name model offline",
+    "constructs the $name model offline",
     async ({ spec, env, expectedModel, adapterClass }) => {
       for (const [name, value] of Object.entries(env)) vi.stubEnv(name, value);
       try {

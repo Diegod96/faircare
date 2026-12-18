@@ -23,7 +23,7 @@ export type AiFallbackLogPayload = {
 };
 
 const SAFE_CODE = /^[A-Za-z0-9_.-]{1,64}$/;
-const MAX_ERROR_NAME = 64;
+const SAFE_ERROR_NAME = /^[A-Za-z0-9$_.-]{1,64}$/;
 
 function errorFields(error: unknown): Pick<AiFallbackLogPayload, "error_name" | "status" | "code"> {
   if (error === undefined) return {};
@@ -34,7 +34,7 @@ function errorFields(error: unknown): Pick<AiFallbackLogPayload, "error_name" | 
   };
   const rawName = typeof e.name === "string" ? e.name.trim() : "";
   const fields: Pick<AiFallbackLogPayload, "error_name" | "status" | "code"> = {
-    error_name: rawName ? rawName.slice(0, MAX_ERROR_NAME) : "UnknownError",
+    error_name: SAFE_ERROR_NAME.test(rawName) ? rawName : "UnknownError",
   };
   if (typeof e.status === "number" && Number.isFinite(e.status)) fields.status = e.status;
   if (typeof e.code === "string" && SAFE_CODE.test(e.code)) fields.code = e.code;

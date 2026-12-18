@@ -785,6 +785,40 @@ describe("redacted AI fallback logging", () => {
     expect(raw).not.toContain("claim:invented");
   });
 
+  it("query interpret emits exactly one redacted warning on the zero-key shortcut", async () => {
+    const out = await interpret({ env: ANTHROPIC_ENV }, "patient-secret-knee-query");
+    expect(out).toMatchObject({
+      mode: "fallback_local",
+      interpreted_terms: null,
+      fallback_reason: "The AI helper wasn't available, so we searched your words directly.",
+    });
+    const { payload, raw } = singleWarning();
+    expect(payload).toEqual({
+      route: "/api/query/interpret",
+      provider: "anthropic",
+      model: "claude-haiku-5-5",
+      reason: "missing_api_key",
+    });
+    expect(raw).not.toContain("ANTHROPIC_API_KEY");
+    expect(raw).not.toContain("patient-secret-knee-query");
+  });
+
+  it("sanitizes unexpected error.name values to UnknownError", async () => {
+    const createChatModel = vi.fn<ChatModelFactory>(() => {
+      throw Object.assign(new Error("boom"), { name: "Error sk-ant-secret-999" });
+    });
+    const out = await interpret({ env: ANTHROPIC_ENV, createChatModel }, "anesthesia");
+    expect(out.mode).toBe("fallback_local");
+    const { payload, raw } = singleWarning();
+    expect(payload).toEqual({
+      route: "/api/query/interpret",
+      provider: "anthropic",
+      model: "claude-haiku-5-5",
+      error_name: "UnknownError",
+    });
+    expect(raw).not.toContain("sk-ant-secret-999");
+  });
+
   it("brief emits exactly one redacted warning on the zero-key shortcut", async () => {
     const out = await brief({ env: ANTHROPIC_ENV });
     expect(out).toMatchObject({ mode: "deterministic_fallback", attempts: 0 });
