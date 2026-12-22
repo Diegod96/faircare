@@ -14,6 +14,8 @@ import type { Snapshot } from "./manifest.js";
 export type CatalogQueryInput = z.input<typeof CatalogQuerySchema>;
 
 const FUZZY_MIN = 0.72;
+// A mean can only reach FUZZY_MIN if one of its words does. The margin absorbs rounding in the mean.
+const FUZZY_WORD_MIN = FUZZY_MIN - 0.01;
 
 /** Lowercased alphanumeric tokens of a SQL expression. */
 const tokens = (expr: string) =>
@@ -32,28 +34,36 @@ const SELECTABLE_PAYER = `
 
 // Ranking needs only the existence of an eligible rate per item, not every payer row.
 const PROCEDURE_INDEX_SQL = `
-SELECT c.code_type, c.billing_code, min(nullif(i.description, '')) AS description,
-  count(DISTINCT i.mrf_id)::INTEGER AS available_mrf_count
-FROM item_codes c JOIN items i USING (item_id)
-JOIN (SELECT DISTINCT item_id FROM rates r WHERE ${AVAILABLE_RATE}) USING (item_id)
-GROUP BY c.code_type, c.billing_code`;
+SELECT *, dense_rank() OVER (ORDER BY description)::INTEGER AS description_id
+FROM (
+  SELECT c.code_type, c.billing_code, min(nullif(i.description, '')) AS description,
+    count(DISTINCT i.mrf_id)::INTEGER AS available_mrf_count
+  FROM item_codes c JOIN items i USING (item_id)
+  JOIN (SELECT DISTINCT item_id FROM rates r WHERE ${AVAILABLE_RATE}) USING (item_id)
+  GROUP BY c.code_type, c.billing_code
+)`;
+
+// Inverted index: descriptions share few distinct words, so typo matching starts from the words.
+const WORD_INDEX_SQL = `
+SELECT word, list(description_id) AS description_ids
+FROM (
+  SELECT description_id, unnest(list_distinct(${tokens("description")})) AS word
+  FROM (SELECT DISTINCT description_id, description FROM catalog_procedures)
+)
+GROUP BY word`;
 
 // Rank with DuckDB core string functions, then collect drug billing options for the hits.
+// Fuzzy scores never exceed 0.8, so they are only computed when direct matches (0.85 and up)
+// cannot fill the limit, and only for descriptions containing a word close to a query word.
 // Keep signature mismatches (including legacy NULLs) in a separate list for opt-in relaxation.
 const PROCEDURES_SQL = `
 WITH enriched AS (
   SELECT p.*, m.consumer_label, m.category AS cms70_category, m.billing_code IS NOT NULL AS is_cms70
   FROM catalog_procedures p LEFT JOIN cms70 m USING (code_type, billing_code)
-  WHERE $code_type::VARCHAR IS NULL OR p.code_type = $code_type
+  WHERE ($code_type::VARCHAR IS NULL OR p.code_type = $code_type)
+    AND (NOT $cms70_only OR m.billing_code IS NOT NULL)
 ),
-fuzzy AS (
-  SELECT e.*, CASE WHEN $q::VARCHAR IS NOT NULL THEN greatest(
-    jaro_winkler_similarity($q, lower(e.billing_code)),
-    ${tokenSimilarity("e.consumer_label")},
-    ${tokenSimilarity("e.description")}) END AS fuzzy
-  FROM enriched e, (SELECT ${tokens("$q::VARCHAR")} AS qt)
-),
-scored AS (
+direct AS MATERIALIZED (
   SELECT *,
     CASE
       WHEN $q::VARCHAR IS NULL THEN 0.0
@@ -62,15 +72,41 @@ scored AS (
       WHEN ${like("consumer_label", "'%' || $like || '%'")} THEN 0.9
       WHEN ${like("billing_code", "'%' || $like || '%'")}
         OR ${like("description", "'%' || $like || '%'")} THEN 0.85
-      WHEN fuzzy >= ${FUZZY_MIN} THEN fuzzy * 0.8
-    END AS match_score
-  FROM fuzzy
+    END::DOUBLE AS direct_score
+  FROM enriched
+),
+unmatched AS MATERIALIZED (
+  SELECT * FROM direct
+  WHERE direct_score IS NULL AND (SELECT count(direct_score) FROM direct) < $limit
+),
+query_tokens AS (SELECT ${tokens("$q::VARCHAR")} AS qt),
+similar_descriptions AS (
+  SELECT description_id, ${tokenSimilarity("description")} AS similarity
+  FROM (
+    SELECT DISTINCT description_id, description
+    FROM unmatched SEMI JOIN (
+      SELECT unnest(description_ids) AS description_id
+      FROM catalog_words, query_tokens
+      WHERE list_max(list_transform(qt, lambda t: jaro_winkler_similarity(t, word))) >= ${FUZZY_WORD_MIN}
+    ) USING (description_id)
+  ), query_tokens
+),
+fuzzy AS (
+  SELECT u.*, greatest(
+    jaro_winkler_similarity($q, lower(u.billing_code)),
+    CASE WHEN u.consumer_label IS NOT NULL THEN ${tokenSimilarity("u.consumer_label")} END,
+    d.similarity) AS fuzzy
+  FROM unmatched u LEFT JOIN similar_descriptions d USING (description_id), query_tokens
+),
+scored AS (
+  SELECT *, direct_score AS match_score FROM direct WHERE direct_score IS NOT NULL
+  UNION ALL
+  SELECT * EXCLUDE (fuzzy), fuzzy * 0.8 AS match_score FROM fuzzy WHERE fuzzy >= ${FUZZY_MIN}
 ),
 selected AS (
   SELECT code_type, billing_code, consumer_label, description, is_cms70, cms70_category,
-    available_mrf_count, match_score::DOUBLE AS match_score
+    available_mrf_count, match_score
   FROM scored
-  WHERE match_score IS NOT NULL AND (NOT $cms70_only OR is_cms70)
   ORDER BY match_score DESC, is_cms70 DESC, available_mrf_count DESC, billing_code, code_type
   LIMIT $limit
 ),
@@ -139,10 +175,10 @@ ORDER BY rated_distinct_mrf_count DESC, rated_ccn_count DESC, q.measure_id, q.re
 async function buildCatalog(conn: DuckDBConnection, temporary: boolean) {
   const payers = await rows(conn, PAYERS_SQL);
   const measures = await rows(conn, MEASURES_SQL);
-  // Publish last, in one atomic statement, so a failed build can be retried.
-  await conn.run(
-    `CREATE ${temporary ? "TEMP " : ""}TABLE catalog_procedures AS ${PROCEDURE_INDEX_SQL}`,
-  );
+  // Replace leftovers so a build that failed partway can be retried.
+  const create = `CREATE OR REPLACE ${temporary ? "TEMP " : ""}TABLE`;
+  await conn.run(`${create} catalog_procedures AS ${PROCEDURE_INDEX_SQL}`);
+  await conn.run(`${create} catalog_words AS ${WORD_INDEX_SQL}`);
   return { payers, measures };
 }
 
