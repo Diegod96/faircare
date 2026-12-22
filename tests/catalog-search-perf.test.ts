@@ -24,6 +24,7 @@ const PROCEDURES: [string, string, string | null, number][] = [
   ["CPT", "90001", null, 1],
   ["CPT", "90002", "!!! --- ???", 1],
   ["CPT", "90003", "100% oxygen_mix", 1],
+  ["CPT", "90004", "d52d5f637 c4", 1],
   ["MS-DRG", "470", "Knee replacement", 2],
   ["NDC", "00002-0800-01", "Insulin glargine 10 ML", 2],
   ["HCPCS", "J0001", "Insulin injection 5 units", 1],
@@ -180,6 +181,11 @@ describe("catalog search ranking", () => {
     }
   });
 
+  it("includes a fuzzy score exactly at the cutoff", async () => {
+    const hit = (await search({ q: "d45d5 cf" })).find((p) => p.billing_code === "90004");
+    expect(hit?.match_score).toBe(0.576);
+  });
+
   it("adds fuzzy matches only after direct matches run out", async () => {
     const scores = async (limit: number) =>
       (await search({ q: "ct head", limit })).map((p) => p.match_score);
@@ -205,14 +211,22 @@ describe("catalog search ranking", () => {
     );
   });
 
-  it("matches a full scan for every query and filter", async () => {
-    const queries = [undefined, "   ", "70450", "704", "0", "ct head", "CT  head!!", "haed ct"];
-    queries.push("colonscopy", "colonoscopy biopsi", "insuln glargin", "knee replacment");
-    queries.push("vaginl delivry", "psychotherapy 45", "10 ml", "a", "zzzzqq", "4538o", "w/o dye");
-    const filters = [{}, { limit: 1 }, { limit: 3 }, { cms70_only: true }, { code_type: "CPT" }];
-    await withConnection(db, async (conn) => {
-      for (const q of queries) {
-        for (const filter of filters) {
+  it.each([{}, { limit: 1 }, { limit: 3 }, { cms70_only: true }, { code_type: "CPT" }])(
+    "matches a full scan for every query with %j",
+    async (filter) => {
+      const queries = [undefined, "   ", "70450", "704", "0", "ct head", "CT  head!!", "haed ct"];
+      queries.push("colonscopy", "colonoscopy biopsi", "insuln glargin", "knee replacment");
+      queries.push(
+        "vaginl delivry",
+        "psychotherapy 45",
+        "10 ml",
+        "a",
+        "zzzzqq",
+        "4538o",
+        "w/o dye",
+      );
+      await withConnection(db, async (conn) => {
+        for (const q of queries) {
           const query = { ...(q === undefined ? {} : { q }), ...filter };
           const actual = (await search(query)).map(({ code_type, billing_code, match_score }) => ({
             code_type,
@@ -221,9 +235,9 @@ describe("catalog search ranking", () => {
           }));
           expect(actual, JSON.stringify(query)).toEqual(await fullScan(conn, query));
         }
-      }
-    });
-  });
+      });
+    },
+  );
 
   it("rebuilds after the word index fails partway through a cold start", async () => {
     const fresh = await createDb();

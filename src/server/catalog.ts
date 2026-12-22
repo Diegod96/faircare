@@ -55,6 +55,7 @@ GROUP BY word`;
 // Rank with DuckDB core string functions, then collect drug billing options for the hits.
 // Fuzzy scores never exceed 0.8, so they are only computed when direct matches (0.85 and up)
 // cannot fill the limit, and only for descriptions containing a word close to a query word.
+// The few CMS-70 procedures are cheaper to score directly than to look up through the index.
 // Keep signature mismatches (including legacy NULLs) in a separate list for opt-in relaxation.
 const PROCEDURES_SQL = `
 WITH enriched AS (
@@ -84,11 +85,13 @@ similar_descriptions AS (
   SELECT description_id, ${tokenSimilarity("description")} AS similarity
   FROM (
     SELECT DISTINCT description_id, description
-    FROM unmatched SEMI JOIN (
-      SELECT unnest(description_ids) AS description_id
-      FROM catalog_words, query_tokens
-      WHERE list_max(list_transform(qt, lambda t: jaro_winkler_similarity(t, word))) >= ${FUZZY_WORD_MIN}
-    ) USING (description_id)
+    FROM unmatched
+    WHERE $cms70_only OR description_id IN (
+      SELECT unnest(description_ids)
+      FROM catalog_words, query_tokens, (SELECT count(*) AS n FROM unmatched)
+      WHERE CASE WHEN n > 0 AND NOT $cms70_only THEN
+        list_max(list_transform(qt, lambda t: jaro_winkler_similarity(t, word))) >= ${FUZZY_WORD_MIN} END
+    )
   ), query_tokens
 ),
 fuzzy AS (
