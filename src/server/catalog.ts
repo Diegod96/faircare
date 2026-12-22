@@ -16,6 +16,7 @@ export type CatalogQueryInput = z.input<typeof CatalogQuerySchema>;
 const FUZZY_MIN = 0.72;
 // A mean can only reach FUZZY_MIN if one of its words does. The margin absorbs rounding in the mean.
 const FUZZY_WORD_MIN = FUZZY_MIN - 0.01;
+const WORD_INDEX_MIN_PROCEDURES = 1_000;
 
 /** Lowercased alphanumeric tokens of a SQL expression. */
 const tokens = (expr: string) =>
@@ -55,7 +56,7 @@ GROUP BY word`;
 // Rank with DuckDB core string functions, then collect drug billing options for the hits.
 // Fuzzy scores never exceed 0.8, so they are only computed when direct matches (0.85 and up)
 // cannot fill the limit, and only for descriptions containing a word close to a query word.
-// The few CMS-70 procedures are cheaper to score directly than to look up through the index.
+// Narrow filters leave few procedures, which are cheaper to score directly than to look up.
 // Keep signature mismatches (including legacy NULLs) in a separate list for opt-in relaxation.
 const PROCEDURES_SQL = `
 WITH enriched AS (
@@ -81,15 +82,16 @@ unmatched AS MATERIALIZED (
   WHERE direct_score IS NULL AND (SELECT count(direct_score) FROM direct) < $limit
 ),
 query_tokens AS (SELECT ${tokens("$q::VARCHAR")} AS qt),
+word_index AS (SELECT count(*) > ${WORD_INDEX_MIN_PROCEDURES} AS worthwhile FROM unmatched),
 similar_descriptions AS (
   SELECT description_id, ${tokenSimilarity("description")} AS similarity
   FROM (
     SELECT DISTINCT description_id, description
-    FROM unmatched
-    WHERE $cms70_only OR description_id IN (
+    FROM unmatched, word_index
+    WHERE NOT worthwhile OR description_id IN (
       SELECT unnest(description_ids)
-      FROM catalog_words, query_tokens, (SELECT count(*) AS n FROM unmatched)
-      WHERE CASE WHEN n > 0 AND NOT $cms70_only THEN
+      FROM catalog_words, query_tokens, word_index
+      WHERE CASE WHEN worthwhile THEN
         list_max(list_transform(qt, lambda t: jaro_winkler_similarity(t, word))) >= ${FUZZY_WORD_MIN} END
     )
   ), query_tokens

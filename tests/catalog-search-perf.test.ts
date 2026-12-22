@@ -28,6 +28,13 @@ const PROCEDURES: [string, string, string | null, number][] = [
   ["MS-DRG", "470", "Knee replacement", 2],
   ["NDC", "00002-0800-01", "Insulin glargine 10 ML", 2],
   ["HCPCS", "J0001", "Insulin injection 5 units", 1],
+  // Unfiltered typo searches use the word index only above 1,000 procedures; narrow filters do not.
+  ...Array.from({ length: 1_100 }, (_, n): [string, string, string, number] => [
+    "HCPCS",
+    `X${String(n).padStart(4, "0")}`,
+    `Synthetic supply ${n % 50}`,
+    1,
+  ]),
 ];
 
 const service = (code_type: string, code: string, consumer_label: string) => ({
