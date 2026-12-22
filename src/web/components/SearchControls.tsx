@@ -8,12 +8,12 @@ import {
   useState,
 } from "react";
 import type { AmountBasis, BillingClass, Setting } from "../../shared/ingest-schemas.js";
-import {
-  type AiStatus,
-  type CatalogResult,
-  COMPARABILITY_POLICY_V1,
-  type QueryInterpretResponse,
-  type RelaxableField,
+import { COMPARABILITY_POLICY_V1 } from "../../shared/policy.js";
+import type {
+  AiStatus,
+  CatalogResult,
+  QueryInterpretResponse,
+  RelaxableField,
 } from "../../shared/schemas.js";
 import { friendlyError, interpretQueryApi, SNAPSHOT_UPDATED_MESSAGE } from "../api.js";
 import {

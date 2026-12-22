@@ -1,13 +1,13 @@
 import type { AmountBasis } from "./ingest-schemas.js";
-import {
-  type ApprovedScriptPrompt,
-  type BriefClaim,
-  type CompareQueryInput,
-  type ComparisonResult,
-  type HospitalResult,
-  type InsuranceMode,
-  COMPARABILITY_POLICY_V1 as POLICY,
-  type QualityMeasure,
+import { COMPARABILITY_POLICY_V1 as POLICY } from "./policy.js";
+import type {
+  ApprovedScriptPrompt,
+  BriefClaim,
+  CompareQueryInput,
+  ComparisonResult,
+  HospitalResult,
+  InsuranceMode,
+  QualityMeasure,
 } from "./schemas.js";
 
 const BASIS_LABEL: Record<AmountBasis, string> = {

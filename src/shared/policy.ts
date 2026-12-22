@@ -1,0 +1,51 @@
+// Imported at runtime by the browser app: keep this module free of dependencies (especially zod).
+
+export const AMOUNT_BASES = [
+  "negotiated_dollar",
+  "v3_allowed_median",
+  "v2_estimated_amount",
+  "discounted_cash",
+  "gross_charge",
+  "deidentified_min",
+  "deidentified_max",
+] as const;
+
+export const BILLING_CLASSES = ["facility", "professional", "both", "unknown"] as const;
+
+export const SETTINGS = ["inpatient", "outpatient", "both"] as const;
+
+export const COMPARABILITY_POLICY_V1 = {
+  version: "v1",
+  tier: "strict",
+  /** Every field must match exactly (NULL matches NULL) for a rate to enter the cohort. */
+  strict_match_fields: [
+    "code_type",
+    "billing_code",
+    "code_set_signature",
+    "setting",
+    "billing_class",
+    "amount_basis",
+    "methodology",
+    "modifiers",
+    "drug_unit",
+    "drug_type",
+    "payer_canonical",
+    "line_of_business",
+  ],
+  exclude_package_items_for_single_code: true,
+  exclude_low_volume_allowed_amounts: true,
+  exclude_sentinel_amounts: true,
+  sentinel_amount_usd: 999_999_999,
+  min_cohort_for_percentile: 2,
+  quality_overlap_note: "insufficient evidence to distinguish under this policy",
+  /** Strict fields a caller may explicitly relax under tier "relaxed"; each relaxation is badged. */
+  relaxable_fields: [
+    "setting",
+    "billing_class",
+    "methodology",
+    "modifiers",
+    "drug_unit",
+    "drug_type",
+    "code_set_signature",
+  ],
+} as const;
