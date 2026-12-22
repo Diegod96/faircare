@@ -1,9 +1,5 @@
-import {
-  type AmountBasis,
-  AmountBasisSchema,
-  BillingClassSchema,
-  SettingSchema,
-} from "../shared/ingest-schemas.js";
+import type { AmountBasis } from "../shared/ingest-schemas.js";
+import { AMOUNT_BASES, BILLING_CLASSES, SETTINGS } from "../shared/policy.js";
 import type { CatalogResult, QualityMeasure, RelaxableField } from "../shared/schemas.js";
 import type { CompareParams } from "./api.js";
 
@@ -324,9 +320,9 @@ function contextForProcedure(
   catalog: Pick<CatalogResult, "payers" | "measures">,
   prev: SearchParams | null,
 ): CompareContext | null {
-  const settings = asEnum(proc.available_settings, SettingSchema.options);
-  const classes = asEnum(proc.available_billing_classes, BillingClassSchema.options);
-  const bases = asEnum(proc.available_amount_bases, AmountBasisSchema.options);
+  const settings = asEnum(proc.available_settings, SETTINGS);
+  const classes = asEnum(proc.available_billing_classes, BILLING_CLASSES);
+  const bases = asEnum(proc.available_amount_bases, AMOUNT_BASES);
   const hasCommercialPayer = catalog.payers.some(
     (p) => isPlanPayer(p) && p.line_of_business === "commercial",
   );
@@ -430,7 +426,7 @@ export function syncParamsForPayer(
   payer: Payer,
   proc: Procedure | undefined,
 ): SearchParams {
-  const bases = asEnum(proc?.available_amount_bases ?? [], AmountBasisSchema.options);
+  const bases = asEnum(proc?.available_amount_bases ?? [], AMOUNT_BASES);
   let basis: AmountBasis = prev.amount_basis;
   if (payer.payer_canonical === "self_pay") basis = "discounted_cash";
   else if (payer.payer_canonical === "hospital_standard") {

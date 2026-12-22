@@ -1,6 +1,6 @@
 import { type ReactNode, useCallback, useState } from "react";
+import { COMPARABILITY_POLICY_V1 } from "../../shared/policy.js";
 import type { ComparisonResult, HospitalResult, QualityMeasure } from "../../shared/schemas.js";
-import { COMPARABILITY_POLICY_V1 } from "../../shared/schemas.js";
 import { formatDirection, formatQualityScore, formatUsd, formatUsdCompact } from "../format.js";
 
 export const hospitalKey = (h: Pick<HospitalResult, "mrf_id" | "ccn">) => `${h.mrf_id}:${h.ccn}`;

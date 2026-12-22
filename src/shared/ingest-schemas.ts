@@ -1,23 +1,16 @@
 import { z } from "zod";
+import { AMOUNT_BASES, BILLING_CLASSES, SETTINGS } from "./policy.js";
 import type { Manifest } from "./schemas.js";
 
 export const NORMALIZER_VERSION = "2.1.0";
 
-export const AmountBasisSchema = z.enum([
-  "negotiated_dollar",
-  "v3_allowed_median",
-  "v2_estimated_amount",
-  "discounted_cash",
-  "gross_charge",
-  "deidentified_min",
-  "deidentified_max",
-]);
+export const AmountBasisSchema = z.enum(AMOUNT_BASES);
 export type AmountBasis = z.infer<typeof AmountBasisSchema>;
 
-export const BillingClassSchema = z.enum(["facility", "professional", "both", "unknown"]);
+export const BillingClassSchema = z.enum(BILLING_CLASSES);
 export type BillingClass = z.infer<typeof BillingClassSchema>;
 
-export const SettingSchema = z.enum(["inpatient", "outpatient", "both"]);
+export const SettingSchema = z.enum(SETTINGS);
 export type Setting = z.infer<typeof SettingSchema>;
 
 export const MethodologySchema = z.enum([
