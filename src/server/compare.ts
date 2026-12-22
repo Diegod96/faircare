@@ -72,16 +72,19 @@ export async function createSnapshotViews(conn: DuckDBConnection, snapshot: Snap
 // First failing rule wins, so each excluded row carries exactly one reason. NULL never equals a
 // value but does match NULL (IS DISTINCT FROM); low_volume NULL (negotiated_dollar rows) is kept.
 // Sentinel, missing-amount, low-volume and package rules are never relaxable.
-// Materialized once per connection so prices, exclusions and badges share a single rates scan.
-const candidatesSql = (gateFields: readonly string[]) => `
+// Materialized once per connection so prices, exclusions and badges share a single rates scan; only
+// the relaxed dimensions badges need are kept, since one code can match millions of rows.
+const candidatesSql = (relaxedDims: readonly string[]) => `
 CREATE TEMP TABLE candidates AS
-  SELECT r.rate_id, i.mrf_id, r.amount_usd, ${POLICY.relaxable_fields.join(", ")},
+  SELECT r.rate_id, i.mrf_id, r.amount_usd,${relaxedDims.map((d) => ` ${d},`).join("")}
     CASE
       WHEN r.sentinel_excluded OR r.amount_usd = ${POLICY.sentinel_amount_usd} THEN 'sentinel_amount'
       WHEN r.amount_usd IS NULL THEN 'missing_amount'
       WHEN r.low_volume THEN 'low_volume_allowed_amount'
       WHEN i.is_package THEN 'package_item'
-      ${gateFields.map((f) => `WHEN ${f} IS DISTINCT FROM $${f} THEN '${f}_mismatch'`).join("\n      ")}
+      ${GATE_FIELDS.filter((f) => !relaxedDims.includes(f))
+        .map((f) => `WHEN ${f} IS DISTINCT FROM $${f} THEN '${f}_mismatch'`)
+        .join("\n      ")}
     END AS reason
   FROM rates r JOIN items i USING (item_id) JOIN item_codes c USING (item_id)
   WHERE c.code_type = $code_type AND c.billing_code = $billing_code`;
@@ -190,7 +193,6 @@ export async function runComparison(
 ): Promise<ComparisonResult> {
   const query = CompareQuerySchema.parse(queryInput);
   const relaxedDims = query.tier === "relaxed" ? [...new Set(query.relaxed_dimensions)] : [];
-  const relaxed = new Set<string>(relaxedDims);
   const params = {
     code_type: query.code_type,
     billing_code: query.billing_code,
@@ -208,7 +210,7 @@ export async function runComparison(
 
   const [prices, excluded, badges, quality, aidInputs] = await withConnection(db, async (conn) => {
     await createSnapshotViews(conn, snapshot);
-    await rows(conn, candidatesSql(GATE_FIELDS.filter((f) => !relaxed.has(f))), params);
+    await rows(conn, candidatesSql(relaxedDims), params);
     return [
       await rows<PriceRow>(conn, PRICES_SQL),
       await rows<ComparisonResult["excluded_rows"][number]>(conn, EXCLUDED_SQL),

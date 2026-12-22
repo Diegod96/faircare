@@ -111,7 +111,10 @@ describe("comparison results", () => {
     ["relaxed", RELAXED],
   ])("joins rates to codes once for a %s comparison", async (_, query) => {
     const sql = await readSql(() => compare(query));
-    expect(sql.filter((s) => s.includes("FROM rates"))).toHaveLength(1);
+    const joins = sql.filter((s) => /\brates\b/.test(s) && !s.startsWith("DESCRIBE"));
+    expect(joins).toHaveLength(1);
+    expect(joins[0]).toContain("CREATE TEMP TABLE candidates");
+    expect(joins[0]?.match(/\brates\b/g)).toHaveLength(1);
   });
 });
 
@@ -166,11 +169,18 @@ describe("snapshot view cache", () => {
     }
   });
 
-  it("retries after a failed inspection", async () => {
+  it("rejects every concurrent caller of a failed inspection, then retries", async () => {
     const fresh = load();
     const failure = new Error("parquet unavailable");
     vi.spyOn(DuckDBConnection.prototype, "runAndReadAll").mockRejectedValueOnce(failure);
-    await expect(createViews(fresh)).rejects.toBe(failure);
+    const rejected = { status: "rejected", reason: failure };
+    // Both connections are open first, so the second caller joins the first one's inspection.
+    await withConnection(db, (a) =>
+      withConnection(db, async (b) => {
+        const calls = [createSnapshotViews(a, fresh), createSnapshotViews(b, fresh)];
+        expect(await Promise.allSettled(calls)).toEqual([rejected, rejected]);
+      }),
+    );
     vi.restoreAllMocks();
     expect(describes(await readSql(() => createViews(fresh)))).toBe(TABLE_COUNT);
     expect(describes(await readSql(() => createViews(fresh)))).toBe(0);
