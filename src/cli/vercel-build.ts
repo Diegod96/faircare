@@ -46,24 +46,32 @@ async function downloadArchive(
     !response.body ||
     Number(response.headers.get("content-length")) > MAX_ARCHIVE_BYTES
   ) {
-    await response.body?.cancel();
+    // A body that already failed rejects here too; keep the download error.
+    await response.body?.cancel().catch(() => {});
     throw new Error("Failed to download snapshot");
   }
   const hash = createHash("sha256");
   let size = 0;
-  await pipeline(
-    response.body,
-    async function* (chunks) {
-      for await (const chunk of chunks) {
-        size += chunk.byteLength;
-        if (size > MAX_ARCHIVE_BYTES) throw new Error("Snapshot download too large");
-        hash.update(chunk);
-        yield chunk;
-      }
-    },
-    createWriteStream(file, { flags: "wx", mode: 0o600 }),
-    { signal },
-  );
+  const output = createWriteStream(file, { flags: "wx", mode: 0o600 });
+  const closed = new Promise<void>((resolve) => output.once("close", () => resolve()));
+  try {
+    await pipeline(
+      response.body,
+      async function* (chunks) {
+        for await (const chunk of chunks) {
+          size += chunk.byteLength;
+          if (size > MAX_ARCHIVE_BYTES) throw new Error("Snapshot download too large");
+          hash.update(chunk);
+          yield chunk;
+        }
+      },
+      output,
+      { signal },
+    );
+  } finally {
+    // pipeline can reject while the file is still opening; the caller deletes its directory next.
+    await closed;
+  }
   if (hash.digest("hex") !== sha256) throw new Error("Snapshot digest mismatch");
 }
 
@@ -107,9 +115,15 @@ export async function stageSnapshot(root: string, env: NodeJS.ProcessEnv, reques
       db.closeSync();
     }
     renameSync(staging, output);
-  } finally {
-    rmSync(scratch, { recursive: true, force: true });
+  } catch (error) {
+    try {
+      rmSync(scratch, { recursive: true, force: true });
+    } catch {
+      // The build error matters more than leftover scratch.
+    }
+    throw error;
   }
+  rmSync(scratch, { recursive: true, force: true });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

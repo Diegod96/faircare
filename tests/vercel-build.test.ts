@@ -1,5 +1,6 @@
-import { createHash } from "node:crypto";
+import { createHash, pbkdf2 } from "node:crypto";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -11,6 +12,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { promisify } from "node:util";
 import { create } from "tar";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { packArchive } from "../src/cli/vercel-archive.js";
@@ -138,6 +140,58 @@ it("fails closed on HTTP, redirects, oversize, interrupted or mismatched downloa
     );
     expect(readdirSync(join(root, "dist"))).toEqual([]);
   }
+});
+
+const interruptedAfter = (chunks: number, onError = () => {}) =>
+  new Response(
+    new ReadableStream({
+      pull(c) {
+        if (chunks-- > 0) return c.enqueue(new Uint8Array(1024));
+        onError();
+        c.error(new Error("interrupted"));
+      },
+    }),
+  );
+
+it("waits for the archive file to close before cleaning up an interrupted download", async () => {
+  // Occupy libuv's worker threads so the archive open/write/close lags behind the rejection.
+  const hash = promisify(pbkdf2);
+  for (let i = 0; i < 60; i++) {
+    const busy = Array.from({ length: 6 }, () => hash("x", "y", 2_000, 32, "sha256"));
+    await expect(
+      stageSnapshot(root, buildEnv, async () => interruptedAfter(i % 3)),
+    ).rejects.toThrow(/^interrupted$/);
+    // Drain the workers: a late open would recreate or orphan files after cleanup.
+    await Promise.all(busy);
+    expect(readdirSync(join(root, "dist"))).toEqual([]);
+  }
+});
+
+it.skipIf(process.getuid?.() === 0)(
+  "keeps the download error when cleanup also fails",
+  async () => {
+    const dist = join(root, "dist");
+    try {
+      const response = interruptedAfter(1, () => chmodSync(dist, 0o500));
+      await expect(stageSnapshot(root, buildEnv, async () => response)).rejects.toThrow(
+        /^interrupted$/,
+      );
+    } finally {
+      chmodSync(dist, 0o700);
+    }
+  },
+);
+
+it("reports a failed download even when its body cannot be cancelled", async () => {
+  const body = new ReadableStream({
+    cancel() {
+      throw new Error("cancel failed");
+    },
+  });
+  await expect(
+    stageSnapshot(root, buildEnv, async () => new Response(body, { status: 500 })),
+  ).rejects.toThrow("Failed to download snapshot");
+  expect(readdirSync(join(root, "dist"))).toEqual([]);
 });
 
 it("consumes only the pinned archive, prefers a rotating file, and verifies receipt and manifest", async () => {
