@@ -29,11 +29,10 @@ const GATE_FIELDS = POLICY.strict_match_fields.filter(
   (f) => f !== "code_type" && f !== "billing_code",
 );
 
-/**
- * One temp view per snapshot table. Columns from the canonical Phase 2 schema that an older
- * Parquet file lacks are backfilled as typed NULLs, so every query sees the same shape.
- */
-export async function createSnapshotViews(conn: DuckDBConnection, snapshot: Snapshot) {
+const viewStatements = new WeakMap<Snapshot, Promise<readonly string[]>>();
+
+async function describeSnapshotViews(conn: DuckDBConnection, snapshot: Snapshot) {
+  const statements: string[] = [];
   for (const [table, file] of Object.entries(snapshot.files) as [
     keyof Snapshot["files"],
     string,
@@ -48,15 +47,34 @@ export async function createSnapshotViews(conn: DuckDBConnection, snapshot: Snap
       .filter(([col]) => !present.has(col))
       .map(([col, type]) => `, NULL::${type} AS ${col}`)
       .join("");
-    await conn.run(`CREATE OR REPLACE TEMP VIEW ${table} AS SELECT *${missing} FROM ${src}`);
+    statements.push(`CREATE OR REPLACE TEMP VIEW ${table} AS SELECT *${missing} FROM ${src}`);
   }
+  return statements;
+}
+
+/**
+ * One temp view per snapshot table. Columns from the canonical Phase 2 schema that an older
+ * Parquet file lacks are backfilled as typed NULLs, so every query sees the same shape.
+ * Snapshot files are immutable, so their columns are inspected once per Snapshot object.
+ */
+export async function createSnapshotViews(conn: DuckDBConnection, snapshot: Snapshot) {
+  let statements = viewStatements.get(snapshot);
+  if (!statements) {
+    statements = describeSnapshotViews(conn, snapshot).catch((error) => {
+      viewStatements.delete(snapshot);
+      throw error;
+    });
+    viewStatements.set(snapshot, statements);
+  }
+  for (const statement of await statements) await conn.run(statement);
 }
 
 // First failing rule wins, so each excluded row carries exactly one reason. NULL never equals a
 // value but does match NULL (IS DISTINCT FROM); low_volume NULL (negotiated_dollar rows) is kept.
 // Sentinel, missing-amount, low-volume and package rules are never relaxable.
+// Materialized once per connection so prices, exclusions and badges share a single rates scan.
 const candidatesSql = (gateFields: readonly string[]) => `
-WITH candidates AS (
+CREATE TEMP TABLE candidates AS
   SELECT r.rate_id, i.mrf_id, r.amount_usd, ${POLICY.relaxable_fields.join(", ")},
     CASE
       WHEN r.sentinel_excluded OR r.amount_usd = ${POLICY.sentinel_amount_usd} THEN 'sentinel_amount'
@@ -66,13 +84,12 @@ WITH candidates AS (
       ${gateFields.map((f) => `WHEN ${f} IS DISTINCT FROM $${f} THEN '${f}_mismatch'`).join("\n      ")}
     END AS reason
   FROM rates r JOIN items i USING (item_id) JOIN item_codes c USING (item_id)
-  WHERE c.code_type = $code_type AND c.billing_code = $billing_code
-)`;
+  WHERE c.code_type = $code_type AND c.billing_code = $billing_code`;
 
 // Aggregate per distinct eligible MRF in exact DECIMAL(18,3) (preserving half-cent medians so exact
 // ties never split on IEEE-754 rounding) and rank BEFORE fanning out to CCNs.
-const pricesSql = (candidates: string) => `${candidates},
-per_mrf AS (
+const PRICES_SQL = `
+WITH per_mrf AS (
   SELECT mrf_id,
     ((quantile_disc(amount_usd, 0.5 ORDER BY amount_usd ASC)::DECIMAL(18,3)
       + quantile_disc(amount_usd, 0.5 ORDER BY amount_usd DESC)::DECIMAL(18,3)) / 2)::DECIMAL(18,3) AS mrf_median_usd,
@@ -108,17 +125,17 @@ SELECT ranked.mrf_id,
 FROM ranked LEFT JOIN ccns USING (mrf_id) LEFT JOIN hospitals h USING (ccn)
 ORDER BY ranked.mrf_median_usd, ccns.ccn`;
 
-const excludedSql = (candidates: string) => `${candidates}
+const EXCLUDED_SQL = `
 SELECT rate_id, mrf_id, amount_usd::DOUBLE AS amount_usd, reason FROM candidates WHERE reason IS NOT NULL ORDER BY rate_id`;
 
 // Every distinct value an eligible row carries for a relaxed dimension that differs from the request.
-const badgesSql = (candidates: string, dims: readonly string[]) => `${candidates}
-${dims
-  .map(
-    (d) =>
-      `SELECT DISTINCT mrf_id, '${d}' AS dim, ${d}::VARCHAR AS value FROM candidates WHERE reason IS NULL AND ${d} IS DISTINCT FROM $${d}`,
-  )
-  .join("\nUNION ALL\n")}`;
+const badgesSql = (dims: readonly string[]) =>
+  dims
+    .map(
+      (d) =>
+        `SELECT DISTINCT mrf_id, '${d}' AS dim, ${d}::VARCHAR AS value FROM candidates WHERE reason IS NULL AND ${d} IS DISTINCT FROM $${d}`,
+    )
+    .join("\nUNION ALL\n");
 
 type PriceRow = {
   mrf_id: string;
@@ -174,7 +191,6 @@ export async function runComparison(
   const query = CompareQuerySchema.parse(queryInput);
   const relaxedDims = query.tier === "relaxed" ? [...new Set(query.relaxed_dimensions)] : [];
   const relaxed = new Set<string>(relaxedDims);
-  const candidates = candidatesSql(GATE_FIELDS.filter((f) => !relaxed.has(f)));
   const params = {
     code_type: query.code_type,
     billing_code: query.billing_code,
@@ -192,13 +208,14 @@ export async function runComparison(
 
   const [prices, excluded, badges, quality, aidInputs] = await withConnection(db, async (conn) => {
     await createSnapshotViews(conn, snapshot);
+    await rows(conn, candidatesSql(GATE_FIELDS.filter((f) => !relaxed.has(f))), params);
     return [
-      await rows<PriceRow>(conn, pricesSql(candidates), params),
-      await rows<ComparisonResult["excluded_rows"][number]>(conn, excludedSql(candidates), params),
+      await rows<PriceRow>(conn, PRICES_SQL),
+      await rows<ComparisonResult["excluded_rows"][number]>(conn, EXCLUDED_SQL),
       relaxedDims.length
         ? await rows<{ mrf_id: string; dim: string; value: string | null }>(
             conn,
-            badgesSql(candidates, relaxedDims),
+            badgesSql(relaxedDims),
             params,
           )
         : [],
