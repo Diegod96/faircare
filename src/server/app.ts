@@ -22,6 +22,7 @@ import { runComparison } from "./compare.js";
 import { requireSnapshot, type Snapshot, SnapshotExpiredError } from "./manifest.js";
 import { runProvenanceQuery } from "./provenance.js";
 import { interpretQuery } from "./query-interpret.js";
+import { clientKey, createRateLimiter, readRateLimitConfig } from "./rate-limit.js";
 
 type FinancialAidConfig = z.infer<typeof FinancialAidConfigSchema>;
 type PolicyConfig = { financialAid: FinancialAidConfig; hospitals?: HospitalsConfig };
@@ -121,6 +122,17 @@ export function createApp(
 ) {
   const app = new Hono();
   const ai = { ...opts.ai, env: opts.ai?.env ?? process.env };
+  const rateLimits = readRateLimitConfig(ai.env);
+  const aiLimiter = createRateLimiter(rateLimits);
+
+  /** Counts one AI request, or answers 429 when the caller or the whole process is over its limit. */
+  function limitAi(c: Context) {
+    if (!getAiStatus(ai.env).enabled) return null;
+    const wait = aiLimiter.check(clientKey(c, rateLimits.trustProxyHops));
+    if (wait === null) return null;
+    c.header("Retry-After", String(wait));
+    return c.json({ error: "Too many AI requests. Please try again in a minute." }, 429);
+  }
 
   function readPolicyConfig(): PolicyConfig {
     try {
@@ -223,6 +235,8 @@ export function createApp(
     if (bodyError) return bodyError;
     const { data, error } = validate(c, QueryInterpretRequestSchema, body, "request body");
     if (error) return error;
+    const limited = limitAi(c);
+    if (limited) return limited;
     return withSnapshot(c, data.snapshot_id, (snapshot) =>
       interpretQuery({ ...ai, db: opts.db, snapshot, query: data.query, cms70: opts.cms70 }),
     );
@@ -233,6 +247,8 @@ export function createApp(
     if (bodyError) return bodyError;
     const { data, error } = validate(c, BriefRequestSchema, body, "request body");
     if (error) return error;
+    const limited = limitAi(c);
+    if (limited) return limited;
     return withPolicySnapshot(
       c,
       data.snapshot_id,
