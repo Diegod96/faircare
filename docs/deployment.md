@@ -62,7 +62,7 @@ Pass configuration at startup with `--env NAME=value` or a private `--env-file` 
 
 ### DuckDB limits
 
-Without these limits, DuckDB sizes itself to the machine: most of its memory, every core, and up to 90% of free disk for spill files. Set all three in a small container. Sizes are whole numbers with a unit of MB, GB or TB (`1536MB`, not `1.5GB`). A blank variable counts as unset. A bad value stops startup with an error that names the variable. The limits also apply to the ingest and refresh commands. Vercel uses its own fixed limits and ignores these variables.
+Without these limits, DuckDB sizes itself to the machine: most of its memory, every core, and up to 90% of free disk for spill files. Set all three in a small container. Sizes are whole numbers with a unit of MB, GB or TB (`1536MB`, not `1.5GB`). A blank variable counts as unset. A bad value stops startup with an error that names the variable. The limits also apply to the ingest and refresh commands, with one exception: the price step always sets its own 2 GB memory limit and four threads, so only `FAIRCARE_DUCKDB_MAX_TEMP_SIZE` affects that step. Vercel uses its own fixed limits and ignores these variables.
 
 The memory limit covers DuckDB only. Node.js needs memory on top of it, so set the limit well below the container's own memory limit. A limit that is too small for the snapshot makes queries fail with an out-of-memory error.
 
@@ -79,7 +79,7 @@ curl --fail --silent --show-error http://127.0.0.1:8787/api/health
 
 Expect `healthy`, `ok: true`, `ai.enabled: false`, and the expected `snapshot_id`. Confirm `is_synthetic_demo: true` for the demo or `false` for the real snapshot. If startup fails, use `docker logs faircare` to check the manifest path, file permissions, and Parquet files.
 
-The smoke script launches a disposable container with outbound networking disabled, waits for Docker health, checks the non-root user, loads the built HTML and JavaScript, and queries the catalog through DuckDB. It leaves an existing `faircare` service running. The Container smoke workflow builds the image and runs the bundled synthetic demo check on pull requests and pushes targeting `develop` or `main`.
+The smoke script launches a disposable container with outbound networking disabled, waits for Docker health, checks the non-root user, loads the built HTML and JavaScript, and queries the catalog through DuckDB. It leaves an existing `faircare` service running. The Container smoke workflow builds the server and refresh images and checks both, using the bundled synthetic demo for the server, on pull requests and pushes targeting `develop` or `main`.
 
 ```sh
 sh scripts/container-smoke.sh "$image"
@@ -93,4 +93,4 @@ The second invocation uses the host's Node.js 22+ to validate the real snapshot'
 
 Record the working image tag or image ID, snapshot directory and ID, and the runtime configuration reference before replacing the service. To roll back, stop and remove the replacement, repeat the appropriate `docker run` command with the previous image and snapshot directory or demo defaults, and repeat the health and catalog checks. Replacing a single container this way causes a brief interruption.
 
-The container serves HTTP. For external access, use a TLS-terminating reverse proxy and apply the access controls appropriate to the audience. The Docker health probe checks that the server is responding after startup validation without running a DuckDB query on each poll. Use the catalog smoke check to verify the end-to-end catalog query. Allow memory and local disk for DuckDB queries, which can spill under `/app/.tmp`, and size against the snapshot and query load. Run ingestion and PDF processing on the host as separate jobs. Browser map tiles require client access to OpenFreeMap, and the app has a map fallback when tiles are unavailable.
+The container serves HTTP. For external access, use a TLS-terminating reverse proxy and apply the access controls appropriate to the audience. The Docker health probe checks that the server is responding after startup validation without running a DuckDB query on each poll. Use the catalog smoke check to verify the end-to-end catalog query. Allow memory and local disk for DuckDB queries, which can spill under `/app/.tmp`, and size against the snapshot and query load. Run data refreshes as a separate job, on the host or in the [refresh container](refresh.md). Run PDF processing (OCR) on the host. Browser map tiles require client access to OpenFreeMap, and the app has a map fallback when tiles are unavailable.
