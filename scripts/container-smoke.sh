@@ -3,6 +3,7 @@ set -eu
 
 usage() {
   echo "Usage: sh scripts/container-smoke.sh IMAGE [REAL_SNAPSHOT_DIR]" >&2
+  echo "       sh scripts/container-smoke.sh --refresh IMAGE" >&2
   exit 2
 }
 
@@ -32,6 +33,75 @@ try {
 }
 JS
 }
+
+# Checks the refresh image without downloading anything.
+smoke_refresh() {
+  image=$1
+  data_dir=$(cd "$(mktemp -d "${TMPDIR:-/tmp}/faircare-refresh.XXXXXX")" && pwd -P)
+  container=
+  cleanup() {
+    [ -z "$container" ] || docker rm -f "$container" >/dev/null
+    rm -rf "$data_dir"
+  }
+  trap cleanup EXIT
+  trap 'exit 1' HUP INT TERM
+  # The container's UID 1000 can differ from the user running this script.
+  chmod 777 "$data_dir"
+  set -- --network none --mount "type=bind,source=$data_dir,target=/app/data/raw/phl"
+
+  expect_exit() {
+    expected=$1
+    shift
+    actual=0
+    docker run --rm "$@" || actual=$?
+    if [ "$actual" -ne "$expected" ]; then
+      echo "Expected exit $expected, got $actual" >&2
+      exit 1
+    fi
+  }
+
+  user=$(docker run --rm --network none --entrypoint id "$image" -u)
+  if [ "$user" != 1000 ]; then
+    echo "Expected the refresh to run as UID 1000, got $user" >&2
+    exit 1
+  fi
+  expect_exit 0 "$@" -- "$image" --help
+  expect_exit 0 "$@" -- "$image" --status
+  # A missing config fails after the lock is taken, so this also proves the mount is writable.
+  expect_exit 1 "$@" -- "$image" --config missing.json
+  if [ -e "$data_dir/.ingest-lock" ]; then
+    echo "A failed refresh must release the writer lock" >&2
+    exit 1
+  fi
+
+  # Reading the config from an open stdin holds a refresh in place with the lock taken.
+  container=$(docker run --detach --interactive "$@" -- "$image" --config /dev/stdin)
+  attempt=0
+  until [ -s "$data_dir/.ingest-lock" ]; do
+    attempt=$((attempt + 1))
+    if [ "$attempt" -ge 40 ]; then
+      docker logs "$container" >&2
+      exit 1
+    fi
+    sleep 1
+  done
+  expect_exit 2 "$@" -- "$image"
+  docker stop -t 20 "$container" >/dev/null
+  stopped=$(docker inspect --format '{{.State.ExitCode}}' "$container")
+  if [ "$stopped" != 143 ]; then
+    echo "Expected SIGTERM to end the refresh with exit 143, got $stopped" >&2
+    exit 1
+  fi
+  echo "FairCare refresh smoke passed (UID 1000, exits 0, 1 and 2, SIGTERM)"
+}
+
+if [ "$#" -eq 2 ] && [ "$1" = --refresh ]; then
+  case "$2" in
+    ''|-*|*[[:space:]]*) usage ;;
+  esac
+  smoke_refresh "$2"
+  exit
+fi
 
 if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
   usage
@@ -87,11 +157,15 @@ done
 
 docker exec -i "$container" node --input-type=module - "$expected_synthetic" <<'JS'
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 
 const expectedSynthetic = process.argv[2] === "true";
 const manifest = JSON.parse(await readFile(`${process.env.FAIRCARE_DATA_DIR}/manifest.json`, "utf8"));
 assert.notEqual(process.getuid(), 0, "FairCare must run as a non-root user");
+for (const path of ["src", "node_modules/tsx", "config/payer-aliases.json"]) {
+  assert.ok(!existsSync(path), `${path} belongs in the refresh image only`);
+}
 
 const base = `http://127.0.0.1:${process.env.PORT}`;
 async function get(path, timeoutMs = 10_000) {

@@ -3,6 +3,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -12,7 +13,7 @@ import {
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { Manifest } from "../src/shared/schemas.js";
 import { TABLES } from "./fixtures/worked-comparison/build-fixture.js";
 
@@ -27,10 +28,27 @@ beforeEach(() => {
     join(dir, "docker"),
     `#!/bin/sh
 printf '%s\n' "$@" >> "$FAIRCARE_TEST_DOCKER_CALLS"
+args=$*
+case "$args" in
+  *"--entrypoint id"*) echo 1000; exit ;;
+  *"--config missing.json") exit 1 ;;
+  *target=/app/data/raw/phl*)
+    data=\${args#*source=}
+    lock=\${data%%,*}/.ingest-lock
+    case "$args" in
+      *" --help" | *" --status") exit ;;
+      *--detach*) echo 7 > "$lock" ;;
+      *) [ ! -e "$lock" ] || exit 2 ;;
+    esac ;;
+esac
 case "$1" in
   run) echo fake-container ;;
   inspect)
-    case "$3" in *.Mounts*) echo false ;; *) echo healthy ;; esac ;;
+    case "$3" in
+      *.Mounts*) echo false ;;
+      *.ExitCode*) echo "$FAIRCARE_TEST_STOP_CODE" ;;
+      *) echo healthy ;;
+    esac ;;
   exec) cat >/dev/null ;;
 esac
 `,
@@ -48,6 +66,7 @@ function runSmoke(...args: string[]) {
       ...process.env,
       PATH: [dir, process.env.PATH].join(delimiter),
       FAIRCARE_TEST_DOCKER_CALLS: dockerCalls,
+      TMPDIR: dir,
     },
   });
 }
@@ -80,9 +99,17 @@ function expectNoDocker(args: string[], error: string) {
   expect(existsSync(dockerCalls)).toBe(false);
 }
 
-it.each([[], [""], ["--help"], ["faircare:test", ""], ["faircare:test", "  "]])(
-  "rejects missing, blank, or option-like arguments before invoking Docker (%j)",
-  (...args) => expectNoDocker(args, "Usage:"),
+it.each([
+  [],
+  [""],
+  ["--help"],
+  ["faircare:test", ""],
+  ["faircare:test", "  "],
+  ["--refresh"],
+  ["--refresh", ""],
+  ["--refresh", "--help"],
+])("rejects missing, blank, or option-like arguments before invoking Docker (%j)", (...args) =>
+  expectNoDocker(args, "Usage:"),
 );
 
 it("rejects missing paths, regular files, and unrelated directories before invoking Docker", () => {
@@ -150,4 +177,20 @@ it("mounts a validated relative snapshot directory as a single read-only argumen
     "--",
     "faircare:test",
   ]);
+});
+
+it.each([
+  { code: "143", status: 0, output: "refresh smoke passed" },
+  { code: "137", status: 1, output: "exit 143, got 137" },
+])("checks that SIGTERM ends the refresh image (exit $code)", ({ code, status, output }) => {
+  vi.stubEnv("FAIRCARE_TEST_STOP_CODE", code);
+  const result = runSmoke("--refresh", "faircare:test");
+  vi.unstubAllEnvs();
+  expect(result.stdout + result.stderr).toContain(output);
+  expect(result.status).toBe(status);
+  const calls = readFileSync(dockerCalls, "utf8");
+  expect(calls).toContain("stop\n-t\n20\nfake-container");
+  expect(calls).toContain("rm\n-f\nfake-container");
+  // Only the fake Docker files remain, so the script removed its data directory.
+  expect(readdirSync(dir).sort()).toEqual(["docker", "docker-calls"]);
 });

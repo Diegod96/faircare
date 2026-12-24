@@ -21,3 +21,5 @@ jobs:
       - uses: actions/checkout@v4
       - run: docker build --tag faircare:ci .
       - run: sh scripts/container-smoke.sh faircare:ci
+      - run: docker build --target refresh --tag faircare:ci-refresh .
+      - run: sh scripts/container-smoke.sh --refresh faircare:ci-refresh

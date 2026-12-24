@@ -10,6 +10,39 @@ The runner uses strict price ingest for the full configured hospital list and ev
 
 A configured hospital's policy lookup is required when the API exposes a link in the active snapshot, the hospital has a reviewed entry in the current configuration, or its CCN is protected by the verification baseline. A required lookup failure, missing result for a configured hospital, PECOS dataset failure, CMS-70 gate failure or coverage loss prevents activation. A failed lookup for an optional policy adds a warning with the hospital CCN to the refresh report. The price refresh can still activate after the other checks pass.
 
+## Run in a container
+
+The default FairCare image holds the server only. Build the separate `refresh` target to run this job. It contains the source, `tsx`, the committed `config/` files and the payer aliases. Rebuild it after changing any of them.
+
+```sh
+docker build --target refresh --tag faircare:refresh .
+```
+
+The container runs as `node` (UID/GID `1000:1000`) and works in `/app`, so mount the live data directory at the default path, `/app/data/raw/phl`. UID 1000 needs to read and write everything in it, including the hidden `.refresh-stage` directory. On a Linux host, set the owner once.
+
+```sh
+data_dir=/absolute/path/to/phl
+mkdir -p "$data_dir"
+sudo chown -R 1000:1000 "$data_dir"
+docker run --rm --mount "type=bind,source=$data_dir,target=/app/data/raw/phl" faircare:refresh
+```
+
+Docker creates an empty named volume at this path as root. Change its owner before the first refresh:
+
+```sh
+docker run --rm --user 0 --entrypoint chown \
+  --mount type=volume,source=faircare-data,target=/app/data/raw/phl \
+  faircare:refresh node:node /app/data/raw/phl
+```
+
+Arguments after the image name go to the command, for example `faircare:refresh --status`. Exit codes match the host command: `0` activated, `1` failed, `2` locked. Without a mount the refresh fails with a permission error before it downloads anything.
+
+Plan for at least 10 GB free on the data disk. The December 2026 run for 26 hospitals produced snapshots of about 500 MB each and a 470 MB MRF cache. A run also holds two staged snapshots and temporary downloads, and a single hospital file can exceed 2 GB. DuckDB spills the final checks to `/app/.tmp` in the container's own layer, so leave space on the Docker disk too.
+
+See [deployment](deployment.md) for `FAIRCARE_DUCKDB_MEMORY_LIMIT`, `FAIRCARE_DUCKDB_THREADS` and `FAIRCARE_DUCKDB_MAX_TEMP_SIZE`. Pass them with `--env`. The price step always sets its own memory limit of 2 GB and four threads, so the first two variables affect only the other steps. Node.js needs memory on top of that.
+
+`docker stop` sends SIGTERM, which ends the refresh at once with exit code 143. The live manifest is unchanged unless activation had already finished, but the lock files and any `.refresh-stage/.ingest-tmp` downloads stay behind. Follow [writer lock and recovery](#writer-lock-and-recovery) before the next run.
+
 ## Verified policy coverage
 
 The policy step downloads public policies from the configured hosts and matches PDF hashes to the existing reviewed entries. It runs without OCR, an API key or an OCR cache. The refresh stages copies of the hospital and review configurations so every step uses the same inputs. Changes to either original file during the run prevent activation if the staged inputs no longer match. Retry using the updated files.
@@ -47,7 +80,13 @@ After an interruption, pause the schedule and ask anyone running these commands 
 
 On the host that ran the command, use `ps -p <pid> -o pid,lstart,command` to check the recorded PID. A reused PID can belong to another process. If the PID is missing, unreadable, from another host, or still ambiguous, confirm with the host operator that the writer has exited. Leave the lock in place while the owner may still be running.
 
-Remove only the lock files whose owners you confirmed have stopped. For a legacy directory lock, remove its `owner.json` and use `rmdir` on the lock directory. Retry the refresh while the schedule is paused. It cleans the staged snapshots once it holds both locks.
+A PID written by a container has no meaning on the host or in another container, so ignore the "exists on this host" text in the lock message. List the containers using the directory instead, and check for host writers too:
+
+```sh
+docker ps --filter volume=/app/data/raw/phl
+```
+
+Remove only the lock files whose owners you confirmed have stopped. For a legacy directory lock, remove its `owner.json` and use `rmdir` on the lock directory. Then delete any leftover `.refresh-stage/.ingest-tmp` directory to free its disk space. Retry the refresh while the schedule is paused. It cleans the staged snapshots once it holds both locks.
 
 ## Restart and rollback
 
@@ -56,6 +95,8 @@ After an activation, restart FairCare through its usual service manager or stop 
 ```sh
 curl -fsS http://localhost:8787/api/health
 ```
+
+A refresh in a container reports paths under `/app/data/raw/phl`. Replace that prefix with the host data directory before using a path in the rollback command below.
 
 Every activation with a previous live snapshot stores the previous manifest in `snapshots/<new-snapshot-id>/previous-manifest.json`. The result's `rollback_manifest` gives the full path. Snapshot cleanup preserves the most recent backup's directory and the snapshot it references, even after later direct publications. Archive both directories if you need a rollback point after a newer refresh supersedes it. A first activation into an empty data directory has no rollback manifest.
 
