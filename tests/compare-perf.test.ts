@@ -107,28 +107,56 @@ describe("comparison results", () => {
   });
 
   it("weighs repeated prices by how often each one appears", async () => {
-    // Eligible M1 prices 1000, 1000, 1000, 1200: the median is 1000, not the 1100 of the two
-    // distinct prices. Two copies of an excluded rate count twice.
-    const row = (id: string) => TABLES.rates.rows.find(([rateId]) => rateId === id) ?? [];
-    const copy = (id: string, as: string) => [as, ...row(id).slice(1)];
+    const { columns, rows: source } = TABLES.rates;
+    const names = Object.keys(columns);
+    let copies = 0;
+    const copy = (id: string, changes: Record<string, unknown> = {}) => {
+      const row = source.find(([rateId]) => rateId === id) ?? [];
+      return names.map((name, i) => (i === 0 ? `${id}-${copies++}` : (changes[name] ?? row[i])));
+    };
+    const rates = [
+      // M1: 1000 three times and 1200, plus 300 twice under another billing class.
+      ...[copy("R01"), copy("R01"), copy("R01"), copy("R02"), copy("R03"), copy("R03")],
+      // M3: 1500 twice and 1700, plus 1600 under another billing class.
+      ...[copy("R08"), copy("R08"), copy("R09")],
+      copy("R08", { billing_class: "professional", amount_usd: "1600.00" }),
+      // M4: the median falls on half a cent.
+      ...[copy("R10"), copy("R10", { amount_usd: "1600.01" })],
+    ];
     const repeated = loadManifest(
       await buildWorkedFixture(join(root, "repeated"), {
-        tableOverrides: {
-          rates: {
-            columns: TABLES.rates.columns,
-            rows: [row("R01"), copy("R01", "R01b"), copy("R01", "R01c"), row("R02")].concat([
-              row("R03"),
-              copy("R03", "R03b"),
-            ]),
-          },
-        },
+        tableOverrides: { rates: { columns, rows: rates } },
       }),
     );
-    const r = await runComparison(db, repeated, CPT_00100_QUERY, [], []);
-    expect(r.hospitals).toMatchObject([
-      { mrf_median_usd: 1000, mrf_min_usd: 1000, mrf_max_usd: 1200, eligible_row_count: 4 },
-    ]);
-    expect(r.excluded_counts).toEqual([{ reason: "billing_class_mismatch", count: 2 }]);
+    const summary = async (query: CompareQueryInput) => {
+      const r = await runComparison(db, repeated, query, [], []);
+      const hospitals = [...r.hospitals, ...r.unrated_hospitals].map((h) => [
+        h.mrf_id,
+        h.mrf_median_usd,
+        h.mrf_min_usd,
+        h.mrf_max_usd,
+        h.eligible_row_count,
+        h.price_percentile_rank,
+        h.relaxed_badges.length,
+      ]);
+      return { hospitals, excluded: r.excluded_counts };
+    };
+    expect(await summary(CPT_00100_QUERY)).toEqual({
+      hospitals: [
+        ["M1", 1000, 1000, 1200, 4, 0, 0],
+        ["M3", 1500, 1500, 1700, 3, 0.5, 0],
+        ["M4", 1600.005, 1600, 1600.01, 2, 1, 0],
+      ],
+      excluded: [{ reason: "billing_class_mismatch", count: 3 }],
+    });
+    expect(await summary(RELAXED)).toEqual({
+      hospitals: [
+        ["M1", 1000, 300, 1200, 6, 0, 1],
+        ["M3", 1550, 1500, 1700, 4, 0.5, 1],
+        ["M4", 1600.005, 1600, 1600.01, 2, 1, 0],
+      ],
+      excluded: [],
+    });
   });
 
   it("orders price files that tie on median and CCN by mrf_id", async () => {

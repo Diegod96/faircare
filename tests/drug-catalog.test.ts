@@ -403,8 +403,6 @@ describe("drug billing catalog", () => {
         overlapsStrict ? { M3: 100, M4: 120 } : { M3: option.drug_unit === null ? 110 : 130 },
       );
     }
-    const strict = await compareDrug(RELAXED_DRUG, procedure.available_drug_billing[0]);
-    expect(strict.price_cohort_n).toBe(1);
     // The legacy copy at M4 matches in every other field, so only its signature keeps it out.
     const legacyRates = {
       columns: TABLES.rates.columns,

@@ -107,8 +107,7 @@ WITH per_mrf AS (
     min(amount_usd) AS mrf_min_usd,
     max(amount_usd) AS mrf_max_usd,
     count(*) AS eligible_row_count
-  FROM candidates WHERE reason IS NULL
-  GROUP BY mrf_id
+  FROM candidates WHERE reason IS NULL GROUP BY mrf_id
 ),
 ranked AS (
   SELECT *, percent_rank() OVER (ORDER BY mrf_median_usd) AS price_percentile_rank,

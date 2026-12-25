@@ -1478,7 +1478,10 @@ describe("runIngest", () => {
       );
       expect(amounts.map((r) => r.usd)).toEqual([750, 800, 810, 1500]);
       expect(result.unrated_hospitals.map((h) => h.eligible_row_count)).toEqual([1, 1]);
-      expect(result.excluded_counts.reduce((total, e) => total + e.count, 0)).toBe(3);
+      expect(result.excluded_counts).toEqual([
+        { reason: "amount_basis_mismatch", count: 2 },
+        { reason: "payer_canonical_mismatch", count: 1 },
+      ]);
     } finally {
       db.closeSync();
     }
