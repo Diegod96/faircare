@@ -112,12 +112,13 @@ export async function buildCatalogLists(
         for (const setting of SETTINGS(join(work, "spill"))) await conn.run(setting);
         await createSnapshotViews(conn, { files });
         await conn.run(PASSES_SQL(itemCodesPerPass));
-        const [range] = await rows<{ passes: number }>(
+        // A code larger than one pass leaves gaps in the numbers. An empty snapshot still gets a file.
+        const passes = await rows<{ pass: number }>(
           conn,
-          "SELECT coalesce(max(pass) + 1, 1)::INTEGER AS passes FROM passes",
+          "SELECT DISTINCT pass FROM passes ORDER BY pass",
         );
         const parts: string[] = [];
-        for (let pass = 0; pass < (range?.passes ?? 1); pass++) {
+        for (const { pass } of passes.length > 0 ? passes : [{ pass: 0 }]) {
           const part = sqlString(join(work, `${pass}.parquet`));
           await conn.run(CONTEXTS_SQL(pass));
           await conn.run(`COPY (${LISTS_SQL}) TO ${part} (FORMAT parquet, COMPRESSION zstd)`);

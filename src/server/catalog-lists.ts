@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { closeSync, fstatSync, openSync, readFileSync, readSync } from "node:fs";
+import { closeSync, fstatSync, lstatSync, openSync, readFileSync, readSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { z } from "zod";
 import type { Snapshot } from "./manifest.js";
@@ -41,8 +41,10 @@ function footer(file: string) {
   try {
     const bytes = fstatSync(fd).size;
     const read = (length: number) => {
+      // A damaged tail can claim gigabytes, so check the length before allocating it.
+      if (length > bytes) throw new Error(`Not a Parquet file: ${file}`);
       const buffer = Buffer.alloc(length);
-      if (length > bytes || readSync(fd, buffer, 0, length, bytes - length) !== length) {
+      if (readSync(fd, buffer, 0, length, bytes - length) !== length) {
         throw new Error(`Not a Parquet file: ${file}`);
       }
       return buffer;
@@ -93,18 +95,16 @@ export function verifyCatalogLists(
 ): string {
   const dir = dirname(files.rates);
   const path = join(dir, CATALOG_LISTS_FILENAME);
-  let lists: Buffer;
-  let receiptText: string;
-  try {
-    lists = readFileSync(path);
-    receiptText = readFileSync(join(dir, CATALOG_LISTS_RECEIPT_FILENAME), "utf8");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    throw new CatalogListsError(snapshot_id, "are missing");
+  const receiptPath = join(dir, CATALOG_LISTS_RECEIPT_FILENAME);
+  for (const file of [path, receiptPath]) {
+    const stat = lstatSync(file, { throwIfNoEntry: false });
+    if (!stat) throw new CatalogListsError(snapshot_id, "are missing");
+    if (!stat.isFile()) throw new CatalogListsError(snapshot_id, "are not regular files");
   }
+  const lists = readFileSync(path);
   let receipt: z.infer<typeof ReceiptSchema>;
   try {
-    receipt = ReceiptSchema.parse(JSON.parse(receiptText));
+    receipt = ReceiptSchema.parse(JSON.parse(readFileSync(receiptPath, "utf8")));
   } catch {
     throw new CatalogListsError(snapshot_id, "have an unreadable receipt");
   }

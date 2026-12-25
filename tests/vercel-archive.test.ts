@@ -18,6 +18,7 @@ import { join } from "node:path";
 import { create, list } from "tar";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { extractArchive, packArchive } from "../src/cli/vercel-archive.js";
+import { CATALOG_LISTS_FILENAME } from "../src/server/catalog-lists.js";
 import { POLICY_LOOKUPS_FILENAME } from "../src/server/policy-lookups.js";
 import { servingFiles } from "../src/server/vercel-snapshot.js";
 import { buildWorkedFixture } from "./fixtures/worked-comparison/build-fixture.js";
@@ -66,6 +67,15 @@ it("preserves the release and packs only twelve reproducible, byte-identical ser
   });
   chmodSync(lookups, 0o600);
   expect(await packArchive(source, join(root, "again.tar"))).toEqual(packed);
+});
+
+it("refuses to pack a release whose catalog lists are missing or damaged", async () => {
+  const lists = join(source, "snapshots", snapshotId, CATALOG_LISTS_FILENAME);
+  writeFileSync(lists, "damaged");
+  await expect(packArchive(source, archive)).rejects.toThrow(/are damaged/);
+  rmSync(lists);
+  await expect(packArchive(source, archive)).rejects.toThrow(/are missing/);
+  expect(existsSync(archive)).toBe(false);
 });
 
 it("refuses to clobber files, follow output links or write inside the release or project", async () => {

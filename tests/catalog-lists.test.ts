@@ -1,16 +1,23 @@
+import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   copyFileSync,
+  existsSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { promisify } from "node:util";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { buildCatalogLists, ensureCatalogLists } from "../src/cli/catalog-lists.js";
 import { publishSnapshotFromStaging } from "../src/cli/snapshot.js";
+import { SnapshotWriterLock } from "../src/cli/snapshot-writer-lock.js";
 import { runCatalogQuery } from "../src/server/catalog.js";
 import {
   CATALOG_LISTS_FILENAME,
@@ -115,6 +122,54 @@ it("notices changed item bytes that leave the size and footer alone", async () =
   expect(() => verifyCatalogLists(snapshot)).toThrow(/different items file/);
   expect(verifyCatalogLists(snapshot, { footersOnly: true })).toBe(lists);
 });
+
+it("rejects lists that DuckDB cannot read before accepting requests", async () => {
+  writeFileSync(lists, "not parquet");
+  const lists_sha256 = createHash("sha256").update("not parquet").digest("hex");
+  edit((r) => (r.lists_sha256 = lists_sha256));
+  await withDb((db) =>
+    expect(validateSnapshotParquet(db, snapshot)).rejects.toThrow(/Cannot read catalog lists/),
+  );
+});
+
+it("rejects linked lists and a price file whose footer claims more than its size", () => {
+  const elsewhere = join(dir, "elsewhere.parquet");
+  renameSync(lists, elsewhere);
+  symlinkSync(elsewhere, lists);
+  expect(() => verifyCatalogLists(snapshot)).toThrow(/not regular files/);
+  rmSync(lists);
+  renameSync(elsewhere, lists);
+  const alloc = vi.spyOn(Buffer, "alloc");
+  writeFileSync(snapshot.files.items, Buffer.from("ffffffff50415231", "hex"));
+  expect(() => verifyCatalogLists(snapshot, { footersOnly: true })).toThrow(/Not a Parquet file/);
+  expect(alloc.mock.calls.every(([size]) => size <= 8)).toBe(true);
+  alloc.mockRestore();
+});
+
+it("keeps the old lists and no scratch files when a build fails", async () => {
+  const before = readFileSync(lists);
+  writeFileSync(snapshot.files.rates, "not parquet");
+  await expect(buildCatalogLists(snapshot)).rejects.toThrow();
+  expect(readFileSync(lists)).toEqual(before);
+  expect(readdirSync(dirname(lists)).filter((name) => name.startsWith("."))).toEqual([]);
+});
+
+it("runs from the command line, but not while another writer holds the lock", async () => {
+  const run = () =>
+    promisify(execFile)(process.execPath, [
+      ...["--import", "tsx", "src/cli/catalog-lists.ts", "--data-dir", dir],
+    ]);
+  rmSync(receipt);
+  const lock = SnapshotWriterLock.acquire(dir);
+  try {
+    await expect(run()).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining("lock") });
+  } finally {
+    lock.release();
+  }
+  expect(existsSync(receipt)).toBe(false);
+  expect((await run()).stdout).toContain(`${snapshot.snapshot_id} built`);
+  verifyCatalogLists(snapshot);
+}, 30_000);
 
 it("builds the same lists in one pass or one pass per code", async () => {
   const single = await readLists(lists);

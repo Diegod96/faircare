@@ -2,7 +2,11 @@ import { lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { ManifestSchema } from "../shared/schemas.js";
-import { CATALOG_LISTS_FILENAME, CATALOG_LISTS_RECEIPT_FILENAME } from "./catalog-lists.js";
+import {
+  CATALOG_LISTS_FILENAME,
+  CATALOG_LISTS_RECEIPT_FILENAME,
+  CatalogListsError,
+} from "./catalog-lists.js";
 import { loadManifest, type Snapshot } from "./manifest.js";
 import { loadPolicyLookupFailures, POLICY_LOOKUPS_FILENAME } from "./policy-lookups.js";
 
@@ -62,6 +66,11 @@ export function loadServingSnapshot(dir: string, selection?: Selection): Snapsho
   const root = join(realpathSync(dir), "snapshots", id);
   for (const [table, path] of Object.entries(snapshot.files)) {
     if (path !== join(root, `${table}.parquet`)) throw new Error("Noncanonical Parquet filename");
+  }
+  for (const name of [CATALOG_LISTS_FILENAME, CATALOG_LISTS_RECEIPT_FILENAME]) {
+    if (!lstatSync(join(root, name), { throwIfNoEntry: false })?.isFile()) {
+      throw new CatalogListsError(id, "are missing or are not regular files");
+    }
   }
   if (!demo) {
     if (!lstatSync(join(root, POLICY_LOOKUPS_FILENAME)).isFile()) {

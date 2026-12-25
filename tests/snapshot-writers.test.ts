@@ -22,6 +22,7 @@ import {
   restoreSnapshotFromBackup,
 } from "../src/cli/snapshot.js";
 import { SnapshotWriterLock } from "../src/cli/snapshot-writer-lock.js";
+import { CATALOG_LISTS_FILENAME, verifyCatalogLists } from "../src/server/catalog-lists.js";
 import { rows } from "../src/server/compare.js";
 import { createDb, sqlString, withConnection } from "../src/server/db.js";
 import { loadManifest, publishManifest } from "../src/server/manifest.js";
@@ -307,17 +308,20 @@ it("retains the latest refresh backup and target past later publications and res
     }
     expect(gcSnapshots(dataDir).deleted).toEqual(["abandoned-activation"]);
     expect(loadManifest(dataDir).snapshot_id).toBe("later-3");
-    expect(() => restoreSnapshotFromBackup(dataDir, refresh.rollback_manifest ?? "")).toThrow(
-      `PID ${process.pid} exists`,
-    );
+    await expect(
+      restoreSnapshotFromBackup(dataDir, refresh.rollback_manifest ?? ""),
+    ).rejects.toThrow(`PID ${process.pid} exists`);
   } finally {
     lock.release();
   }
   writeFileSync(manifestFile(), '{"snapshot_id":');
   expect(() => loadManifest(dataDir)).toThrow();
-  restoreSnapshotFromBackup(dataDir, refresh.rollback_manifest ?? "");
+  // Backups from before the catalog lists existed get them on the way back.
+  rmSync(join(dataDir, "snapshots", "enriched", CATALOG_LISTS_FILENAME));
+  await restoreSnapshotFromBackup(dataDir, refresh.rollback_manifest ?? "");
   const restored = loadManifest(dataDir);
   expect(restored.snapshot_id).toBe("enriched");
+  verifyCatalogLists(restored);
   expect(await policyRows(restored.files.financial_aid_policies)).toEqual(baselinePolicies);
   expect(readFileSync(restored.files.rates)).toEqual(baselineRates);
 });
@@ -368,7 +372,7 @@ it.each([false, true])(
     if (danglingActive) {
       const restorePath = join(root, "restore.json");
       writeFileSync(restorePath, olderRefresh);
-      restoreSnapshotFromBackup(dataDir, restorePath);
+      await restoreSnapshotFromBackup(dataDir, restorePath);
       const competitor = join(dataDir, "snapshots", "older-refresh", ROLLBACK_MANIFEST_FILE);
       writeFileSync(competitor, JSON.stringify(dangling));
     } else {
@@ -386,7 +390,9 @@ it.each([false, true])(
     expect(existsSync(join(dataDir, "snapshots", "missing-target-refresh"))).toBe(false);
     expect(existsSync(join(dataDir, "snapshots", "malformed-refresh"))).toBe(false);
     const backupPath = join(dataDir, "snapshots", "latest-refresh", ROLLBACK_MANIFEST_FILE);
-    expect(restoreSnapshotFromBackup(dataDir, backupPath).snapshot_id).toBe("latest-target");
+    expect((await restoreSnapshotFromBackup(dataDir, backupPath)).snapshot_id).toBe(
+      "latest-target",
+    );
     expect(loadManifest(dataDir).snapshot_id).toBe("latest-target");
   },
 );

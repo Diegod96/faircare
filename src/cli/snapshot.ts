@@ -27,6 +27,7 @@ import {
 } from "../server/manifest.js";
 import { PARQUET_TABLE_COLUMNS } from "../shared/ingest-schemas.js";
 import { type Manifest, ManifestSchema } from "../shared/schemas.js";
+import { ensureCatalogLists } from "./catalog-lists.js";
 import { SnapshotWriterLock } from "./snapshot-writer-lock.js";
 
 type Table = keyof Manifest["files"];
@@ -276,11 +277,18 @@ function recordRollbackBackup(snapshotsRoot: string, currentId: string | undefin
   }
 }
 
-/** Restore a validated backup under the same lock as the snapshot publishers. */
-export function restoreSnapshotFromBackup(dataDir: string, backupPath: string): Snapshot {
+/**
+ * Restore a validated backup under the same lock as the snapshot publishers. A snapshot from before
+ * the catalog lists existed gets them here, so the server can start on it.
+ */
+export async function restoreSnapshotFromBackup(
+  dataDir: string,
+  backupPath: string,
+): Promise<Snapshot> {
   const lock = SnapshotWriterLock.acquire(dataDir);
   try {
     const manifest = manifestFromFile(backupPath);
+    await ensureCatalogLists(loadManifest(lock.dataDir, { manifestPath: backupPath }));
     let currentId: string | undefined;
     try {
       currentId = activeSnapshotId(lock.dataDir);
