@@ -28,6 +28,7 @@ import {
   fetchCatalog,
   fetchComparison,
   friendlyError,
+  interpretQueryApi,
   SNAPSHOT_UPDATED_MESSAGE,
 } from "../src/web/api.js";
 import { DiagnosticsDrawer } from "../src/web/components/DiagnosticsDrawer.js";
@@ -337,6 +338,17 @@ describe("fetchComparison", () => {
     );
     expect(banner).toContain(
       "Showing previous results for Independence Blue Cross (Commercial) while loading Self-Pay / Uninsured…",
+    );
+  });
+
+  it("tells someone who hit the request limit to wait", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => Response.json({ error: "limited" }, { status: 429 })),
+    );
+    const error = await interpretQueryApi({ query: "mri" }).catch((e) => e);
+    expect(friendlyError(error)).toBe(
+      "Too many requests right now. Please wait a minute and try again.",
     );
   });
 

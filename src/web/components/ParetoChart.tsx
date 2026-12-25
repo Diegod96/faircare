@@ -444,7 +444,7 @@ export function ParetoChart(props: {
 
   const captionParts = [
     canGuide && showGuide
-      ? "Dashed line joins the price–quality frontier: no other hospital is both cheaper and better rated."
+      ? "Dashed line joins the price–quality frontier: hospitals that no other hospital clearly beats on price and quality together."
       : null,
     showRanges ? "Bars show each hospital's price range and quality interval." : null,
   ].filter((part): part is string => part !== null);

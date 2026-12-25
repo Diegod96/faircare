@@ -81,7 +81,7 @@ npx --yes vercel@69.2.0 deploy
 
 Existing deployments keep their old variables. Delete the AI-enabled deployment or revoke the key in the provider Console to stop all use. For Preview, return to the retained AI-off Preview URL; Dashboard rollback applies to Production only.
 
-FairCare has no in-app rate limiting on `POST /api/query/interpret` or `POST /api/brief`. Behind All Deployments authentication, Vercel Authentication plus provider Console spend and rate limits protect credits. Shared or edge rate limiting (such as Vercel Firewall or KV-backed limits) is required before any public launch.
+FairCare limits `POST /api/query/interpret` and `POST /api/brief` together to 10 requests per client and 60 in total each minute ([settings](deployment.md#ai-request-limits)). Each function instance counts separately, and with the default `FAIRCARE_TRUST_PROXY_HOPS=0` all callers on an instance share one client limit, so this does not cap total use on Vercel. Behind All Deployments authentication, Vercel Authentication plus provider Console spend and rate limits protect credits. Shared or edge rate limiting (such as Vercel Firewall or KV-backed limits) is required before any public launch.
 
 ## Optional private real snapshot in Preview
 
