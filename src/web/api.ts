@@ -59,6 +59,7 @@ function statusMessage(status: number): string {
   if (status === 409) return SNAPSHOT_UPDATED_MESSAGE;
   if (status === 400) return "These search options can't be compared together. Try adjusting them.";
   if (status === 404) return "That information isn't available.";
+  if (status === 429) return "Too many requests right now. Please wait a minute and try again.";
   return "The FairCare server had a problem. Please try again in a moment.";
 }
 
