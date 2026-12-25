@@ -57,8 +57,8 @@ GROUP BY word`;
 // Fuzzy scores never exceed 0.8, so they are only computed when direct matches (0.85 and up)
 // cannot fill the limit, and only for descriptions containing a word close to a query word.
 // Narrow filters leave few procedures, which are cheaper to score directly than to look up.
-// Keep signature mismatches (including legacy NULLs) in a separate list for opt-in relaxation.
-const PROCEDURES_SQL = `
+const SELECTED_SQL = `
+CREATE OR REPLACE TEMP TABLE selected AS
 WITH enriched AS (
   SELECT p.*, m.consumer_label, m.category AS cms70_category, m.billing_code IS NOT NULL AS is_cms70
   FROM catalog_procedures p LEFT JOIN cms70 m USING (code_type, billing_code)
@@ -107,38 +107,29 @@ scored AS (
   SELECT *, direct_score AS match_score FROM direct WHERE direct_score IS NOT NULL
   UNION ALL
   SELECT * EXCLUDE (fuzzy), fuzzy * 0.8 AS match_score FROM fuzzy WHERE fuzzy >= ${FUZZY_MIN}
-),
-selected AS (
-  SELECT code_type, billing_code, consumer_label, description, is_cms70, cms70_category,
-    available_mrf_count, match_score
-  FROM scored
-  ORDER BY match_score DESC, is_cms70 DESC, available_mrf_count DESC, billing_code, code_type
-  LIMIT $limit
-),
--- One code can match millions of rates that repeat a few contexts. Keep each context once, and give
--- rates that cannot be a drug billing option no billing details, before collecting the lists.
-selected_rates AS (
-  SELECT DISTINCT code_type, billing_code, amount_basis, setting, billing_class, methodology,
-    CASE WHEN selectable THEN strict_signature END AS strict_signature,
-    CASE WHEN selectable THEN struct_pack(payer_canonical := payer_canonical,
-      line_of_business := line_of_business, amount_basis := amount_basis, setting := setting,
-      billing_class := billing_class, methodology := methodology, modifiers := modifiers,
-      drug_unit := drug_unit, drug_type := drug_type) END AS billing
-  FROM (
-    SELECT p.code_type, p.billing_code, i.setting, i.drug_unit, i.drug_type, r.amount_basis,
-      r.billing_class, r.methodology, r.modifiers, r.payer_canonical, r.line_of_business,
-      i.code_set_signature IS NOT DISTINCT FROM (p.code_type || ':' || p.billing_code) AS strict_signature,
-      ${SELECTABLE_PAYER}
-        AND NOT coalesce(i.is_package, false) AND NOT coalesce(r.low_volume, false)
-        AND r.amount_usd <> ${COMPARABILITY_POLICY_V1.sentinel_amount_usd}
-        AND r.amount_basis IS NOT NULL AND i.setting IS NOT NULL AND r.billing_class IS NOT NULL
-        AND i.drug_unit IS DISTINCT FROM '' AND i.drug_type IS DISTINCT FROM '' AS selectable
-    FROM selected p JOIN item_codes c USING (code_type, billing_code)
-    JOIN items i USING (item_id) JOIN rates r USING (item_id)
-    WHERE ${AVAILABLE_RATE}
-  )
-),
-facets AS (
+)
+SELECT code_type, billing_code, consumer_label, description, is_cms70, cms70_category,
+  available_mrf_count, match_score
+FROM scored
+ORDER BY match_score DESC, is_cms70 DESC, available_mrf_count DESC, billing_code, code_type
+LIMIT $limit`;
+
+// One code can match millions of rates that repeat few billing contexts, so keep each context once.
+// This join runs as its own statement: next to the lists below, DuckDB gives it too little memory
+// when requests overlap, and it then buffers the rates it scans until memory and disk run out.
+const SELECTED_RATES_SQL = `
+CREATE OR REPLACE TEMP TABLE selected_rates AS
+SELECT DISTINCT p.code_type, p.billing_code, i.setting, i.code_set_signature, i.drug_unit,
+  i.drug_type, i.is_package, r.amount_basis, r.billing_class, r.methodology, r.modifiers,
+  r.payer_canonical, r.line_of_business, r.low_volume,
+  r.amount_usd <> ${COMPARABILITY_POLICY_V1.sentinel_amount_usd} AS plausible_amount
+FROM selected p JOIN item_codes c USING (code_type, billing_code)
+JOIN items i USING (item_id) JOIN rates r USING (item_id)
+WHERE ${AVAILABLE_RATE}`;
+
+// Keep signature mismatches (including legacy NULLs) in a separate list for opt-in relaxation.
+const PROCEDURES_SQL = `
+WITH facets AS (
   SELECT code_type, billing_code,
     coalesce(list(DISTINCT amount_basis ORDER BY amount_basis) FILTER (WHERE amount_basis IS NOT NULL), []) AS available_amount_bases,
     coalesce(list(DISTINCT setting ORDER BY setting) FILTER (WHERE setting IS NOT NULL), []) AS available_settings,
@@ -147,13 +138,27 @@ facets AS (
   FROM selected_rates
   GROUP BY code_type, billing_code
 ),
+drug_options AS (
+  SELECT r.code_type, r.billing_code, r.drug_unit, r.drug_type,
+    r.code_set_signature IS NOT DISTINCT FROM (r.code_type || ':' || r.billing_code) AS strict_signature,
+    struct_pack(payer_canonical := r.payer_canonical, line_of_business := r.line_of_business,
+      amount_basis := r.amount_basis, setting := r.setting, billing_class := r.billing_class,
+      methodology := r.methodology, modifiers := r.modifiers,
+      drug_unit := r.drug_unit, drug_type := r.drug_type) AS billing
+  FROM selected_rates r
+  WHERE ${SELECTABLE_PAYER}
+    AND NOT coalesce(r.is_package, false) AND NOT coalesce(r.low_volume, false)
+    AND r.plausible_amount
+    AND r.amount_basis IS NOT NULL AND r.setting IS NOT NULL AND r.billing_class IS NOT NULL
+    AND r.drug_unit IS DISTINCT FROM '' AND r.drug_type IS DISTINCT FROM ''
+),
 drug_billing AS (
   SELECT code_type, billing_code,
     list(DISTINCT billing ORDER BY billing) FILTER (WHERE strict_signature) AS strict_options,
     list(DISTINCT billing ORDER BY billing) FILTER (WHERE NOT strict_signature) AS relaxed_options
-  FROM selected_rates WHERE billing IS NOT NULL
+  FROM drug_options
   GROUP BY code_type, billing_code
-  HAVING code_type = 'NDC' OR bool_or(billing.drug_unit IS NOT NULL OR billing.drug_type IS NOT NULL)
+  HAVING code_type = 'NDC' OR bool_or(drug_unit IS NOT NULL OR drug_type IS NOT NULL)
 )
 SELECT p.*, f.available_amount_bases, f.available_settings, f.available_billing_classes,
   f.available_methodologies, coalesce(d.strict_options, []) AS available_drug_billing,
@@ -239,16 +244,17 @@ export async function runCatalogQuery(
         `INSERT INTO cms70 VALUES ${[...cms70Rows.values()].map((r) => `(${r})`).join(", ")}`,
       );
     }
+    await rows(conn, SELECTED_SQL, {
+      q,
+      like: q === null ? null : q.replace(/[\\%_]/g, "\\$&"),
+      code_type: query.code_type ?? null,
+      cms70_only: query.cms70_only,
+      limit: query.limit,
+    });
+    await conn.run(SELECTED_RATES_SQL);
     const procedures = await rows<{ available_relaxed_drug_billing: unknown }>(
       conn,
       PROCEDURES_SQL,
-      {
-        q,
-        like: q === null ? null : q.replace(/[\\%_]/g, "\\$&"),
-        code_type: query.code_type ?? null,
-        cms70_only: query.cms70_only,
-        limit: query.limit,
-      },
     );
     return { procedures, ...pickers };
   });
