@@ -354,7 +354,7 @@ export function SearchControls(props: {
   );
 
   return (
-    <section aria-labelledby="search-heading" className="card p-0">
+    <section aria-labelledby="search-heading" className="card p-0 print:hidden">
       <div className="grid gap-5 p-4 md:grid-cols-2 md:gap-8 md:p-5">
         <div className="min-w-0 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">

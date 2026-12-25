@@ -3,12 +3,15 @@
 /*
  * Dark mode follows the OS (`prefers-color-scheme: dark`) unless the user picked a theme:
  * `.dark` on <html> forces dark, `.light` on <html> opts out of the OS preference.
+ * Printing always uses the light styles.
  */
 @custom-variant dark {
-  &:where(.dark, .dark *) {
-    @slot;
+  @media screen {
+    &:where(.dark, .dark *) {
+      @slot;
+    }
   }
-  @media (prefers-color-scheme: dark) {
+  @media screen and (prefers-color-scheme: dark) {
     &:where(:not(.light, .light *)) {
       @slot;
     }
@@ -80,4 +83,32 @@
 
 @utility filter-toggle {
   @apply cursor-pointer py-2 text-sm font-semibold text-teal-800 hover:underline dark:text-teal-200;
+}
+
+/* Unlayered, so it also overrides the utilities. A hospital row's radio button holds its name. */
+@media print {
+  :root:root {
+    color-scheme: light;
+  }
+
+  body {
+    background: white;
+    color: black;
+  }
+
+  button:not([role="radio"]),
+  details,
+  label {
+    display: none;
+  }
+
+  h2,
+  h3 {
+    break-after: avoid;
+  }
+
+  a[href]::after {
+    content: " (" attr(href) ")";
+    font-weight: normal;
+  }
 }

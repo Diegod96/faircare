@@ -73,7 +73,7 @@ export function ProvenanceDetails({ data }: { data: ProvenanceResult }) {
   return (
     <div className="space-y-3 text-sm">
       {data.mrf_sources.map((s) => (
-        <div key={s.mrf_id} className="space-y-1">
+        <div key={s.mrf_id} className="break-inside-avoid space-y-1">
           <p className="font-medium">{s.hospital_name}</p>
           <p className="text-slate-600 dark:text-slate-300">
             Price file last updated: {s.last_updated_on ?? "not stated by the hospital"}

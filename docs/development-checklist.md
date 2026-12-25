@@ -133,6 +133,6 @@ These ideas are outside the current workstreams.
 
 - [ ] Expand beyond Greater Philadelphia after the current coverage checks pass.
 - [ ] Add distance filtering with a clear location privacy model.
-- [ ] Let users save comparisons locally.
-- [ ] Share a comparison without exposing personal details or silently changing its snapshot.
-- [ ] Print a comparison with its sources, dates and caveats.
+- [x] Let users save comparisons locally.
+- [x] Share a comparison without exposing personal details or silently changing its snapshot.
+- [x] Print a comparison with its sources, dates and caveats.

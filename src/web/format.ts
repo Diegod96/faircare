@@ -42,6 +42,10 @@ const humanize = (s: string) =>
     .trim()
     .replace(/\b\w/g, (c) => c.toUpperCase());
 
+/** Own keys only: text from a link or storage could otherwise name an inherited property. */
+const labelFor = (labels: Record<string, string>, key: string) =>
+  (Object.hasOwn(labels, key) ? labels[key] : undefined) ?? humanize(key);
+
 const AMOUNT_BASIS_LABEL: Record<AmountBasis, string> = {
   negotiated_dollar: "Negotiated rate",
   v3_allowed_median: "Median allowed amount",
@@ -51,7 +55,7 @@ const AMOUNT_BASIS_LABEL: Record<AmountBasis, string> = {
   deidentified_min: "Lowest negotiated rate (any payer)",
   deidentified_max: "Highest negotiated rate (any payer)",
 };
-export const formatAmountBasis = (b: string) => AMOUNT_BASIS_LABEL[b as AmountBasis] ?? humanize(b);
+export const formatAmountBasis = (b: string) => labelFor(AMOUNT_BASIS_LABEL, b);
 
 const PAYER_LABEL: Record<string, string> = {
   bcbs: "BCBS",
@@ -75,12 +79,12 @@ const LOB_LABEL: Record<string, string> = {
   tricare: "TRICARE",
   other: "Other",
 };
-export const formatLob = (lob: string) => LOB_LABEL[lob] ?? humanize(lob);
+export const formatLob = (lob: string) => labelFor(LOB_LABEL, lob);
 
 export function formatPayer(payerCanonical: string, lineOfBusiness?: string): string {
   if (payerCanonical === "self_pay") return "Self-Pay / Uninsured";
   if (payerCanonical === "hospital_standard") return "Hospital standard charges";
-  const name = PAYER_LABEL[payerCanonical] ?? humanize(payerCanonical);
+  const name = labelFor(PAYER_LABEL, payerCanonical);
   if (!lineOfBusiness) return name;
   const lob = formatLob(lineOfBusiness);
   return lob.toLowerCase() === name.toLowerCase() ? name : `${name} (${lob})`;
@@ -91,7 +95,7 @@ const SETTING_LABEL: Record<string, string> = {
   outpatient: "Outpatient",
   both: "Inpatient or outpatient",
 };
-export const formatSetting = (s: string) => SETTING_LABEL[s] ?? humanize(s);
+export const formatSetting = (s: string) => labelFor(SETTING_LABEL, s);
 
 const BILLING_CLASS_LABEL: Record<string, string> = {
   facility: "Facility (hospital) fee",
@@ -99,7 +103,7 @@ const BILLING_CLASS_LABEL: Record<string, string> = {
   both: "Facility + professional",
   unknown: "Not stated",
 };
-export const formatBillingClass = (c: string) => BILLING_CLASS_LABEL[c] ?? humanize(c);
+export const formatBillingClass = (c: string) => labelFor(BILLING_CLASS_LABEL, c);
 
 const RELAXABLE_LABEL: Record<RelaxableField, string> = {
   setting: "Care setting",
@@ -110,8 +114,7 @@ const RELAXABLE_LABEL: Record<RelaxableField, string> = {
   drug_type: "Drug unit type",
   code_set_signature: "Code bundle",
 };
-export const formatRelaxableField = (f: string) =>
-  RELAXABLE_LABEL[f as RelaxableField] ?? humanize(f);
+export const formatRelaxableField = (f: string) => labelFor(RELAXABLE_LABEL, f);
 
 export const formatMethodology = (m: string | null) => (m === null ? "Not specified" : humanize(m));
 
@@ -235,14 +238,21 @@ export function drugBillingOptions(proc: Procedure | undefined, params: CompareC
 
 export function syncParamsForDrugBilling(params: CompareContext, proc?: Procedure): SearchParams {
   const modifiers = drugModifierOptions(proc, params);
+  // A relaxed search still names its modifier in badges and the brief, so it must be a published one.
+  const kept = relaxes(params, "modifiers")
+    ? [
+        { modifiers: null },
+        ...(proc?.available_drug_billing ?? []),
+        ...(proc?.available_relaxed_drug_billing ?? []),
+      ].map((option) => option.modifiers)
+    : modifiers;
   const context = {
     ...params,
-    modifiers:
-      relaxes(params, "modifiers") || modifiers.includes(params.modifiers)
-        ? params.modifiers
-        : modifiers.includes(null)
-          ? null
-          : (modifiers[0] ?? null),
+    modifiers: kept.includes(params.modifiers)
+      ? params.modifiers
+      : modifiers.includes(null)
+        ? null
+        : (modifiers[0] ?? null),
   };
   const options = drugBillingOptions(proc, context);
   if (options.length > 1) return { ...context, drug_unit: undefined, drug_type: undefined };
