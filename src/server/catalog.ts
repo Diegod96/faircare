@@ -121,11 +121,12 @@ LIMIT $limit`;
 const SELECTED_RATES_SQL = `
 CREATE OR REPLACE TEMP TABLE selected_rates AS
 SELECT DISTINCT code_type, billing_code, amount_basis, setting, billing_class, methodology,
-  CASE WHEN selectable THEN strict_signature END AS strict_signature,
-  CASE WHEN selectable THEN struct_pack(payer_canonical := payer_canonical,
-    line_of_business := line_of_business, amount_basis := amount_basis, setting := setting,
-    billing_class := billing_class, methodology := methodology, modifiers := modifiers,
-    drug_unit := drug_unit, drug_type := drug_type) END AS billing
+  selectable, CASE WHEN selectable THEN strict_signature END AS strict_signature,
+  CASE WHEN selectable THEN payer_canonical END AS payer_canonical,
+  CASE WHEN selectable THEN line_of_business END AS line_of_business,
+  CASE WHEN selectable THEN modifiers END AS modifiers,
+  CASE WHEN selectable THEN drug_unit END AS drug_unit,
+  CASE WHEN selectable THEN drug_type END AS drug_type
 FROM (
   SELECT p.code_type, p.billing_code, i.setting, i.drug_unit, i.drug_type, r.amount_basis,
     r.billing_class, r.methodology, r.modifiers, r.payer_canonical, r.line_of_business,
@@ -151,13 +152,27 @@ WITH facets AS (
   FROM selected_rates
   GROUP BY code_type, billing_code
 ),
+drug_codes AS (
+  SELECT code_type, billing_code
+  FROM selected_rates WHERE selectable
+  GROUP BY code_type, billing_code
+  HAVING code_type = 'NDC' OR bool_or(drug_unit IS NOT NULL OR drug_type IS NOT NULL)
+),
+drug_options AS (
+  SELECT code_type, billing_code, strict_signature,
+    struct_pack(payer_canonical := payer_canonical, line_of_business := line_of_business,
+      amount_basis := amount_basis, setting := setting, billing_class := billing_class,
+      methodology := methodology, modifiers := modifiers,
+      drug_unit := drug_unit, drug_type := drug_type) AS billing
+  FROM selected_rates JOIN drug_codes USING (code_type, billing_code)
+  WHERE selectable
+),
 drug_billing AS (
   SELECT code_type, billing_code,
     list(DISTINCT billing ORDER BY billing) FILTER (WHERE strict_signature) AS strict_options,
     list(DISTINCT billing ORDER BY billing) FILTER (WHERE NOT strict_signature) AS relaxed_options
-  FROM selected_rates WHERE billing IS NOT NULL
+  FROM drug_options
   GROUP BY code_type, billing_code
-  HAVING code_type = 'NDC' OR bool_or(billing.drug_unit IS NOT NULL OR billing.drug_type IS NOT NULL)
 )
 SELECT p.*, f.available_amount_bases, f.available_settings, f.available_billing_classes,
   f.available_methodologies, coalesce(d.strict_options, []) AS available_drug_billing,
