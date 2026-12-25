@@ -106,6 +106,14 @@ beforeAll(async () => {
       });
     }),
   );
+  // Selectable rates without units, and rates with units that cannot be selected.
+  const withoutUnits = ["J0003", "J0004"].flatMap((code) => [
+    item(`${code}-mapped`, code, null, null, { signature: `HCPCS:${code}` }),
+    item(`${code}-unselectable`, code, code === "J0003" ? "10" : "", "ML", {
+      signature: `HCPCS:${code}`,
+    }),
+  ]);
+  hcpcs.push(...withoutUnits);
   const items = [
     ...STRICT_CASES.map(({ id, unit, type }) => item(id, DRUG, unit, type)),
     item("unmapped-only", UNMAPPED_ONLY_DRUG, "20", "ML"),
@@ -124,7 +132,9 @@ beforeAll(async () => {
     }),
   ];
   const rates = [
-    ...hcpcs.map(({ id }) => rate(id, id, 30)),
+    ...hcpcs.map(({ id }) =>
+      rate(id, id, 30, id === "J0003-unselectable" ? { payer: "unmapped:synthetic" } : {}),
+    ),
     ...STRICT_CASES.map(({ id, amount }) => rate(id, id, amount)),
     rate("volume-duplicate", "volume", 50),
     rate("cash", "volume", 20, {
@@ -311,6 +321,17 @@ describe("drug billing catalog", () => {
         });
         expect((await runComparison(db, snapshot, query, [], [])).price_cohort_n).toBe(1);
       }
+    },
+  );
+
+  it.each(["J0003", "J0004"])(
+    "offers no %s billing when only unselectable rates report units",
+    async (code) => {
+      const {
+        procedures: [proc],
+      } = await runCatalogQuery(db, snapshot, { q: code, code_type: "HCPCS", limit: 1 });
+      expect(proc).toMatchObject({ billing_code: code, available_drug_billing: [] });
+      expect(proc).not.toHaveProperty("available_relaxed_drug_billing");
     },
   );
 

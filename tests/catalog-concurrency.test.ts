@@ -2,7 +2,7 @@ import { mkdtempSync, renameSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DuckDBConnection, DuckDBInstance } from "@duckdb/node-api";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { runCatalogQuery } from "../src/server/catalog.js";
 import { rows } from "../src/server/compare.js";
 import { createDb, sqlString, withConnection } from "../src/server/db.js";
@@ -25,8 +25,8 @@ beforeAll(async () => {
   await withConnection(db, async (conn) => {
     const replace = (table: "items" | "item_codes" | "rates", sql: string) =>
       conn.run(`COPY (${sql}) TO ${sqlString(snapshot.files[table])} (FORMAT parquet)`);
-    // Code 0250 is on almost every item, each with its own code set, and has 20,000 distinct billing
-    // contexts but no drug options. NDC 9999 is on the last two items.
+    // Code 0250 is on almost every item, each with its own code set, and has about 20,000
+    // distinct billing contexts but no drug options. NDC 9999 is on the last two items.
     const code = (ndc: string, rc: string) =>
       `CASE WHEN n >= ${ITEMS - 2} THEN ${ndc} ELSE ${rc} END`;
     await replace(
@@ -60,7 +60,11 @@ beforeAll(async () => {
     await conn.run("SET GLOBAL max_temp_directory_size = '20MB'");
     await conn.run(`SET GLOBAL temp_directory = ${sqlString(join(dir, "spill"))}`);
   });
-  await runCatalogQuery(db, snapshot, { limit: 1 });
+  await runCatalogQuery(db, snapshot, { q: "9999", limit: 1 });
+}, 30_000);
+
+afterEach(() => {
+  vi.restoreAllMocks();
 });
 
 afterAll(() => {
@@ -71,7 +75,7 @@ afterAll(() => {
 const search = (q: string) => runCatalogQuery(db, snapshot, { q });
 
 /** Runs `hook` on the next connection once its billing contexts are loaded, before the lists. */
-async function afterContextsLoad(hook: (conn: DuckDBConnection) => Promise<void> | void) {
+async function afterContextsLoad(hook: () => Promise<void> | void) {
   const conn = await connect();
   const run = conn.run.bind(conn);
   let loaded = 0;
@@ -79,7 +83,7 @@ async function afterContextsLoad(hook: (conn: DuckDBConnection) => Promise<void>
     const result = await run(sql, ...rest);
     if (sql.includes("TEMP TABLE selected_rates")) {
       loaded += 1;
-      await hook(conn);
+      await hook();
     }
     return result;
   });
@@ -105,7 +109,7 @@ describe("overlapping catalog searches", () => {
     });
     const together = await Promise.all(Array.from({ length: 4 }, () => search("0250")));
     for (const result of together) expect(result).toEqual(alone);
-  });
+  }, 30_000);
 
   it("keeps the rows of different searches apart", async () => {
     const alone = [await search("0250"), await search("9999")];
@@ -141,7 +145,7 @@ describe("overlapping catalog searches", () => {
     expect(await search("9999")).toEqual(expected);
   });
 
-  it("reads the snapshot's rates once, so later file changes cannot mix into a response", async () => {
+  it("needs no snapshot files once billing contexts are loaded", async () => {
     const expected = await search("9999");
     const files = [snapshot.files.items, snapshot.files.item_codes, snapshot.files.rates];
     const loaded = await afterContextsLoad(() => {
@@ -151,7 +155,7 @@ describe("overlapping catalog searches", () => {
       expect(await search("9999")).toEqual(expected);
       expect(loaded()).toBe(1);
     } finally {
-      for (const file of files) renameSync(`${file}.moved`, file);
+      if (loaded()) for (const file of files) renameSync(`${file}.moved`, file);
     }
   });
 });

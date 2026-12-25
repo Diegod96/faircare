@@ -53,12 +53,12 @@ FROM (
 )
 GROUP BY word`;
 
-// Rank with DuckDB core string functions, then collect drug billing options for the hits.
+// Rank with DuckDB core string functions.
 // Fuzzy scores never exceed 0.8, so they are only computed when direct matches (0.85 and up)
 // cannot fill the limit, and only for descriptions containing a word close to a query word.
 // Narrow filters leave few procedures, which are cheaper to score directly than to look up.
 const SELECTED_SQL = `
-CREATE OR REPLACE TEMP TABLE selected AS
+CREATE TEMP TABLE selected AS
 WITH enriched AS (
   SELECT p.*, m.consumer_label, m.category AS cms70_category, m.billing_code IS NOT NULL AS is_cms70
   FROM catalog_procedures p LEFT JOIN cms70 m USING (code_type, billing_code)
@@ -114,12 +114,12 @@ FROM scored
 ORDER BY match_score DESC, is_cms70 DESC, available_mrf_count DESC, billing_code, code_type
 LIMIT $limit`;
 
-// One code can match millions of rates that repeat a few billing contexts, so keep each context once
-// and drop billing details from rates that cannot be a drug billing option.
+// One code can match millions of rates that repeat billing contexts, so keep each context once and
+// drop billing details from rates that cannot be a drug billing option.
 // Keep this join in its own statement. Measured with the lists below in the same statement,
 // overlapping broad searches buffered the scanned rates until memory and disk ran out.
 const SELECTED_RATES_SQL = `
-CREATE OR REPLACE TEMP TABLE selected_rates AS
+CREATE TEMP TABLE selected_rates AS
 SELECT DISTINCT code_type, billing_code, amount_basis, setting, billing_class, methodology,
   selectable, CASE WHEN selectable THEN strict_signature END AS strict_signature,
   CASE WHEN selectable THEN payer_canonical END AS payer_canonical,
@@ -169,8 +169,8 @@ drug_options AS (
 ),
 drug_billing AS (
   SELECT code_type, billing_code,
-    list(DISTINCT billing ORDER BY billing) FILTER (WHERE strict_signature) AS strict_options,
-    list(DISTINCT billing ORDER BY billing) FILTER (WHERE NOT strict_signature) AS relaxed_options
+    list(billing ORDER BY billing) FILTER (WHERE strict_signature) AS strict_options,
+    list(billing ORDER BY billing) FILTER (WHERE NOT strict_signature) AS relaxed_options
   FROM drug_options
   GROUP BY code_type, billing_code
 )
@@ -258,7 +258,7 @@ export async function runCatalogQuery(
         `INSERT INTO cms70 VALUES ${[...cms70Rows.values()].map((r) => `(${r})`).join(", ")}`,
       );
     }
-    await rows(conn, SELECTED_SQL, {
+    await conn.run(SELECTED_SQL, {
       q,
       like: q === null ? null : q.replace(/[\\%_]/g, "\\$&"),
       code_type: query.code_type ?? null,
