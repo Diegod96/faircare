@@ -13,6 +13,7 @@ import { join } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { pathToFileURL } from "node:url";
 import { buildWorkedFixture } from "../../tests/fixtures/worked-comparison/build-fixture.js";
+import { CatalogListsError } from "../server/catalog-lists.js";
 import { createDb, validateSnapshotParquet } from "../server/db.js";
 import { blobPath, loadBundledSnapshot, parseSelection } from "../server/vercel-snapshot.js";
 import { extractArchive, MAX_ARCHIVE_BYTES } from "./vercel-archive.js";
@@ -129,10 +130,12 @@ export async function stageSnapshot(root: string, env: NodeJS.ProcessEnv, reques
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
     await stageSnapshot(process.cwd(), process.env);
-  } catch {
+  } catch (error) {
     // Build logs must never include response details, credentials, or release contents.
     console.error(
-      "Snapshot build failed. Check the output directory, selection, Blob access and archive.",
+      error instanceof CatalogListsError
+        ? "The snapshot's catalog lists are missing, damaged or out of date. Rebuild them and pack the release again."
+        : "Snapshot build failed. Check the output directory, selection, Blob access and archive.",
     );
     process.exitCode = 1;
   }

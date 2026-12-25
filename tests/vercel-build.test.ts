@@ -18,6 +18,10 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { packArchive } from "../src/cli/vercel-archive.js";
 import { stageSnapshot } from "../src/cli/vercel-build.js";
 import {
+  CATALOG_LISTS_FILENAME,
+  CATALOG_LISTS_RECEIPT_FILENAME,
+} from "../src/server/catalog-lists.js";
+import {
   loadBundledSnapshot,
   parseSelection,
   servingFiles,
@@ -66,10 +70,20 @@ it("stages a new demo and never falls back to a previous build for a broken pin"
   await stageSnapshot(root, {});
   const snapshot = loadBundledSnapshot(stage, undefined);
   expect(snapshot.is_synthetic_demo).toBe(true);
-  expect(readdirSync(join(stage, "snapshots", snapshot.snapshot_id))).toHaveLength(8);
+  expect(readdirSync(join(stage, "snapshots", snapshot.snapshot_id))).toHaveLength(10);
   await expect(stageSnapshot(root, { FAIRCARE_SNAPSHOT: "" })).rejects.toThrow();
   expect(existsSync(stage)).toBe(false);
   expect(readdirSync(join(root, "dist"))).toEqual([]);
+});
+
+it("refuses a bundle whose catalog lists were swapped for other files", async () => {
+  await stageSnapshot(root, {});
+  const dir = join(stage, "snapshots", "synthetic-worked-v1");
+  for (const name of [CATALOG_LISTS_FILENAME, CATALOG_LISTS_RECEIPT_FILENAME]) {
+    rmSync(join(dir, name));
+    writeFileSync(join(dir, `other-${name}`), "");
+  }
+  expect(() => loadBundledSnapshot(stage, undefined)).toThrow(/Catalog lists .* are missing/);
 });
 
 it("refuses to replace a bundle mixed with unowned data", async () => {

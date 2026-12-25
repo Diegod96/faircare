@@ -16,6 +16,7 @@ import {
 } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import type { DuckDBConnection } from "@duckdb/node-api";
+import { verifyCatalogLists } from "../server/catalog-lists.js";
 import { sqlString } from "../server/db.js";
 import {
   assertSafeSnapshotsRoot,
@@ -26,6 +27,7 @@ import {
 } from "../server/manifest.js";
 import { PARQUET_TABLE_COLUMNS } from "../shared/ingest-schemas.js";
 import { type Manifest, ManifestSchema } from "../shared/schemas.js";
+import { ensureCatalogLists } from "./catalog-lists.js";
 import { SnapshotWriterLock } from "./snapshot-writer-lock.js";
 
 type Table = keyof Manifest["files"];
@@ -275,11 +277,18 @@ function recordRollbackBackup(snapshotsRoot: string, currentId: string | undefin
   }
 }
 
-/** Restore a validated backup under the same lock as the snapshot publishers. */
-export function restoreSnapshotFromBackup(dataDir: string, backupPath: string): Snapshot {
+/**
+ * Restore a validated backup under the same lock as the snapshot publishers. A snapshot from before
+ * the catalog lists existed gets them here, so the server can start on it.
+ */
+export async function restoreSnapshotFromBackup(
+  dataDir: string,
+  backupPath: string,
+): Promise<Snapshot> {
   const lock = SnapshotWriterLock.acquire(dataDir);
   try {
     const manifest = manifestFromFile(backupPath);
+    await ensureCatalogLists(loadManifest(lock.dataDir, { manifestPath: backupPath }));
     let currentId: string | undefined;
     try {
       currentId = activeSnapshotId(lock.dataDir);
@@ -342,6 +351,15 @@ export function publishSnapshotFromStaging(
   if (tryLstat(finalDir)) {
     throw new Error(`Immutable snapshot directory already exists: ${finalDir}`);
   }
+  const stagedFile = (table: Table) => join(staging, `${table}.parquet`);
+  verifyCatalogLists({
+    snapshot_id: snapshotId,
+    files: {
+      items: stagedFile("items"),
+      item_codes: stagedFile("item_codes"),
+      rates: stagedFile("rates"),
+    },
+  });
   recordRollbackBackup(snapshotsRoot, activeSnapshotId(dataDir));
   renameSync(staging, finalDir);
 

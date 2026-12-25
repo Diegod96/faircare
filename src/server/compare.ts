@@ -29,9 +29,11 @@ const GATE_FIELDS = POLICY.strict_match_fields.filter(
   (f) => f !== "code_type" && f !== "billing_code",
 );
 
-const viewStatements = new WeakMap<Snapshot, Promise<readonly string[]>>();
+type SnapshotFiles = { files: Partial<Snapshot["files"]> };
 
-async function describeSnapshotViews(conn: DuckDBConnection, snapshot: Snapshot) {
+const viewStatements = new WeakMap<SnapshotFiles, Promise<readonly string[]>>();
+
+async function describeSnapshotViews(conn: DuckDBConnection, snapshot: SnapshotFiles) {
   const statements: string[] = [];
   for (const [table, file] of Object.entries(snapshot.files) as [
     keyof Snapshot["files"],
@@ -57,7 +59,7 @@ async function describeSnapshotViews(conn: DuckDBConnection, snapshot: Snapshot)
  * Parquet file lacks are backfilled as typed NULLs, so every query sees the same shape.
  * Snapshot files are immutable, so their columns are inspected once per Snapshot object.
  */
-export async function createSnapshotViews(conn: DuckDBConnection, snapshot: Snapshot) {
+export async function createSnapshotViews(conn: DuckDBConnection, snapshot: SnapshotFiles) {
   let statements = viewStatements.get(snapshot);
   if (!statements) {
     statements = describeSnapshotViews(conn, snapshot).catch((error) => {

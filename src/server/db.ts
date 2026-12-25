@@ -1,4 +1,5 @@
 import { type DuckDBConnection, DuckDBInstance } from "@duckdb/node-api";
+import { verifyCatalogLists } from "./catalog-lists.js";
 import type { Snapshot } from "./manifest.js";
 
 // Checked here because DuckDB reads "-1GB" as unlimited and "1.5" threads as 2, and its own errors
@@ -52,13 +53,14 @@ export async function withConnection<T>(
   }
 }
 
-/** Open every Parquet file and materialize up to one row before accepting requests. */
+/** Read a row from every Parquet file and check the catalog lists before accepting requests. */
 export async function validateSnapshotParquet(
   db: DuckDBInstance,
   snapshot: Snapshot,
+  options?: { footersOnly?: boolean },
 ): Promise<void> {
   await withConnection(db, async (conn) => {
-    for (const [table, file] of Object.entries(snapshot.files)) {
+    const readRow = async (table: string, file: string) => {
       try {
         await conn.runAndReadAll(`SELECT * FROM read_parquet(${sqlString(file)}) LIMIT 1`);
       } catch (cause) {
@@ -69,7 +71,9 @@ export async function validateSnapshotParquet(
           },
         );
       }
-    }
+    };
+    for (const [table, file] of Object.entries(snapshot.files)) await readRow(table, file);
+    await readRow("catalog lists", verifyCatalogLists(snapshot, options));
   });
 }
 

@@ -18,6 +18,7 @@ import { join } from "node:path";
 import { create, list } from "tar";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { extractArchive, packArchive } from "../src/cli/vercel-archive.js";
+import { CATALOG_LISTS_FILENAME } from "../src/server/catalog-lists.js";
 import { POLICY_LOOKUPS_FILENAME } from "../src/server/policy-lookups.js";
 import { servingFiles } from "../src/server/vercel-snapshot.js";
 import { buildWorkedFixture } from "./fixtures/worked-comparison/build-fixture.js";
@@ -45,7 +46,7 @@ beforeEach(async () => {
 
 afterEach(() => rmSync(root, { recursive: true, force: true }));
 
-it("preserves the release and packs only ten reproducible, byte-identical serving files", async () => {
+it("preserves the release and packs only twelve reproducible, byte-identical serving files", async () => {
   const history = ["ingest-report.json", "previous-manifest.json", "verified-policy-baseline.json"];
   for (const name of history) writeFileSync(join(source, name), "private history");
   const originals = [...files, ...history].map((name) => readFileSync(join(source, name)));
@@ -55,7 +56,7 @@ it("preserves the release and packs only ten reproducible, byte-identical servin
   expect(lstatSync(archive).mode & 0o777).toBe(0o600);
   const members: string[] = [];
   await list({ file: archive, onReadEntry: (entry) => members.push(entry.path) });
-  expect(members).toHaveLength(10);
+  expect(members).toHaveLength(12);
   expect(members).toEqual(files);
   await extractArchive(archive, target, snapshotId);
   files.forEach((name, i) => {
@@ -66,6 +67,23 @@ it("preserves the release and packs only ten reproducible, byte-identical servin
   });
   chmodSync(lookups, 0o600);
   expect(await packArchive(source, join(root, "again.tar"))).toEqual(packed);
+});
+
+it("refuses to pack a release whose catalog lists are missing or damaged", async () => {
+  const lists = join(source, "snapshots", snapshotId, CATALOG_LISTS_FILENAME);
+  writeFileSync(lists, "damaged");
+  await expect(packArchive(source, archive)).rejects.toThrow(/are damaged/);
+  rmSync(lists);
+  await expect(packArchive(source, archive)).rejects.toThrow(/are missing/);
+  expect(existsSync(archive)).toBe(false);
+});
+
+it("names the catalog lists when an archive was packed before they existed", async () => {
+  const older = files.filter((name) => !name.includes("catalog-lists"));
+  await create({ cwd: source, file: archive, portable: true, noDirRecurse: true }, older);
+  await expect(extractArchive(archive, target, snapshotId)).rejects.toThrow(
+    /Catalog lists .* are missing/,
+  );
 });
 
 it("refuses to clobber files, follow output links or write inside the release or project", async () => {

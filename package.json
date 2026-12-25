@@ -17,6 +17,7 @@
     "fixture:build": "tsx tests/fixtures/worked-comparison/build-fixture.ts",
     "ingest:phl": "tsx src/cli/ingest.ts",
     "ingest:charity-care": "tsx src/cli/charity-care.ts",
+    "catalog:lists": "tsx src/cli/catalog-lists.ts",
     "report:cohorts": "tsx src/cli/report-cohorts.ts",
     "typecheck": "tsc --noEmit",
     "lint": "biome check .",

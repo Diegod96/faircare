@@ -19,6 +19,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { z } from "zod";
+import { CATALOG_LISTS_FILENAME, CATALOG_LISTS_RECEIPT_FILENAME } from "../server/catalog-lists.js";
 import { createSnapshotViews, rows } from "../server/compare.js";
 import { createDb, withConnection } from "../server/db.js";
 import {
@@ -38,6 +39,7 @@ import {
   type Manifest,
   parseAllowedPolicyUrl,
 } from "../shared/schemas.js";
+import { ensureCatalogLists } from "./catalog-lists.js";
 import { detectAntiBotChallenge, FAIRCARE_USER_AGENT } from "./http.js";
 import { selectHospitals } from "./ingest.js";
 import {
@@ -627,6 +629,16 @@ async function runLockedCharityCareIngest(
         if (table === "financial_aid_policies") continue;
         copyFileSync(active.files[table], join(stagingDir, `${table}.parquet`));
       }
+      // The prices are copied unchanged, so lists that match the active snapshot stay valid.
+      const staged = (table: Table) => join(stagingDir, `${table}.parquet`);
+      for (const name of [CATALOG_LISTS_FILENAME, CATALOG_LISTS_RECEIPT_FILENAME]) {
+        const lists = join(dirname(active.files.rates), name);
+        if (existsSync(lists)) copyFileSync(lists, join(stagingDir, name));
+      }
+      await ensureCatalogLists({
+        snapshot_id: snapshotId,
+        files: { items: staged("items"), item_codes: staged("item_codes"), rates: staged("rates") },
+      });
       const ingestReport = join(dirname(active.files.mrf_sources), "ingest-report.json");
       if (existsSync(ingestReport)) {
         copyFileSync(ingestReport, join(stagingDir, "ingest-report.json"));

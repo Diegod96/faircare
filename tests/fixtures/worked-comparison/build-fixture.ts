@@ -9,6 +9,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { buildCatalogLists, ensureCatalogLists } from "../../../src/cli/catalog-lists.js";
 import { createDb, sqlString, withConnection } from "../../../src/server/db.js";
 import {
   assertSafeSnapshotsRoot,
@@ -466,6 +467,11 @@ export async function buildWorkedFixture(
         rmSync(ndjson);
       }
     });
+    const file = (table: string) => join(tmpSnapDir, `${table}.parquet`);
+    await buildCatalogLists({
+      snapshot_id: snapshotId,
+      files: { items: file("items"), item_codes: file("item_codes"), rates: file("rates") },
+    });
     renameSync(tmpSnapDir, finalSnapDir);
   } catch (err) {
     rmSync(tmpSnapDir, { recursive: true, force: true });
@@ -492,7 +498,10 @@ export async function ensureWorkedFixture(
     // Missing or unreadable manifest: build or recover publication below.
   }
   if (existing) {
-    if (existing.snapshot_id === snapshotId) return { dir, reused: true };
+    if (existing.snapshot_id === snapshotId) {
+      await ensureCatalogLists(existing);
+      return { dir, reused: true };
+    }
     throw new Error(
       `Active manifest points to "${existing.snapshot_id}", not "${snapshotId}"; refusing to overwrite active snapshot`,
     );
@@ -502,7 +511,7 @@ export async function ensureWorkedFixture(
     await buildWorkedFixture(dir, { snapshotId });
     return { dir, reused: false };
   }
-  publishManifest(dir, makeFixtureManifest(snapshotId));
+  await ensureCatalogLists(publishManifest(dir, makeFixtureManifest(snapshotId)));
   return { dir, reused: true };
 }
 

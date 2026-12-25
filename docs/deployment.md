@@ -39,7 +39,7 @@ docker run --detach --name faircare --publish 127.0.0.1:8787:8787 \
   "$image"
 ```
 
-Before opening the HTTP port, the server loads the manifest and uses DuckDB to read up to one row from every Parquet file. A missing or unreadable file stops startup and appears in the container logs. This bounded check does not scan all rows. To refresh data, stage a new directory and recreate the container with that directory. Retain the previous serving directory for rollback and keep active serving files outside the ingester's cleanup lifecycle.
+Before opening the HTTP port, the server loads the manifest and uses DuckDB to read up to one row from every Parquet file. It also hashes the price files to confirm that the [catalog lists](refresh.md#catalog-lists) were built from them. A missing, unreadable or mismatched file stops startup and appears in the container logs. The container cannot build the lists itself, so run `pnpm catalog:lists --data-dir "$snapshot_dir"` on the host for a snapshot published before they existed. To refresh data, stage a new directory and recreate the container with that directory. Retain the previous serving directory for rollback and keep active serving files outside the ingester's cleanup lifecycle.
 
 ## Runtime environment
 
@@ -62,7 +62,7 @@ Pass configuration at startup with `--env NAME=value` or a private `--env-file` 
 
 ### DuckDB limits
 
-Without these limits, DuckDB sizes itself to the machine: most of its memory, every core, and up to 90% of free disk for spill files. Set all three in a small container. Sizes are whole numbers with a unit of MB, GB or TB (`1536MB`, not `1.5GB`). A blank variable counts as unset. A bad value stops startup with an error that names the variable. The limits also apply to the ingest and refresh commands, with one exception: the price step always sets its own 2 GB memory limit and four threads, so only `FAIRCARE_DUCKDB_MAX_TEMP_SIZE` affects that step. Vercel uses its own fixed limits and ignores these variables.
+Without these limits, DuckDB sizes itself to the machine: most of its memory, every core, and up to 90% of free disk for spill files. Set all three in a small container. Sizes are whole numbers with a unit of MB, GB or TB (`1536MB`, not `1.5GB`). A blank variable counts as unset. A bad value stops startup with an error that names the variable. The limits also apply to the ingest and refresh commands, with two exceptions: the price step always sets its own 2 GB memory limit and four threads, and the catalog lists step sets 768 MB and two threads. Only `FAIRCARE_DUCKDB_MAX_TEMP_SIZE` affects those steps. Vercel uses its own fixed limits and ignores these variables.
 
 The memory limit covers DuckDB only. Node.js needs memory on top of it, so set the limit well below the container's own memory limit. A limit that is too small for the snapshot makes queries fail with an out-of-memory error.
 

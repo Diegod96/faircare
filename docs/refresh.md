@@ -39,9 +39,21 @@ Arguments after the image name go to the command, for example `faircare:refresh 
 
 Plan for at least 10 GB free on the data disk. The December 2026 run for 26 hospitals produced snapshots of about 500 MB each and a 470 MB MRF cache. A run also holds two staged snapshots and temporary downloads, and a single hospital file can exceed 2 GB. DuckDB spills the final checks to `/app/.tmp` in the container's own layer, so leave space on the Docker disk too.
 
-See [deployment](deployment.md) for `FAIRCARE_DUCKDB_MEMORY_LIMIT`, `FAIRCARE_DUCKDB_THREADS` and `FAIRCARE_DUCKDB_MAX_TEMP_SIZE`. Pass them with `--env`. The price step always sets its own memory limit of 2 GB and four threads, so the first two variables affect only the other steps. Node.js needs memory on top of that.
+See [deployment](deployment.md) for `FAIRCARE_DUCKDB_MEMORY_LIMIT`, `FAIRCARE_DUCKDB_THREADS` and `FAIRCARE_DUCKDB_MAX_TEMP_SIZE`. Pass them with `--env`. The price step always sets its own memory limit of 2 GB and four threads, so the first two variables affect only the other steps. The [catalog lists](#catalog-lists) step sets its own limits too: 768 MB and two threads. Node.js and DuckDB use memory beyond these limits, so the whole process peaks higher. On the December 2026 snapshot, the lists step peaked at just under 2 GB, and also finished in a container limited to 1 GB.
 
 `docker stop` sends SIGTERM, which ends the refresh at once with exit code 143. The live manifest is unchanged unless activation had already finished, but the lock files and any `.refresh-stage/.ingest-tmp` downloads stay behind. Follow [writer lock and recovery](#writer-lock-and-recovery) before the next run.
+
+## Catalog lists
+
+The catalog shows which billing options exist for each code. Collecting them during a search ran out of memory for common codes such as RC 250, so price ingest builds them once and stores them beside the prices as `catalog-lists.parquet`. `catalog-lists.json` records the hashes of the lists and of the three price files they came from.
+
+FairCare checks these hashes when it publishes a snapshot, starts the server or packs a Vercel archive. It stops with an error if the lists are missing, damaged, or built from other prices or by another list version. A snapshot published before the lists existed needs them once, before this version of the server can load it. Rolling back builds them for you. For the live snapshot, run this command, which does nothing if the lists already match.
+
+```sh
+pnpm catalog:lists --data-dir data/raw/phl
+```
+
+It works on the snapshot that `manifest.json` points to and leaves the price files alone. If it is killed, delete the leftover `.catalog-lists-*` directory inside that snapshot. Older server versions ignore the two extra files.
 
 ## Verified policy coverage
 
@@ -74,7 +86,7 @@ pnpm exec tsx src/cli/refresh.ts --status --data-dir data/raw/phl
 
 ## Writer lock and recovery
 
-Price ingest, policy ingest, refresh and the rollback procedure share the PID lock file at `<data-dir>/.ingest-lock`. Refresh also holds `<data-dir>/.refresh-stage/.ingest-lock` while building and cleaning the candidate. The MRF cache under `.refresh-stage` stays available for retries. Use the gated refresh for live updates and separate roots for direct ingest.
+Price ingest, policy ingest, refresh, `pnpm catalog:lists` and the rollback procedure share the PID lock file at `<data-dir>/.ingest-lock`. Refresh also holds `<data-dir>/.refresh-stage/.ingest-lock` while building and cleaning the candidate. The MRF cache under `.refresh-stage` stays available for retries. Use the gated refresh for live updates and separate roots for direct ingest.
 
 After an interruption, pause the schedule and ask anyone running these commands against the same root to wait. Inspect both PID files, even if the outer one is missing. Previous releases can also leave `<data-dir>/.refresh.lock/owner.json` with a JSON `pid` field. Stop writers from older checkouts before switching to this workflow.
 
@@ -107,9 +119,9 @@ node --import tsx --input-type=module - data/raw/phl /absolute/path/to/previous-
 import { restoreSnapshotFromBackup } from "./src/cli/snapshot.ts";
 
 const [dataDir, backup] = process.argv.slice(2);
-const snapshot = restoreSnapshotFromBackup(dataDir, backup);
+const snapshot = await restoreSnapshotFromBackup(dataDir, backup);
 console.log(snapshot.snapshot_id);
 JS
 ```
 
-Restart FairCare and confirm `/api/health` shows the restored ID before resuming the schedule. After a failed attempt the live manifest remains on the previous snapshot, so review the failure log and retry once the cause is resolved.
+The restore first builds the [catalog lists](#catalog-lists) if that snapshot lacks them, which takes about a minute. Restart FairCare and confirm `/api/health` shows the restored ID before resuming the schedule. After a failed attempt the live manifest remains on the previous snapshot, so review the failure log and retry once the cause is resolved.

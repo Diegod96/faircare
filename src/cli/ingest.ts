@@ -41,6 +41,7 @@ import {
   PayerAliasesConfigSchema,
 } from "../shared/ingest-schemas.js";
 import type { Manifest, QualityMeasure } from "../shared/schemas.js";
+import { buildCatalogLists } from "./catalog-lists.js";
 import {
   CMS_DATASET_IDS,
   parseComplicationsCsv,
@@ -1029,6 +1030,13 @@ async function runLockedIngest(
 
   const db = await createDb();
   const conn = await db.connect();
+  let dbOpen = true;
+  const closeDb = () => {
+    if (!dbOpen) return;
+    dbOpen = false;
+    attemptCleanup(log, "close the DuckDB connection", () => conn.closeSync());
+    attemptCleanup(log, "close DuckDB", () => db.closeSync());
+  };
   const rss = new RssTracker();
   const workDir = join(dataDir, ".ingest-tmp", `${Date.now()}-${randomBytes(4).toString("hex")}`);
   mkdirSync(workDir, { recursive: true });
@@ -1216,10 +1224,16 @@ async function runLockedIngest(
         "facility_id, measure_id, reporting_period",
       );
       await writeRowsParquet(ctx, "financial_aid_policies", [], out("financial_aid_policies"));
-      recordTempDisk(ctx, dirBytes(staging));
       for (const table of Object.keys(PARQUET_TABLE_COLUMNS) as Table[]) {
         tableRows[table] = await parquetRowCount(conn, out(table));
       }
+      // The lists use their own database, so release this one's memory first.
+      closeDb();
+      await buildCatalogLists({
+        snapshot_id: snapshotId,
+        files: { items: out("items"), item_codes: out("item_codes"), rates: out("rates") },
+      });
+      recordTempDisk(ctx, dirBytes(staging));
       writeFileSync(
         join(staging, "ingest-report.json"),
         `${JSON.stringify({ ...report, status: "published", snapshot_id: snapshotId }, null, 2)}\n`,
@@ -1279,8 +1293,7 @@ async function runLockedIngest(
     };
   } finally {
     rss.stop();
-    attemptCleanup(log, "close the DuckDB connection", () => conn.closeSync());
-    attemptCleanup(log, "close DuckDB", () => db.closeSync());
+    closeDb();
     attemptCleanup(log, `remove ${workDir}`, () => {
       rmSync(workDir, { recursive: true, force: true });
       const tmpRoot = join(dataDir, ".ingest-tmp");

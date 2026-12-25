@@ -14,6 +14,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
+import { buildCatalogLists } from "../src/cli/catalog-lists.js";
 import {
   parseComplicationsCsv,
   parseGeneralInfoCsv,
@@ -673,6 +674,15 @@ describe("snapshot publication", () => {
           );
         }
 
+        const staged = (table: Table) => join(staging, `${table}.parquet`);
+        await buildCatalogLists({
+          snapshot_id: snapshotId,
+          files: {
+            items: staged("items"),
+            item_codes: staged("item_codes"),
+            rates: staged("rates"),
+          },
+        });
         const published = publishSnapshotFromStaging(dataDir, {
           snapshotId,
           stagingDir: staging,
