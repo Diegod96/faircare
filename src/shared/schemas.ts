@@ -221,14 +221,8 @@ export const ComparisonResultSchema = z.object({
   quality_distinguishable: z.boolean(),
   hospitals: z.array(HospitalResultSchema),
   unrated_hospitals: z.array(HospitalResultSchema),
-  excluded_rows: z.array(
-    z.object({
-      rate_id: z.string(),
-      mrf_id: z.string(),
-      amount_usd: z.number().nullable(),
-      reason: z.string(),
-    }),
-  ),
+  /** Rates for this code left out of the comparison, counted by the first rule each one failed. */
+  excluded_counts: z.array(z.object({ reason: z.string(), count: z.number().int() })),
 });
 export type ComparisonResult = z.infer<typeof ComparisonResultSchema>;
 

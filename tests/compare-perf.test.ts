@@ -62,12 +62,12 @@ describe("comparison results", () => {
   // One JSON line per row keeps every field, value and ordering exact. Recorded before candidates
   // were materialized, so any change in medians, ranks, exclusions, badges or aid fails here.
   const lines = async (query: CompareQueryInput) => {
-    const { hospitals, unrated_hospitals, excluded_rows, ...summary } = await compare(query);
+    const { hospitals, unrated_hospitals, excluded_counts, ...summary } = await compare(query);
     return [
       JSON.stringify(summary),
       ...hospitals.map((h) => `rated ${JSON.stringify(h)}`),
       ...unrated_hospitals.map((h) => `unrated ${JSON.stringify(h)}`),
-      ...excluded_rows.map((r) => `excluded ${JSON.stringify(r)}`),
+      ...excluded_counts.map((r) => `excluded ${JSON.stringify(r)}`),
     ];
   };
 
@@ -81,10 +81,10 @@ describe("comparison results", () => {
         "rated {"ccn":"990004","hospital_name":"Synthetic Summit Regional Hospital","health_system":"Synthetic Summit Regional","mrf_id":"M3","campus_names":["Summit Regional"],"shared_mrf_sibling":false,"mrf_median_usd":1600,"mrf_min_usd":1500,"mrf_max_usd":1700,"eligible_row_count":2,"price_percentile_rank":0.75,"quality":{"facility_id":"990004","measure_id":"PSI_90","measure_label":"Synthetic patient safety composite","score_raw":"0.7","score_numeric":0.7,"score_unit":"ratio","scope":"hospital_wide","direction":"lower_is_better","reporting_period":"2023-07-01/2025-06-30","compared_to_national":"No Different Than the National Rate","lower_estimate":0.6,"higher_estimate":0.8,"denominator":null,"footnote":null},"pareto_nondominated":true,"quality_note":null,"financial_aid":{"status":"unverified_draft","policy_url":"https://policies.synthetic-health.example/summit-aid.pdf"},"relaxed_badges":[],"latitude":39.9168,"longitude":-75.1714}",
         "rated {"ccn":"990005","hospital_name":"Synthetic Harbor Medical Center","health_system":null,"mrf_id":"M4","campus_names":["Harbor Medical"],"shared_mrf_sibling":false,"mrf_median_usd":1600,"mrf_min_usd":1600,"mrf_max_usd":1600,"eligible_row_count":1,"price_percentile_rank":0.75,"quality":{"facility_id":"990005","measure_id":"PSI_90","measure_label":"Synthetic patient safety composite","score_raw":"1.1","score_numeric":1.1,"score_unit":"ratio","scope":"hospital_wide","direction":"lower_is_better","reporting_period":"2023-07-01/2025-06-30","compared_to_national":"No Different Than the National Rate","lower_estimate":1.06,"higher_estimate":1.14,"denominator":null,"footnote":null},"pareto_nondominated":false,"quality_note":null,"financial_aid":null,"relaxed_badges":[],"latitude":39.9496,"longitude":-75.1456}",
         "unrated {"ccn":"993301","hospital_name":"Synthetic Orthopedic Specialty Hospital","health_system":null,"mrf_id":"M5","campus_names":["Orthopedic Specialty"],"shared_mrf_sibling":false,"mrf_median_usd":800,"mrf_min_usd":800,"mrf_max_usd":800,"eligible_row_count":1,"price_percentile_rank":0,"quality":null,"pareto_nondominated":null,"quality_note":null,"financial_aid":{"status":"unverified_draft","policy_url":"https://policies.synthetic-health.example/ortho-aid.pdf"},"relaxed_badges":[],"latitude":40.0021,"longitude":-75.2187}",
-        "excluded {"rate_id":"R03","mrf_id":"M1","amount_usd":300,"reason":"billing_class_mismatch"}",
-        "excluded {"rate_id":"R04","mrf_id":"M1","amount_usd":999999999,"reason":"sentinel_amount"}",
-        "excluded {"rate_id":"R05","mrf_id":"M1","amount_usd":250,"reason":"low_volume_allowed_amount"}",
-        "excluded {"rate_id":"R06","mrf_id":"M1","amount_usd":500,"reason":"package_item"}",
+        "excluded {"reason":"billing_class_mismatch","count":1}",
+        "excluded {"reason":"low_volume_allowed_amount","count":1}",
+        "excluded {"reason":"package_item","count":1}",
+        "excluded {"reason":"sentinel_amount","count":1}",
       ]
     `);
   });
@@ -99,11 +99,66 @@ describe("comparison results", () => {
         "rated {"ccn":"990004","hospital_name":"Synthetic Summit Regional Hospital","health_system":"Synthetic Summit Regional","mrf_id":"M3","campus_names":["Summit Regional"],"shared_mrf_sibling":false,"mrf_median_usd":1600,"mrf_min_usd":1500,"mrf_max_usd":1700,"eligible_row_count":2,"price_percentile_rank":0.75,"quality":{"facility_id":"990004","measure_id":"PSI_90","measure_label":"Synthetic patient safety composite","score_raw":"0.7","score_numeric":0.7,"score_unit":"ratio","scope":"hospital_wide","direction":"lower_is_better","reporting_period":"2023-07-01/2025-06-30","compared_to_national":"No Different Than the National Rate","lower_estimate":0.6,"higher_estimate":0.8,"denominator":null,"footnote":null},"pareto_nondominated":true,"quality_note":null,"financial_aid":{"status":"unverified_draft","policy_url":"https://policies.synthetic-health.example/summit-aid.pdf"},"relaxed_badges":[],"latitude":39.9168,"longitude":-75.1714}",
         "rated {"ccn":"990005","hospital_name":"Synthetic Harbor Medical Center","health_system":null,"mrf_id":"M4","campus_names":["Harbor Medical"],"shared_mrf_sibling":false,"mrf_median_usd":1600,"mrf_min_usd":1600,"mrf_max_usd":1600,"eligible_row_count":1,"price_percentile_rank":0.75,"quality":{"facility_id":"990005","measure_id":"PSI_90","measure_label":"Synthetic patient safety composite","score_raw":"1.1","score_numeric":1.1,"score_unit":"ratio","scope":"hospital_wide","direction":"lower_is_better","reporting_period":"2023-07-01/2025-06-30","compared_to_national":"No Different Than the National Rate","lower_estimate":1.06,"higher_estimate":1.14,"denominator":null,"footnote":null},"pareto_nondominated":false,"quality_note":null,"financial_aid":null,"relaxed_badges":[],"latitude":39.9496,"longitude":-75.1456}",
         "unrated {"ccn":"993301","hospital_name":"Synthetic Orthopedic Specialty Hospital","health_system":null,"mrf_id":"M5","campus_names":["Orthopedic Specialty"],"shared_mrf_sibling":false,"mrf_median_usd":800,"mrf_min_usd":800,"mrf_max_usd":800,"eligible_row_count":1,"price_percentile_rank":0,"quality":null,"pareto_nondominated":null,"quality_note":null,"financial_aid":{"status":"unverified_draft","policy_url":"https://policies.synthetic-health.example/ortho-aid.pdf"},"relaxed_badges":[],"latitude":40.0021,"longitude":-75.2187}",
-        "excluded {"rate_id":"R04","mrf_id":"M1","amount_usd":999999999,"reason":"sentinel_amount"}",
-        "excluded {"rate_id":"R05","mrf_id":"M1","amount_usd":250,"reason":"low_volume_allowed_amount"}",
-        "excluded {"rate_id":"R06","mrf_id":"M1","amount_usd":500,"reason":"package_item"}",
+        "excluded {"reason":"low_volume_allowed_amount","count":1}",
+        "excluded {"reason":"package_item","count":1}",
+        "excluded {"reason":"sentinel_amount","count":1}",
       ]
     `);
+  });
+
+  it("weighs repeated prices by how often each one appears", async () => {
+    const { columns, rows: source } = TABLES.rates;
+    const names = Object.keys(columns);
+    let copies = 0;
+    const copy = (id: string, changes: Record<string, string> = {}) => {
+      const row = source.find(([rateId]) => rateId === id) ?? [];
+      return names.map((name, i) =>
+        i === 0 ? `${id}-${copies++}` : (changes[name] ?? row[i] ?? null),
+      );
+    };
+    const rates = [
+      // M1: 1000 three times and 1200, plus 300 twice under another billing class.
+      ...[copy("R01"), copy("R01"), copy("R01"), copy("R02"), copy("R03"), copy("R03")],
+      // M3: 1500 twice and 1700, plus 1600 under another billing class.
+      ...[copy("R08"), copy("R08"), copy("R09")],
+      copy("R08", { billing_class: "professional", amount_usd: "1600.00" }),
+      // M4: the median falls on half a cent.
+      ...[copy("R10"), copy("R10", { amount_usd: "1600.01" })],
+    ];
+    const repeated = loadManifest(
+      await buildWorkedFixture(join(root, "repeated"), {
+        tableOverrides: { rates: { columns, rows: rates } },
+      }),
+    );
+    const summary = async (query: CompareQueryInput) => {
+      const r = await runComparison(db, repeated, query, [], []);
+      const hospitals = [...r.hospitals, ...r.unrated_hospitals].map((h) => [
+        h.mrf_id,
+        h.mrf_median_usd,
+        h.mrf_min_usd,
+        h.mrf_max_usd,
+        h.eligible_row_count,
+        h.price_percentile_rank,
+        h.relaxed_badges.length,
+      ]);
+      return { hospitals, excluded: r.excluded_counts };
+    };
+    expect(await summary(CPT_00100_QUERY)).toEqual({
+      hospitals: [
+        ["M1", 1000, 1000, 1200, 4, 0, 0],
+        ["M3", 1500, 1500, 1700, 3, 0.5, 0],
+        ["M4", 1600.005, 1600, 1600.01, 2, 1, 0],
+      ],
+      excluded: [{ reason: "billing_class_mismatch", count: 3 }],
+    });
+    expect(await summary(RELAXED)).toEqual({
+      hospitals: [
+        ["M1", 1000, 300, 1200, 6, 0, 1],
+        ["M3", 1550, 1500, 1700, 4, 0.5, 1],
+        ["M4", 1600.005, 1600, 1600.01, 2, 1, 0],
+      ],
+      excluded: [],
+    });
   });
 
   it("orders price files that tie on median and CCN by mrf_id", async () => {

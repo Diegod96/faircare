@@ -95,6 +95,7 @@ function itemCode(id: string, codeType: string, code: string) {
 const dir = mkdtempSync(join(tmpdir(), "faircare-drug-catalog-"));
 let db: DuckDBInstance;
 let snapshot: Snapshot;
+let drugTables: NonNullable<Parameters<typeof buildWorkedFixture>[1]>["tableOverrides"];
 
 beforeAll(async () => {
   const hcpcs = ["J0001", "J0002"].flatMap((code, n) =>
@@ -162,19 +163,22 @@ beforeAll(async () => {
     rate("package", "package", 140),
     rate("unmapped-relaxed", "legacy-null", 150, { payer: "unmapped:relaxed" }),
   ];
+  drugTables = {
+    items: { columns: TABLES.items.columns, rows: [...items, ...hcpcs].map(({ row }) => row) },
+    item_codes: {
+      columns: TABLES.item_codes.columns,
+      rows: [
+        ...hcpcs.map(({ id, code }) => itemCode(id, "HCPCS", code)),
+        ...items.map(({ id, code }) => itemCode(id, "NDC", code)),
+        itemCode("different-signature", "CPT", CROSS_CODE),
+        itemCode("package", "NDC", PACKAGE_DRUG),
+      ],
+    },
+  };
   await buildWorkedFixture(dir, {
     snapshotId: "synthetic-drug-catalog",
     tableOverrides: {
-      items: { columns: TABLES.items.columns, rows: [...items, ...hcpcs].map(({ row }) => row) },
-      item_codes: {
-        columns: TABLES.item_codes.columns,
-        rows: [
-          ...hcpcs.map(({ id, code }) => itemCode(id, "HCPCS", code)),
-          ...items.map(({ id, code }) => itemCode(id, "NDC", code)),
-          itemCode("different-signature", "CPT", CROSS_CODE),
-          itemCode("package", "NDC", PACKAGE_DRUG),
-        ],
-      },
+      ...drugTables,
       rates: { columns: TABLES.rates.columns, rows: rates },
     },
   });
@@ -196,7 +200,12 @@ async function catalogFor(code: string) {
 
 type BillingOption = CatalogResult["procedures"][number]["available_drug_billing"][number];
 
-function compareDrug(code: string, option: BillingOption | undefined, relaxSignature = false) {
+function compareDrug(
+  code: string,
+  option: BillingOption | undefined,
+  relaxSignature = false,
+  from = snapshot,
+) {
   if (!option) throw new Error(`Missing drug billing option for ${code}`);
   const query = CompareQuerySchema.parse({
     ...CPT_00100_QUERY,
@@ -205,7 +214,7 @@ function compareDrug(code: string, option: BillingOption | undefined, relaxSigna
     ...option,
     ...(relaxSignature ? { tier: "relaxed", relaxed_dimensions: ["code_set_signature"] } : {}),
   });
-  return runComparison(db, snapshot, query, [], []);
+  return runComparison(db, from, query, [], []);
 }
 
 describe("drug billing catalog", () => {
@@ -394,13 +403,20 @@ describe("drug billing catalog", () => {
         overlapsStrict ? { M3: 100, M4: 120 } : { M3: option.drug_unit === null ? 110 : 130 },
       );
     }
-    const strict = await compareDrug(RELAXED_DRUG, procedure.available_drug_billing[0]);
-    expect(strict.excluded_rows).toContainEqual(
-      expect.objectContaining({
-        rate_id: "legacy-duplicate",
-        reason: "code_set_signature_mismatch",
+    // The legacy copy at M4 matches in every other field, so only its signature keeps it out.
+    const legacyRates = {
+      columns: TABLES.rates.columns,
+      rows: [rate("legacy-duplicate", "legacy-duplicate", 120)],
+    };
+    const legacyOnly = loadManifest(
+      await buildWorkedFixture(join(dir, "legacy-only"), {
+        tableOverrides: { ...drugTables, rates: legacyRates },
       }),
     );
+    const option = procedure.available_drug_billing[0];
+    const alone = await compareDrug(RELAXED_DRUG, option, false, legacyOnly);
+    expect(alone.price_cohort_n).toBe(0);
+    expect(alone.excluded_counts).toEqual([{ reason: "code_set_signature_mismatch", count: 1 }]);
 
     const { procedures } = await runCatalogQuery(db, snapshot, { q: CROSS_CODE, code_type: "CPT" });
     expect(procedures).toMatchObject([
