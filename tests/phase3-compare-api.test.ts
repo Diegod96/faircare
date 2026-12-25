@@ -459,8 +459,21 @@ const compare = (query: CompareQueryInput) =>
 const allHospitals = (r: ComparisonResult) => [...r.hospitals, ...r.unrated_hospitals];
 const mediansByMrf = (r: ComparisonResult) =>
   Object.fromEntries(allHospitals(r).map((h) => [h.mrf_id, h.mrf_median_usd]));
-const reasonsById = (r: ComparisonResult) =>
-  Object.fromEntries(r.excluded_rows.map((e) => [e.rate_id, e.reason]));
+const reasonCounts = (r: ComparisonResult) =>
+  Object.fromEntries(r.excluded_counts.map((e) => [e.reason, e.count]));
+
+/** Why `query` leaves out one PHASE3 rate, compared from a snapshot holding only that rate. */
+async function excludedAlone(rateId: string, query: CompareQueryInput) {
+  const rows = PHASE3_TABLES?.rates?.rows.filter(([id]) => id === rateId) ?? [];
+  const rates = { columns: RATE_COLUMNS, rows };
+  expect(rates.rows).toHaveLength(1);
+  const dir = await buildWorkedFixture(mkdtempSync(join(root, "alone-")), {
+    tableOverrides: { ...PHASE3_TABLES, rates },
+  });
+  const r = await runComparison(db, loadManifest(dir), query, [], []);
+  expect(r.price_cohort_n).toBe(0);
+  return r.excluded_counts;
+}
 
 function url(path: string, params: Record<string, string | string[] | null | undefined>) {
   const sp = new URLSearchParams();
@@ -530,26 +543,21 @@ describe("schema reconciliation", () => {
   );
 
   it("keeps a v2 999999999 sentinel (amount_usd NULL) out of the cohort without failing", async () => {
-    const r = await compare({ ...Q, amount_basis: "v2_estimated_amount" });
+    const query = { ...Q, amount_basis: "v2_estimated_amount" } as const;
+    const r = await compare(query);
     expect(mediansByMrf(r)).toEqual({ MA: 950, MB: 1350 });
-    expect(r.excluded_rows).toContainEqual({
-      rate_id: "RS",
-      mrf_id: "MA",
-      amount_usd: null,
-      reason: "sentinel_amount",
-    });
+    expect(reasonCounts(r)).toMatchObject({ sentinel_amount: 1 });
+    // RS has a NULL amount. Its sentinel flag must win over "missing_amount".
+    const amount = Object.keys(RATE_COLUMNS).indexOf("amount_usd");
+    expect(PHASE3_TABLES?.rates?.rows.find(([id]) => id === "RS")?.[amount]).toBeNull();
+    expect(await excludedAlone("RS", query)).toEqual([{ reason: "sentinel_amount", count: 1 }]);
 
     const res = await app.request(
       url("/api/compare", { ...Q, amount_basis: "v2_estimated_amount", snapshot_id: SNAP }),
     );
     expect(res.status).toBe(200);
     const body = (await res.json()) as ComparisonResult;
-    expect(body.excluded_rows).toContainEqual({
-      rate_id: "RS",
-      mrf_id: "MA",
-      amount_usd: null,
-      reason: "sentinel_amount",
-    });
+    expect(body.excluded_counts).toEqual(r.excluded_counts);
     expect(body.price_cohort_n).toBe(2);
   });
 });
@@ -564,12 +572,15 @@ describe("Strict vs Relaxed tier (COMPARABILITY_POLICY_V1)", () => {
     expect(r.policy_tier).toBe("strict");
     expect(r.relaxed_dimensions).toEqual([]);
     expect(mediansByMrf(r)).toEqual({ MA: 1000, MB: 1400 });
-    expect(reasonsById(r)).toMatchObject({
+    for (const [id, reason] of Object.entries({
       RC1: "setting_mismatch",
       RD1: "billing_class_mismatch",
       RAM: "methodology_mismatch",
       RD2: "code_set_signature_mismatch",
-    });
+    })) {
+      expect(reasonCounts(r), id).toHaveProperty(reason);
+      expect(await excludedAlone(id, Q), id).toEqual([{ reason, count: 1 }]);
+    }
     expect(allHospitals(r).every((h) => h.relaxed_badges.length === 0)).toBe(true);
   });
 
@@ -587,13 +598,11 @@ describe("Strict vs Relaxed tier (COMPARABILITY_POLICY_V1)", () => {
     expect(body.relaxed_dimensions).toEqual(["setting", "billing_class"]);
     expect(body.price_cohort_n).toBe(4);
     expect(mediansByMrf(body)).toEqual({ MA: 1000, MB: 1400, MC: 1100, MD: 1200 });
-    const reasons = reasonsById(body);
-    expect(reasons).toMatchObject({
-      RAM: "methodology_mismatch",
-      RD2: "code_set_signature_mismatch",
-    });
-    expect(reasons).not.toHaveProperty("RC1");
-    expect(reasons).not.toHaveProperty("RD1");
+    // RAM and RD2 stay out. RC1 and RD1 are admitted, so their reasons are gone.
+    const reasons = reasonCounts(body);
+    expect(reasons).toMatchObject({ methodology_mismatch: 1, code_set_signature_mismatch: 1 });
+    expect(reasons).not.toHaveProperty("setting_mismatch");
+    expect(reasons).not.toHaveProperty("billing_class_mismatch");
     expect(Object.fromEntries(allHospitals(body).map((h) => [h.ccn, h.relaxed_badges]))).toEqual({
       "990101": [],
       "990102": [],
@@ -758,7 +767,7 @@ function comparisonOf(
     quality_distinguishable: rated.every((h) => h.quality_note === null),
     hospitals: rated,
     unrated_hospitals: unrated,
-    excluded_rows: [],
+    excluded_counts: [],
     ...extra,
   };
 }

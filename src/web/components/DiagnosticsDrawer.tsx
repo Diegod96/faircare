@@ -23,10 +23,7 @@ export function DiagnosticsDrawer({
   brief?: Pick<BriefResponse, "mode" | "attempts">;
   coverageMode?: InsuranceMode | null;
 }) {
-  const byReason = new Map<string, number>();
-  for (const r of comparison?.excluded_rows ?? []) {
-    byReason.set(r.reason, (byReason.get(r.reason) ?? 0) + 1);
-  }
+  const excluded = comparison?.excluded_counts ?? [];
   const ms = (v: number | null) => (v === null ? "—" : `${v} ms`);
   return (
     <details className="card text-sm" data-testid="diagnostics">
@@ -56,16 +53,14 @@ export function DiagnosticsDrawer({
         <dd>{brief ? `${brief.mode} (attempts: ${brief.attempts})` : "—"}</dd>
         <dt>excluded_rows</dt>
         <dd>
-          {comparison?.excluded_rows.length ?? 0}
-          {byReason.size > 0 && (
+          {excluded.reduce((total, e) => total + e.count, 0)}
+          {excluded.length > 0 && (
             <ul>
-              {[...byReason]
-                .sort(([a], [b]) => a.localeCompare(b))
-                .map(([reason, n]) => (
-                  <li key={reason}>
-                    {reason}: {n}
-                  </li>
-                ))}
+              {excluded.map(({ reason, count }) => (
+                <li key={reason}>
+                  {reason}: {count}
+                </li>
+              ))}
             </ul>
           )}
         </dd>

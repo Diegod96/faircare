@@ -121,7 +121,7 @@ function cohort(overlap: boolean): ComparisonResult {
     quality_distinguishable: rated.every((h) => h.quality_note === null),
     hospitals: rated,
     unrated_hospitals: [hospital("993301", 900, { latitude: null, longitude: null })],
-    excluded_rows: [],
+    excluded_counts: [],
   };
 }
 

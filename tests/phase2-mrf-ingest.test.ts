@@ -1468,9 +1468,17 @@ describe("runIngest", () => {
         ["990002", 750],
       ]);
       expect(result.unrated_hospitals.every((h) => h.shared_mrf_sibling)).toBe(true);
-      expect(
-        result.excluded_rows.map((r) => r.amount_usd).sort((a, b) => (a ?? -1) - (b ?? -1)),
-      ).toEqual([800, 810, 1500]);
+      // Of the four stored amounts only 750 is eligible, which leaves these three excluded.
+      const amounts = await withConnection(db, async (conn) =>
+        (
+          await conn.runAndReadAll(
+            `SELECT amount_usd::DOUBLE AS usd FROM read_parquet(${sqlString(snapshot.files.rates)}) ORDER BY usd`,
+          )
+        ).getRowObjectsJS(),
+      );
+      expect(amounts.map((r) => r.usd)).toEqual([750, 800, 810, 1500]);
+      expect(result.unrated_hospitals.map((h) => h.eligible_row_count)).toEqual([1, 1]);
+      expect(result.excluded_counts.reduce((total, e) => total + e.count, 0)).toBe(3);
     } finally {
       db.closeSync();
     }
