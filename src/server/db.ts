@@ -14,6 +14,8 @@ const ENV_LIMITS = [
 /** Optional DuckDB limits outside Vercel. Unset or blank variables keep DuckDB's defaults. */
 function envLimits(): Record<string, string> {
   const limits: Record<string, string> = {};
+  // Vercel builds call createDb() without the runtime's fixed limits.
+  if (process.env.VERCEL) return limits;
   for (const [name, setting, pattern, hint] of ENV_LIMITS) {
     const value = process.env[name]?.trim();
     if (!value) continue;

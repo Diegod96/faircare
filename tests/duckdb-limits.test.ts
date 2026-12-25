@@ -1,4 +1,8 @@
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { stageSnapshot } from "../src/cli/vercel-build.js";
 import { createDb, withConnection } from "../src/server/db.js";
 
 const MEMORY = "FAIRCARE_DUCKDB_MEMORY_LIMIT";
@@ -6,7 +10,7 @@ const THREADS = "FAIRCARE_DUCKDB_THREADS";
 const SPILL = "FAIRCARE_DUCKDB_MAX_TEMP_SIZE";
 
 beforeEach(() => {
-  for (const name of [MEMORY, THREADS, SPILL]) vi.stubEnv(name, undefined);
+  for (const name of ["VERCEL", MEMORY, THREADS, SPILL]) vi.stubEnv(name, undefined);
 });
 afterEach(() => vi.unstubAllEnvs());
 
@@ -63,4 +67,20 @@ it("keeps the fixed Vercel limits when the variables are set", async () => {
   vi.stubEnv(THREADS, "3");
   vi.stubEnv(SPILL, "2GiB");
   expect(await settings({ vercel: true })).toEqual(fixed);
+});
+
+it("ignores the variables in a Vercel build, which keeps DuckDB's defaults", async () => {
+  const defaults = await settings();
+  vi.stubEnv("VERCEL", "1");
+  vi.stubEnv(MEMORY, "lots");
+  vi.stubEnv(THREADS, "0");
+  vi.stubEnv(SPILL, "-1GB");
+  const root = mkdtempSync(join(tmpdir(), "faircare-limits-"));
+  try {
+    await stageSnapshot(root, {});
+    expect(existsSync(join(root, "dist/vercel-snapshot/manifest.json"))).toBe(true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+  expect(await settings()).toEqual(defaults);
 });
