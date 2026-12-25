@@ -220,6 +220,8 @@ describe("catalog search ranking", () => {
 
   it.each([{}, { limit: 1 }, { limit: 3 }, { cms70_only: true }, { code_type: "CPT" }])(
     "matches a full scan for every query with %j",
+    // 19 searches, each checked against an unindexed scan, take over 4 s on CircleCI.
+    { timeout: 30_000 },
     async (filter) => {
       const queries = [undefined, "   ", "70450", "704", "0", "ct head", "CT  head!!", "haed ct"];
       queries.push("colonscopy", "colonoscopy biopsi", "insuln glargin", "knee replacment");

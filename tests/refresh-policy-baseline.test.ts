@@ -334,7 +334,9 @@ describe("policy configuration in a running API", () => {
 });
 
 describe("refresh policy baseline", () => {
-  it("keeps A's published baseline when review moves to B and the hospital serves C", async () => {
+  it("keeps A's published baseline when review moves to B and the hospital serves C", {
+    timeout: 30_000,
+  }, async () => {
     const initial = await runRefresh(options(), stagedSteps(A));
     expect(initial).toMatchObject({ status: "activated" });
     expect(publishedBaseline(initial.run_id)).toEqual({

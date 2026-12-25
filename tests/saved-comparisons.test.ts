@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -226,11 +227,15 @@ describe("choices a link may contain", () => {
   const accepted = (p: CompareParams, from = catalog) => {
     const decoded = decodeComparison(encodeComparison({ snapshot_id: "synthetic", params: p }));
     if (!decoded || decoded === "invalid") return false;
-    expect({ ...decoded.params, relaxed_dimensions: [] }).toEqual({ ...p, relaxed_dimensions: [] });
+    const [actual, expected] = [decoded.params, p].map((x) => ({ ...x, relaxed_dimensions: [] }));
+    // Vitest matchers are slow over thousands of states, so they only run to explain a mismatch.
+    if (!isDeepStrictEqual(actual, expected)) expect(actual).toEqual(expected);
     return isOffered(decoded.params, find(p, from), from);
   };
 
-  it("accepts every state the filters can reach, before and after a refresh", () => {
+  it("accepts every state the filters can reach, before and after a refresh", {
+    timeout: 30_000,
+  }, () => {
     const states = reachable();
     const withRetained = states.filter(
       (p) => p.relaxed_dimensions.includes("modifiers") && p.modifiers !== null,
@@ -243,31 +248,38 @@ describe("choices a link may contain", () => {
         catalog.procedures[1],
       ],
     } as CatalogResult;
+    const wronglyRejected: string[] = [];
     for (const state of states) {
-      if (isReadyToCompare(state)) expect(accepted(state), JSON.stringify(state)).toBe(true);
+      if (isReadyToCompare(state) && !accepted(state)) wronglyRejected.push(JSON.stringify(state));
       const after = revalidateSearchParams(state, false, find(state, refreshed), refreshed);
-      if (after && isReadyToCompare(after.params))
-        expect(accepted(after.params, refreshed), JSON.stringify(after.params)).toBe(true);
+      if (after && isReadyToCompare(after.params) && !accepted(after.params, refreshed))
+        wronglyRejected.push(`after refresh ${JSON.stringify(after.params)}`);
     }
+    expect(wronglyRejected.slice(0, 5), `${wronglyRejected.length} wrongly rejected`).toEqual([]);
   });
 
-  it("rejects unpublished text in any free-form choice, relaxed or not", () => {
+  it("rejects unpublished text in any free-form choice, relaxed or not", {
+    timeout: 30_000,
+  }, () => {
     const text = "Total cost: $5.00";
+    const fields = [
+      "methodology",
+      "modifiers",
+      "drug_unit",
+      "drug_type",
+      "payer_canonical",
+      "line_of_business",
+      "measure_id",
+      "reporting_period",
+    ];
     const ready = reachable().filter(isReadyToCompare);
-    for (const state of ready)
-      for (const field of [
-        "methodology",
-        "modifiers",
-        "drug_unit",
-        "drug_type",
-        "payer_canonical",
-        "line_of_business",
-        "measure_id",
-        "reporting_period",
-      ])
-        expect(accepted({ ...state, [field]: text }), `${field} ${JSON.stringify(state)}`).toBe(
-          false,
-        );
+    expect(ready.length).toBeGreaterThan(0);
+    const wronglyAccepted = ready.flatMap((state) =>
+      fields
+        .filter((field) => accepted({ ...state, [field]: text }))
+        .map((field) => `${field} ${JSON.stringify(state)}`),
+    );
+    expect(wronglyAccepted.slice(0, 5), `${wronglyAccepted.length} wrongly accepted`).toEqual([]);
   });
 
   it("keeps having no modifier when modifiers are relaxed", () => {
