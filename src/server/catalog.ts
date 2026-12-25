@@ -115,13 +115,28 @@ selected AS (
   ORDER BY match_score DESC, is_cms70 DESC, available_mrf_count DESC, billing_code, code_type
   LIMIT $limit
 ),
+-- One code can match millions of rates that repeat a few contexts. Keep each context once, and give
+-- rates that cannot be a drug billing option no billing details, before collecting the lists.
 selected_rates AS (
-  SELECT p.code_type, p.billing_code, i.setting, i.code_set_signature, i.drug_unit, i.drug_type,
-    i.is_package, r.amount_basis, r.billing_class, r.methodology, r.modifiers, r.payer_canonical,
-    r.line_of_business, r.amount_usd, r.low_volume
-  FROM selected p JOIN item_codes c USING (code_type, billing_code)
-  JOIN items i USING (item_id) JOIN rates r USING (item_id)
-  WHERE ${AVAILABLE_RATE}
+  SELECT DISTINCT code_type, billing_code, amount_basis, setting, billing_class, methodology,
+    CASE WHEN selectable THEN strict_signature END AS strict_signature,
+    CASE WHEN selectable THEN struct_pack(payer_canonical := payer_canonical,
+      line_of_business := line_of_business, amount_basis := amount_basis, setting := setting,
+      billing_class := billing_class, methodology := methodology, modifiers := modifiers,
+      drug_unit := drug_unit, drug_type := drug_type) END AS billing
+  FROM (
+    SELECT p.code_type, p.billing_code, i.setting, i.drug_unit, i.drug_type, r.amount_basis,
+      r.billing_class, r.methodology, r.modifiers, r.payer_canonical, r.line_of_business,
+      i.code_set_signature IS NOT DISTINCT FROM (p.code_type || ':' || p.billing_code) AS strict_signature,
+      ${SELECTABLE_PAYER}
+        AND NOT coalesce(i.is_package, false) AND NOT coalesce(r.low_volume, false)
+        AND r.amount_usd <> ${COMPARABILITY_POLICY_V1.sentinel_amount_usd}
+        AND r.amount_basis IS NOT NULL AND i.setting IS NOT NULL AND r.billing_class IS NOT NULL
+        AND i.drug_unit IS DISTINCT FROM '' AND i.drug_type IS DISTINCT FROM '' AS selectable
+    FROM selected p JOIN item_codes c USING (code_type, billing_code)
+    JOIN items i USING (item_id) JOIN rates r USING (item_id)
+    WHERE ${AVAILABLE_RATE}
+  )
 ),
 facets AS (
   SELECT code_type, billing_code,
@@ -132,27 +147,13 @@ facets AS (
   FROM selected_rates
   GROUP BY code_type, billing_code
 ),
-drug_options AS (
-  SELECT r.code_type, r.billing_code, r.drug_unit, r.drug_type,
-    r.code_set_signature IS NOT DISTINCT FROM (r.code_type || ':' || r.billing_code) AS strict_signature,
-    struct_pack(payer_canonical := r.payer_canonical, line_of_business := r.line_of_business,
-      amount_basis := r.amount_basis, setting := r.setting, billing_class := r.billing_class,
-      methodology := r.methodology, modifiers := r.modifiers,
-      drug_unit := r.drug_unit, drug_type := r.drug_type) AS billing
-  FROM selected_rates r
-  WHERE ${SELECTABLE_PAYER}
-    AND NOT coalesce(r.is_package, false) AND NOT coalesce(r.low_volume, false)
-    AND r.amount_usd <> ${COMPARABILITY_POLICY_V1.sentinel_amount_usd}
-    AND r.amount_basis IS NOT NULL AND r.setting IS NOT NULL AND r.billing_class IS NOT NULL
-    AND r.drug_unit IS DISTINCT FROM '' AND r.drug_type IS DISTINCT FROM ''
-),
 drug_billing AS (
   SELECT code_type, billing_code,
     list(DISTINCT billing ORDER BY billing) FILTER (WHERE strict_signature) AS strict_options,
     list(DISTINCT billing ORDER BY billing) FILTER (WHERE NOT strict_signature) AS relaxed_options
-  FROM drug_options
+  FROM selected_rates WHERE billing IS NOT NULL
   GROUP BY code_type, billing_code
-  HAVING code_type = 'NDC' OR bool_or(drug_unit IS NOT NULL OR drug_type IS NOT NULL)
+  HAVING code_type = 'NDC' OR bool_or(billing.drug_unit IS NOT NULL OR billing.drug_type IS NOT NULL)
 )
 SELECT p.*, f.available_amount_bases, f.available_settings, f.available_billing_classes,
   f.available_methodologies, coalesce(d.strict_options, []) AS available_drug_billing,
