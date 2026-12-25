@@ -1,14 +1,40 @@
 import { type DuckDBConnection, DuckDBInstance } from "@duckdb/node-api";
 import type { Snapshot } from "./manifest.js";
 
-export function createDb({ vercel = false } = {}): Promise<DuckDBInstance> {
+// Checked here because DuckDB reads "-1GB" as unlimited and "1.5" threads as 2, and its own errors
+// do not name the setting. The digit caps keep every accepted value within what DuckDB can parse.
+const SIZE = /^[1-9]\d{0,6} ?[MGT]i?B$/i;
+const SIZE_HINT = "a whole number with a unit of MB, GB or TB, such as 1GB or 1536MB";
+const ENV_LIMITS = [
+  ["FAIRCARE_DUCKDB_MEMORY_LIMIT", "memory_limit", SIZE, SIZE_HINT],
+  ["FAIRCARE_DUCKDB_THREADS", "threads", /^[1-9]\d{0,3}$/, "a whole number from 1 to 9999"],
+  ["FAIRCARE_DUCKDB_MAX_TEMP_SIZE", "max_temp_directory_size", SIZE, SIZE_HINT],
+] as const;
+
+/** Optional DuckDB limits outside Vercel. Unset or blank variables keep DuckDB's defaults. */
+function envLimits(): Record<string, string> {
+  const limits: Record<string, string> = {};
+  // Vercel builds call createDb() without the runtime's fixed limits.
+  if (process.env.VERCEL) return limits;
+  for (const [name, setting, pattern, hint] of ENV_LIMITS) {
+    const value = process.env[name]?.trim();
+    if (!value) continue;
+    if (!pattern.test(value)) throw new Error(`${name} must be ${hint}; got "${value}"`);
+    limits[setting] = value;
+  }
+  return limits;
+}
+
+export async function createDb({ vercel = false } = {}): Promise<DuckDBInstance> {
   return DuckDBInstance.create(":memory:", {
-    ...(vercel && {
-      threads: "1",
-      memory_limit: "1GB",
-      max_temp_directory_size: "384MB",
-      temp_directory: `/tmp/faircare-duckdb-${process.pid}`,
-    }),
+    ...(vercel
+      ? {
+          threads: "1",
+          memory_limit: "1GB",
+          max_temp_directory_size: "384MB",
+          temp_directory: `/tmp/faircare-duckdb-${process.pid}`,
+        }
+      : envLimits()),
     autoinstall_known_extensions: "false",
     autoload_known_extensions: "false",
   });
