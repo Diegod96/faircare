@@ -1,6 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { type ReactNode, useEffect, useId, useRef, useState } from "react";
-import type { ComparisonResult } from "../../shared/schemas.js";
+import type { ComparisonResult, ProvenanceResult } from "../../shared/schemas.js";
 import {
   type CompareParams,
   fetchProvenance,
@@ -53,9 +53,24 @@ const SAVE_MESSAGE: Record<SaveResult, string> = {
     "Couldn't save. Your browser's storage is full or blocked. You can share a link to keep this comparison instead.",
 };
 
+/** The price files behind every hospital shown, or null when any is missing or from other data. */
+function completeSources(c: ComparisonResult, sources: ProvenanceResult | undefined) {
+  if (sources?.snapshot_id !== c.snapshot_id) return null;
+  const files = new Set([...c.hospitals, ...c.unrated_hospitals].map((h) => h.mrf_id));
+  const mrf_sources = sources.mrf_sources.filter((s) => files.has(s.mrf_id));
+  return new Set(mrf_sources.map((s) => s.mrf_id)).size === files.size
+    ? { ...sources, mrf_sources }
+    : null;
+}
+
 /** Share, save and print the comparison on screen. */
 export function ComparisonActions(
-  props: Shown & { onSave: (link: string) => SaveResult; onRefreshSnapshot: () => void },
+  props: Shown & {
+    /** False once the user has asked for a different comparison than the one still shown. */
+    current: boolean;
+    onSave: (link: string) => SaveResult;
+    onRefreshSnapshot: () => void;
+  },
 ) {
   const { comparison, query } = props;
   const link = encodeComparison({ snapshot_id: comparison.snapshot_id, params: query });
@@ -78,10 +93,23 @@ export function ComparisonActions(
     setReadyToPrint(undefined);
     window.print();
   }, [readyToPrint, sources.data]);
+  // The request a print is waiting for; null when idle or cancelled by a new choice.
+  const printRequest = useRef<symbol>(null);
+  useEffect(() => {
+    if (props.current) return;
+    printRequest.current = null;
+    setReadyToPrint(undefined);
+    setMessage(null);
+  }, [props.current]);
   const print = async () => {
+    if (printRequest.current) return;
+    const request = Symbol();
+    printRequest.current = request;
     setMessage("Loading price sources to print…");
     const result = await sources.refetch();
-    if (result.isSuccess) {
+    if (request !== printRequest.current) return;
+    printRequest.current = null;
+    if (result.isSuccess && completeSources(comparison, result.data.data)) {
       setMessage(null);
       setReadyToPrint(result.data);
     } else if (friendlyError(result.error) === SNAPSHOT_UPDATED_MESSAGE) {
@@ -181,28 +209,19 @@ export function ComparisonActions(
 /** Paper-only: the full set of choices, plus where and when each price was published. */
 export function PrintDetails(props: Shown) {
   const { comparison: c } = props;
-  const sources = usePrintSources(props).data?.data;
-  const files = new Set([...c.hospitals, ...c.unrated_hospitals].map((h) => h.mrf_id));
+  const sources = completeSources(c, usePrintSources(props).data?.data);
   return (
     <div className="hidden space-y-4 text-sm print:block">
       <section className="break-inside-avoid space-y-2">
         <h2 className="text-lg font-semibold">About this comparison</h2>
         <Choices {...props} />
         {sources && <p>Data snapshot created: {sources.created_at.slice(0, 10)}</p>}
-        {c.quality_distinguishable && c.hospitals.some((h) => h.pareto_nondominated) && (
-          <p>“On frontier” means no other hospital is both cheaper and better rated.</p>
-        )}
       </section>
-      {files.size > 0 && (
+      {c.price_cohort_n > 0 && (
         <section className="space-y-2">
           <h2 className="text-lg font-semibold">Price sources</h2>
           {sources ? (
-            <ProvenanceDetails
-              data={{
-                ...sources,
-                mrf_sources: sources.mrf_sources.filter((s) => files.has(s.mrf_id)),
-              }}
-            />
+            <ProvenanceDetails data={sources} />
           ) : (
             <p>Sources aren't included. Use the Print button in FairCare to add them.</p>
           )}

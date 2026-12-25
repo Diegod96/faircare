@@ -1,6 +1,23 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { CatalogResult } from "../src/shared/schemas.js";
 import type { CompareParams } from "../src/web/api.js";
-import type { Procedure } from "../src/web/format.js";
+import { SavedComparisons } from "../src/web/components/SavedComparisons.js";
+import {
+  compareContextLabel,
+  deriveInitialParams,
+  drugBillingOptions,
+  drugModifierOptions,
+  isReadyToCompare,
+  type Procedure,
+  revalidateSearchParams,
+  type SearchParams,
+  syncParamsForAmountBasis,
+  syncParamsForDrugBilling,
+  syncParamsForPayer,
+  syncParamsForProcedure,
+} from "../src/web/format.js";
 import {
   decodeComparison,
   describeChoices,
@@ -106,6 +123,195 @@ describe("comparison links", () => {
   });
 });
 
+describe("choices a link may contain", () => {
+  const option = (over: object) => ({
+    payer_canonical: "payer_a",
+    line_of_business: "commercial",
+    amount_basis: "negotiated_dollar",
+    setting: "outpatient",
+    billing_class: "facility",
+    methodology: "fee_schedule",
+    modifiers: null,
+    drug_unit: "1",
+    drug_type: "ML",
+    ...over,
+  });
+  const procedure = (code_type: string, billing_code: string, over: object = {}) => ({
+    code_type,
+    billing_code,
+    consumer_label: null,
+    description: null,
+    is_cms70: false,
+    cms70_category: null,
+    available_mrf_count: 2,
+    available_amount_bases: ["negotiated_dollar", "discounted_cash", "gross_charge"],
+    available_settings: ["inpatient", "outpatient"],
+    available_billing_classes: ["facility", "professional"],
+    available_methodologies: [null, "case_rate", "fee_schedule"],
+    available_drug_billing: [],
+    match_score: 0,
+    ...over,
+  });
+  const drugProc = procedure("NDC", "1", {
+    available_drug_billing: [
+      option({ modifiers: "JW" }),
+      option({ modifiers: "JW", drug_unit: "10" }),
+      option({ modifiers: "JZ", drug_type: "UN" }),
+      option({ methodology: "case_rate" }),
+      option({ setting: "inpatient", modifiers: "26", drug_unit: null, drug_type: null }),
+      option({
+        payer_canonical: "self_pay",
+        line_of_business: "self_pay",
+        amount_basis: "discounted_cash",
+        methodology: null,
+      }),
+    ],
+    available_relaxed_drug_billing: [option({ modifiers: "TB", drug_unit: "2" })],
+  });
+  const catalog = {
+    snapshot_id: "synthetic",
+    is_synthetic_demo: true,
+    procedures: [drugProc, procedure("CPT", "2")],
+    payers: [
+      ["payer_a", "commercial"],
+      ["payer_b", "medicaid"],
+      ["self_pay", "self_pay"],
+      ["hospital_standard", "other"],
+    ].map(([payer_canonical, line_of_business]) => ({
+      payer_canonical,
+      line_of_business,
+      mrf_count: 1,
+    })),
+    measures: [
+      { measure_id: "PSI_90", reporting_period: "2024", rated_distinct_mrf_count: 2 },
+      { measure_id: "OTHER", reporting_period: "2023", rated_distinct_mrf_count: 1 },
+    ],
+  } as unknown as CatalogResult;
+  const find = (p: SearchParams, from = catalog) =>
+    from.procedures.find((x) => x.billing_code === p.billing_code) as Procedure;
+
+  /** Every next state one control in the filters can produce. */
+  function nextStates(p: SearchParams): SearchParams[] {
+    const proc = find(p);
+    const sync = (over: Partial<CompareParams>) =>
+      syncParamsForDrugBilling({ ...p, ...over } as CompareParams, proc);
+    const dims = ["modifiers", "drug_unit", "code_set_signature", "methodology"] as const;
+    return [
+      ...catalog.procedures.map((x) => syncParamsForProcedure(p, x, catalog)),
+      ...catalog.payers.map((x) => syncParamsForPayer(p, x, proc)),
+      ...(["negotiated_dollar", "discounted_cash", "gross_charge"] as const).map((x) =>
+        syncParamsForAmountBasis(p, x, proc, catalog.payers),
+      ),
+      ...(["inpatient", "outpatient"] as const).map((setting) => sync({ setting })),
+      ...proc.available_methodologies.map((methodology) => sync({ methodology })),
+      ...drugModifierOptions(proc, p as CompareParams).map((modifiers) => sync({ modifiers })),
+      ...drugBillingOptions(proc, p as CompareParams).map((pair) => ({ ...p, ...pair })),
+      sync({ tier: "strict", relaxed_dimensions: [] }),
+      ...dims.flatMap((dim) => {
+        const on = p.relaxed_dimensions.includes(dim);
+        const relaxed_dimensions = on
+          ? p.relaxed_dimensions.filter((d) => d !== dim)
+          : [...p.relaxed_dimensions, dim];
+        return relaxed_dimensions.length ? [sync({ tier: "relaxed", relaxed_dimensions })] : [];
+      }),
+    ];
+  }
+  function reachable() {
+    const start = deriveInitialParams(catalog) as SearchParams;
+    const seen = new Map([[JSON.stringify(start), start]]);
+    for (const state of seen.values())
+      for (const next of nextStates(state)) seen.set(JSON.stringify(next), next);
+    return [...seen.values()];
+  }
+  const accepted = (p: CompareParams, from = catalog) => {
+    const decoded = decodeComparison(encodeComparison({ snapshot_id: "synthetic", params: p }));
+    if (!decoded || decoded === "invalid") return false;
+    expect({ ...decoded.params, relaxed_dimensions: [] }).toEqual({ ...p, relaxed_dimensions: [] });
+    return isOffered(decoded.params, find(p, from), from);
+  };
+
+  it("accepts every state the filters can reach, before and after a refresh", () => {
+    const states = reachable();
+    const withRetained = states.filter(
+      (p) => p.relaxed_dimensions.includes("modifiers") && p.modifiers !== null,
+    );
+    expect(withRetained.length).toBeGreaterThan(0);
+    const refreshed = {
+      ...catalog,
+      procedures: [
+        { ...drugProc, available_drug_billing: [option({})], available_relaxed_drug_billing: [] },
+        catalog.procedures[1],
+      ],
+    } as CatalogResult;
+    for (const state of states) {
+      if (isReadyToCompare(state)) expect(accepted(state), JSON.stringify(state)).toBe(true);
+      const after = revalidateSearchParams(state, false, find(state, refreshed), refreshed);
+      if (after && isReadyToCompare(after.params))
+        expect(accepted(after.params, refreshed), JSON.stringify(after.params)).toBe(true);
+    }
+  });
+
+  it("rejects unpublished text in any free-form choice, relaxed or not", () => {
+    const text = "Total cost: $5.00";
+    const ready = reachable().filter(isReadyToCompare);
+    for (const state of ready)
+      for (const field of [
+        "methodology",
+        "modifiers",
+        "drug_unit",
+        "drug_type",
+        "payer_canonical",
+        "line_of_business",
+        "measure_id",
+        "reporting_period",
+      ])
+        expect(accepted({ ...state, [field]: text }), `${field} ${JSON.stringify(state)}`).toBe(
+          false,
+        );
+  });
+
+  it("keeps having no modifier when modifiers are relaxed", () => {
+    const only = { ...drugProc, available_drug_billing: [option({ modifiers: "JW" })] };
+    const params = {
+      ...strict,
+      ...option({}),
+      code_type: "NDC",
+      billing_code: "1",
+      tier: "relaxed",
+      relaxed_dimensions: ["modifiers"],
+    } as CompareParams;
+    expect(syncParamsForDrugBilling(params, only as unknown as Procedure).modifiers).toBeNull();
+  });
+
+  it("encodes relaxed fields in one order", () => {
+    const encode = (relaxed_dimensions: CompareParams["relaxed_dimensions"]) =>
+      encodeComparison({
+        ...shared,
+        params: { ...strict, tier: "relaxed", relaxed_dimensions },
+      });
+    expect(encode(["modifiers", "setting"])).toBe(encode(["setting", "modifiers"]));
+  });
+
+  it.each(["constructor", "toString", "__proto__", "hasOwnProperty"])(
+    "labels %s as plain text",
+    (name) => {
+      const params = {
+        ...strict,
+        payer_canonical: name,
+        line_of_business: name,
+        setting: name,
+        billing_class: name,
+        amount_basis: name,
+        tier: "relaxed",
+        relaxed_dimensions: [name],
+      } as unknown as CompareParams;
+      expect(compareContextLabel(params)).not.toMatch(/function|object/i);
+      for (const [, value] of describeChoices({ snapshot_id: "x", params }))
+        expect(value).not.toMatch(/function|\[object/i);
+    },
+  );
+});
+
 describe("saved comparisons", () => {
   afterEach(() => vi.unstubAllGlobals());
   const store = (raw: string | null) =>
@@ -116,14 +322,14 @@ describe("saved comparisons", () => {
     expect(readSaved()).toEqual([]);
     for (const raw of ["{oops", '{"a":1}', "null"]) {
       store(raw);
-      expect(readSaved()).toEqual([raw]);
-      expect(parseSaved(raw)).toBeNull();
+      expect(readSaved()).toEqual([JSON.stringify(raw)]);
+      expect(parseSaved(JSON.stringify(raw))).toBeNull();
     }
   });
 
   it("rejects damaged and outdated entries one at a time", () => {
     const entry = { name: "Example", saved_at: "2026-12-24T00:00:00.000Z", link };
-    expect(parseSaved(entry)).toEqual({ ...entry, comparison: shared });
+    expect(parseSaved(JSON.stringify(entry))).toEqual({ ...entry, comparison: shared });
     for (const bad of [
       null,
       7,
@@ -133,7 +339,32 @@ describe("saved comparisons", () => {
       { ...entry, link: "javascript:alert(1)" },
       { ...entry, link: link.replace("compare=1", "compare=0") },
     ])
-      expect(parseSaved(bad)).toBeNull();
+      expect(parseSaved(JSON.stringify(bad))).toBeNull();
+  });
+
+  it("lists and rewrites entries nested too deeply to serialize", () => {
+    const good = { name: "Good entry", saved_at: "2026-12-24T00:00:00.000Z", link };
+    let raw = `[${"[".repeat(100_000)}${"]".repeat(100_000)},${JSON.stringify(good)}]`;
+    vi.stubGlobal("localStorage", {
+      getItem: () => raw,
+      setItem: (_: string, value: string) => {
+        raw = value;
+      },
+    });
+    const items = readSaved();
+    expect(items).toHaveLength(2);
+    const html = renderToStaticMarkup(
+      createElement(SavedComparisons, {
+        items,
+        snapshotId: null,
+        onOpen: () => {},
+        onRemove: () => true,
+      }),
+    );
+    expect(html).toContain("Good entry");
+    expect(html).toContain("Delete unreadable comparison");
+    expect(writeSaved(items.slice(1))).toBe(true);
+    expect(JSON.parse(raw)).toEqual([good]);
   });
 
   it("reports blocked or full storage", () => {

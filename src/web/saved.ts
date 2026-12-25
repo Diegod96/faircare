@@ -44,6 +44,10 @@ const NULLABLE = ["methodology", "modifiers", "drug_unit", "drug_type"] as const
 const KEYS = new Set<string>(["compare", ...REQUIRED, ...NULLABLE, "relaxed_dimensions"]);
 const MAX_VALUE_LENGTH = 300;
 
+/** One order for the same set of relaxed fields, so equal comparisons get equal links. */
+const inPolicyOrder = (names: readonly string[]) =>
+  COMPARABILITY_POLICY_V1.relaxable_fields.filter((field) => names.includes(field));
+
 /** `#compare=1&…`. Browsers never send a URL fragment to the server. */
 export function encodeComparison({ snapshot_id, params }: SharedComparison): string {
   const values = { ...params, snapshot_id };
@@ -51,7 +55,7 @@ export function encodeComparison({ snapshot_id, params }: SharedComparison): str
     ["compare", VERSION],
     ...REQUIRED.map((key) => [key, values[key]]),
     ...NULLABLE.map((key) => [key, values[key] ?? ""]),
-    ["relaxed_dimensions", params.relaxed_dimensions.join(",")],
+    ["relaxed_dimensions", inPolicyOrder(params.relaxed_dimensions).join(",")],
   ])}`;
 }
 
@@ -77,7 +81,7 @@ export function decodeComparison(hash: string): SharedComparison | "invalid" | n
   const basis = oneOf(AMOUNT_BASES, values.amount_basis);
   const tier = oneOf(["strict", "relaxed"], values.tier);
   const names = values.relaxed_dimensions ? values.relaxed_dimensions.split(",") : [];
-  const relaxed = COMPARABILITY_POLICY_V1.relaxable_fields.filter((f) => names.includes(f));
+  const relaxed = inPolicyOrder(names);
   if (
     !setting ||
     !billingClass ||
@@ -169,8 +173,11 @@ export const SAVED_KEY = "faircare-saved-comparisons";
 /** `link` is the same versioned fragment used for sharing. */
 export type SavedEntry = { name: string; saved_at: string; link: string };
 
-/** Raw items, so damaged or newer-version ones stay visible and are only removed on request. */
-export function readSaved(): unknown[] {
+/**
+ * Each stored item as its own JSON text, so damaged or newer-version ones stay visible and are only
+ * removed on request. Nothing downstream has to serialize an item again.
+ */
+export function readSaved(): string[] {
   let raw: string | null;
   try {
     raw = localStorage.getItem(SAVED_KEY);
@@ -180,28 +187,40 @@ export function readSaved(): unknown[] {
   if (!raw) return [];
   try {
     const items: unknown = JSON.parse(raw);
-    return Array.isArray(items) ? items : [raw];
+    if (Array.isArray(items)) return items.map(toText);
   } catch {
-    return [raw];
+    // Not JSON: show it as one unreadable item.
+  }
+  return [JSON.stringify(raw)];
+}
+
+function toText(item: unknown): string {
+  try {
+    return JSON.stringify(item);
+  } catch {
+    return JSON.stringify("Unreadable item"); // Nested too deeply to serialize.
   }
 }
 
 /** False when storage is blocked or full; whatever was stored before is untouched. */
-export function writeSaved(items: unknown[]): boolean {
+export function writeSaved(items: string[]): boolean {
   try {
-    localStorage.setItem(SAVED_KEY, JSON.stringify(items));
+    localStorage.setItem(SAVED_KEY, `[${items.join(",")}]`);
     return true;
   } catch {
     return false;
   }
 }
 
-export function parseSaved(item: unknown): (SavedEntry & { comparison: SharedComparison }) | null {
+export function parseSaved(text: string): (SavedEntry & { comparison: SharedComparison }) | null {
+  const item: unknown = JSON.parse(text);
   if (typeof item !== "object" || item === null) return null;
   const { name, saved_at, link } = item as Partial<Record<keyof SavedEntry, unknown>>;
   if (typeof name !== "string" || typeof saved_at !== "string" || typeof link !== "string")
     return null;
   const comparison = decodeComparison(link);
-  if (!comparison || comparison === "invalid" || Number.isNaN(Date.parse(saved_at))) return null;
-  return { name, saved_at, link, comparison };
+  if (!name.trim() || !comparison || comparison === "invalid" || Number.isNaN(Date.parse(saved_at)))
+    return null;
+  // Re-encoded, so a link that lists the same choices differently still matches.
+  return { name, saved_at, link: encodeComparison(comparison), comparison };
 }

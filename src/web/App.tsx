@@ -880,12 +880,13 @@ export function App() {
               actions={
                 <ComparisonActions
                   key={displayedKey}
+                  current={canAct}
                   comparison={displayed.data}
                   query={displayed.query}
                   onSave={(savedLink) =>
                     saved.save({
                       name:
-                        procedureName ??
+                        procedureName?.trim() ||
                         `${displayed.query.code_type} ${displayed.query.billing_code}`,
                       saved_at: new Date().toISOString(),
                       link: savedLink,

@@ -15,7 +15,7 @@ export function useSavedComparisons() {
     return () => window.removeEventListener("storage", sync);
   }, []);
   // Reread before every write so a change made in another tab isn't lost.
-  const write = (next: unknown[]) => {
+  const write = (next: string[]) => {
     const ok = writeSaved(next);
     setItems(readSaved());
     return ok;
@@ -25,20 +25,22 @@ export function useSavedComparisons() {
     save: (entry: SavedEntry): SaveResult => {
       const current = readSaved();
       if (current.some((item) => parseSaved(item)?.link === entry.link)) return "already";
-      return write([entry, ...current]) ? "saved" : "failed";
+      return write([JSON.stringify(entry), ...current]) ? "saved" : "failed";
     },
-    remove: (item: unknown) => {
-      const target = JSON.stringify(item);
-      return write(readSaved().filter((other) => JSON.stringify(other) !== target));
+    // Identical entries are interchangeable, so remove just one of them.
+    remove: (item: string) => {
+      const current = readSaved();
+      const index = current.indexOf(item);
+      return write(current.filter((_, i) => i !== index));
     },
   };
 }
 
 export function SavedComparisons(props: {
-  items: unknown[];
+  items: string[];
   snapshotId: string | null;
   onOpen: (link: string) => void;
-  onRemove: (item: unknown) => boolean;
+  onRemove: (item: string) => boolean;
 }) {
   const summaryRef = useRef<HTMLElement>(null);
   const [failed, setFailed] = useState(false);
@@ -62,12 +64,13 @@ export function SavedComparisons(props: {
             aria-label="Saved comparisons"
             className="divide-y divide-slate-200 border-t border-slate-200 dark:divide-slate-800 dark:border-slate-800"
           >
-            {props.items.map((item) => {
+            {props.items.map((item, i) => {
+              const earlierCopies = props.items.slice(0, i).filter((x) => x === item).length;
               const entry = parseSaved(item);
               const context = entry && compareContextLabel(entry.comparison.params);
               return (
                 <li
-                  key={JSON.stringify(item)}
+                  key={`${earlierCopies}:${item}`}
                   className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 py-3"
                 >
                   <div className="min-w-0 flex-1 basis-60 space-y-1">

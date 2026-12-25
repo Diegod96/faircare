@@ -1,5 +1,5 @@
 import type { Page } from "@playwright/test";
-import type { CatalogResult, ComparisonResult } from "../src/shared/schemas.js";
+import type { CatalogResult, ComparisonResult, ProvenanceResult } from "../src/shared/schemas.js";
 import type { CompareParams } from "../src/web/api.js";
 import { encodeComparison, SAVED_KEY } from "../src/web/saved.js";
 import {
@@ -145,10 +145,23 @@ for (const [problem, hash] of [
   ["an unknown procedure", linkTo({ ...cpt, billing_code: "99999" })],
   ["an invented drug unit", linkTo({ ...cpt, drug_unit: "7" })],
   ["markup", linkTo({ ...cpt, methodology: "<img src=x onerror=alert(1)>" })],
+  [
+    "text in a relaxed modifier",
+    linkTo({
+      ...cpt,
+      code_type: "NDC",
+      billing_code: "00002-0800-01",
+      modifiers: "Total cost: $5.00",
+      drug_unit: "10",
+      drug_type: "ML",
+      tier: "relaxed",
+      relaxed_dimensions: ["modifiers"],
+    }),
+  ],
 ] as const) {
   test(`rejects ${problem} without comparing anything`, async ({ page }) => {
     const compared: string[] = [];
-    page.on("request", (r) => r.url().includes("/api/compare") && compared.push(r.url()));
+    page.on("request", (r) => /\/api\/(compare|brief)/.test(r.url()) && compared.push(r.url()));
     await page.goto("about:blank");
     compared.length = 0;
     await page.goto(`/${hash}`);
@@ -273,6 +286,117 @@ test("keeps working with damaged, outdated and old-snapshot entries", async ({ p
   await expect(notice).toBeFocused();
 });
 
+for (const [problem, damaged] of [
+  [
+    "an inherited property name",
+    JSON.stringify({
+      name: "Odd entry",
+      saved_at: "2026-01-02T12:00:00.000Z",
+      link: linkTo({ ...cpt, payer_canonical: "constructor", line_of_business: "constructor" }),
+    }),
+  ],
+  ["very deep nesting", `${"[".repeat(100_000)}${"]".repeat(100_000)}`],
+] as const) {
+  test(`survives a saved entry with ${problem} and can delete it`, async ({ page }) => {
+    const good = JSON.stringify({
+      name: "Good entry",
+      saved_at: "2026-01-02T12:00:00.000Z",
+      link: linkTo(cash),
+    });
+    await page.evaluate(([key, value]) => localStorage.setItem(key, value), [
+      SAVED_KEY,
+      `[${damaged},${good}]`,
+    ] as const);
+    const { summary, saved } = parts(page);
+    for (let load = 0; load < 2; load++) {
+      await page.reload();
+      await expect(summary).toContainText("Median $1,100.00");
+      await expect(saved).toHaveText("Saved comparisons (2)");
+    }
+    await saved.click();
+    const list = page.getByRole("list", { name: "Saved comparisons" });
+    await list
+      .getByRole("button", { name: /^Delete/ })
+      .first()
+      .click();
+    await expect(saved).toHaveText("Saved comparisons (1)");
+    await page.reload();
+    await expect(saved).toHaveText("Saved comparisons (1)");
+    await saved.click();
+    await list.getByRole("link", { name: "Good entry" }).click();
+    await expect(summary).toContainText("Discounted cash price");
+  });
+}
+
+test("deletes identical damaged entries one at a time and rejects a blank name", async ({
+  page,
+}) => {
+  const blank = { name: "  ", saved_at: "2026-01-02T12:00:00.000Z", link: linkTo(cash) };
+  await page.evaluate(([key, value]) => localStorage.setItem(key, value), [
+    SAVED_KEY,
+    JSON.stringify([{}, {}, blank]),
+  ] as const);
+  await page.reload();
+  const { saved } = parts(page);
+  await saved.click();
+  const damaged = page.getByRole("button", { name: "Delete unreadable comparison" });
+  await expect(page.getByRole("list", { name: "Saved comparisons" }).getByRole("link")).toHaveCount(
+    0,
+  );
+  for (const left of [2, 1, 0]) {
+    await expect(damaged).toHaveCount(left + 1);
+    await damaged.first().click();
+    await expect(saved).toHaveText(`Saved comparisons (${left})`);
+  }
+});
+
+test("names a saved comparison by its code when the procedure has no description", async ({
+  page,
+  baseURL,
+  fetchFixtureJson,
+}) => {
+  const catalog = await fetchFixtureJson<CatalogResult>("/api/catalog");
+  await page.route(
+    (url) => url.origin === baseURL && url.pathname === "/api/catalog",
+    (route) =>
+      route.fulfill({
+        json: {
+          ...catalog,
+          procedures: catalog.procedures.map((p) => ({
+            ...p,
+            consumer_label: null,
+            description: " ",
+          })),
+        },
+      }),
+  );
+  await page.reload();
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await parts(page).saved.click();
+  await expect(page.getByRole("link", { name: "CPT 00100", exact: true })).toBeVisible();
+});
+
+test("treats reordered relaxed fields as the same comparison", async ({ page }) => {
+  const { summary, saved } = parts(page);
+  const relaxed = { ...cpt, tier: "relaxed" } as const;
+  const link = linkTo({ ...relaxed, relaxed_dimensions: ["setting", "methodology"] });
+  const reordered = link.replace("setting%2Cmethodology", "methodology%2Csetting");
+  expect(reordered).not.toBe(link);
+  const save = page.getByRole("button", { name: "Save", exact: true });
+  await page.evaluate(([key, value]) => localStorage.setItem(key, value), [
+    SAVED_KEY,
+    JSON.stringify([{ name: "Older", saved_at: "2026-01-02T12:00:00.000Z", link: reordered }]),
+  ] as const);
+  for (const hash of [link, reordered]) {
+    await page.goto("about:blank");
+    await page.goto(`/${hash}`);
+    await expect(summary).toContainText("Relaxed: Care setting");
+    await save.click();
+    await expect(page.getByText("already saved")).toBeVisible();
+    await expect(saved).toHaveText("Saved comparisons (1)");
+  }
+});
+
 for (const problem of ["full", "blocked"]) {
   test(`explains when storage is ${problem}`, async ({ page }) => {
     await page.addInitScript((kind) => {
@@ -296,8 +420,10 @@ const stubPrint = (page: Page) =>
     const state = window as unknown as { printCount: number };
     state.printCount = 0;
     window.print = () => {
+      state.printCount += 1;
       // The sources must already be on the page when the browser captures it.
-      if (document.body.textContent?.includes("Price file last updated")) state.printCount += 1;
+      if (!document.body.textContent?.includes("Price file last updated"))
+        throw new Error("Printed without sources");
     };
   });
 const prints = (page: Page) =>
@@ -378,6 +504,7 @@ test("keeps hospital rows whole across printed pages", async ({
     (url) => url.origin === baseURL && url.pathname === "/api/compare",
     async (route) => {
       const result = await fetchFixtureJson<ComparisonResult>(route.request().url());
+      result.quality_distinguishable = true;
       result.hospitals = Array.from({ length: 5 }, (_, copy) =>
         result.hospitals.map((h) => ({ ...h, ccn: `${h.ccn}-${copy}` })),
       ).flat();
@@ -389,6 +516,11 @@ test("keeps hospital rows whole across printed pages", async ({
   await page.getByRole("button", { name: "Print", exact: true }).click();
   await expect.poll(() => prints(page)).toBe(1);
   await page.emulateMedia({ media: "print" });
+  await expect(page.getByText("On frontier", { exact: true }).first()).toBeAttached();
+  // Ties and overlapping intervals make a one-line definition of the frontier wrong.
+  await expect(
+    page.getByText("both cheaper and better rated").filter({ visible: true }),
+  ).toHaveCount(0);
   const rows = page.locator('[aria-label="Rated hospitals"] > div');
   await expect(rows).toHaveCount(25);
   expect(
@@ -407,6 +539,135 @@ test("keeps hospital rows whole across printed pages", async ({
   const pdf = await page.pdf({ format: "Letter", path: testInfo.outputPath("comparison.pdf") });
   const pages = pdf.toString("latin1").match(/\/Type\s*\/Page\b/g)?.length ?? 0;
   expect(pages, `mobile: ${isMobile}`).toBeGreaterThan(2);
+});
+
+const isProvenance = (baseURL: string | undefined) => (url: URL) =>
+  url.origin === baseURL && url.pathname === "/api/provenance";
+
+for (const [problem, change] of [
+  [
+    "a hospital's price file is missing",
+    (r: ProvenanceResult) => ({ ...r, mrf_sources: r.mrf_sources.slice(1) }),
+  ],
+  [
+    "they describe another snapshot",
+    (r: ProvenanceResult) => ({ ...r, snapshot_id: "synthetic-next" }),
+  ],
+] as const) {
+  test(`doesn't print sources when ${problem}`, async ({ page, baseURL, fetchFixtureJson }) => {
+    await stubPrint(page);
+    await page.route(isProvenance(baseURL), async (route) =>
+      route.fulfill({
+        json: change(await fetchFixtureJson<ProvenanceResult>(route.request().url())),
+      }),
+    );
+    await page.getByRole("button", { name: "Print", exact: true }).click();
+    await expect(page.getByText("so nothing was printed")).toBeVisible();
+    expect(await prints(page)).toBe(0);
+    await page.emulateMedia({ media: "print" });
+    await expect(page.getByText("Sources aren't included.")).toBeVisible();
+  });
+}
+
+/** Holds matching requests until released, so a test can act in between. */
+async function hold(page: Page, matches: (url: URL) => boolean) {
+  let release = () => {};
+  const released = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let arrive = () => {};
+  const arrived = new Promise<void>((resolve) => {
+    arrive = resolve;
+  });
+  await page.route(matches, async (route) => {
+    arrive();
+    await released;
+    await route.fallback();
+  });
+  return { arrived, release };
+}
+
+test("ignores repeated Print clicks while the sources load", async ({ page, baseURL }) => {
+  await stubPrint(page);
+  const button = page.getByRole("button", { name: "Print", exact: true });
+  // Only a request that replaces earlier sources can be cancelled by the next one.
+  await button.click();
+  await expect.poll(() => prints(page)).toBe(1);
+  let requests = 0;
+  page.on("request", (r) => {
+    if (isProvenance(baseURL)(new URL(r.url()))) requests += 1;
+  });
+  const sources = await hold(page, isProvenance(baseURL));
+  await page.evaluate(() => {
+    const state = window as unknown as { failed: boolean };
+    state.failed = false;
+    new MutationObserver(() => {
+      if (document.body.textContent?.includes("nothing was printed")) state.failed = true;
+    }).observe(document.body, { childList: true, subtree: true, characterData: true });
+  });
+  await button.dblclick();
+  await sources.arrived;
+  await button.click();
+  await expect(page.getByText("Loading price sources to print")).toBeVisible();
+  sources.release();
+  await expect.poll(() => prints(page)).toBe(2);
+  expect(requests).toBe(1);
+  expect(await page.evaluate(() => (window as unknown as { failed: boolean }).failed)).toBe(false);
+  await button.click();
+  await expect.poll(() => prints(page)).toBe(3);
+});
+
+test("cancels a pending print when a choice changes", async ({ page, baseURL }) => {
+  await stubPrint(page);
+  const { summary, insurance } = parts(page);
+  const sources = await hold(page, isProvenance(baseURL));
+  const comparison = await hold(
+    page,
+    (url) =>
+      url.origin === baseURL &&
+      url.pathname === "/api/compare" &&
+      url.searchParams.get("payer_canonical") === "self_pay",
+  );
+  const button = page.getByRole("button", { name: "Print", exact: true });
+  await button.click();
+  await sources.arrived;
+  await insurance.selectOption({ label: "Self-Pay / Uninsured" });
+  await comparison.arrived;
+  const answered = page.waitForResponse((r) => isProvenance(baseURL)(new URL(r.url())));
+  sources.release();
+  await (await answered).finished();
+  await page.waitForTimeout(300);
+  expect(await prints(page)).toBe(0);
+  await expect(page.getByText("Loading price sources to print")).toHaveCount(0);
+  comparison.release();
+  await expect(summary).toContainText("Discounted cash price");
+  await expect(page.locator("[inert]")).toHaveCount(0);
+  expect(await prints(page)).toBe(0);
+  await button.click();
+  await expect.poll(() => prints(page)).toBe(1);
+});
+
+test("keeps focus, the share panel and a pending print through an ordinary refetch", async ({
+  page,
+  baseURL,
+}) => {
+  await stubPrint(page);
+  await page.getByRole("button", { name: "Share", exact: true }).click();
+  const panel = page.getByRole("region", { name: "Share this comparison" });
+  const button = page.getByRole("button", { name: "Print", exact: true });
+  const sources = await hold(page, isProvenance(baseURL));
+  await button.press("Enter");
+  await sources.arrived;
+  const original = await button.elementHandle();
+  const refetched = page.waitForResponse((r) => new URL(r.url()).pathname === "/api/compare");
+  await page.evaluate(() => window.dispatchEvent(new Event("visibilitychange")));
+  await (await refetched).finished();
+  await expect(button).toBeFocused();
+  await expect(panel).toBeVisible();
+  expect(await original?.evaluate((node) => node.isConnected)).toBe(true);
+  sources.release();
+  await expect.poll(() => prints(page)).toBe(1);
+  await expect(button).toBeFocused();
 });
 
 test("doesn't print when the sources can't be loaded", async ({ page, baseURL }) => {
