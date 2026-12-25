@@ -79,7 +79,7 @@ curl --fail --silent --show-error http://127.0.0.1:8787/api/health
 
 Expect `healthy`, `ok: true`, `ai.enabled: false`, and the expected `snapshot_id`. Confirm `is_synthetic_demo: true` for the demo or `false` for the real snapshot. If startup fails, use `docker logs faircare` to check the manifest path, file permissions, and Parquet files.
 
-The smoke script launches a disposable container with outbound networking disabled, waits for Docker health, checks the non-root user, loads the built HTML and JavaScript, and queries the catalog through DuckDB. It leaves an existing `faircare` service running. The Container smoke workflow builds the server and refresh images and checks both, using the bundled synthetic demo for the server, on pull requests and pushes targeting `develop` or `main`.
+The smoke script launches a disposable container with outbound networking disabled, waits for Docker health, checks the non-root user, loads the built HTML and JavaScript, and queries the catalog through DuckDB. It leaves an existing `faircare` service running. The Container smoke workflow and the CircleCI `container` job build the server and refresh images and check both, using the bundled synthetic demo for the server. The workflow runs on pull requests and pushes targeting `develop` or `main`, and the CircleCI job runs on every push.
 
 ```sh
 sh scripts/container-smoke.sh "$image"

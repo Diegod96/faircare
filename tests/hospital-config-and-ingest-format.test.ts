@@ -1,5 +1,5 @@
 // v0.2 guards: hospitals.phl.json shape (incl. CHOP, Bryn Mawr, St. Christopher's, Roxborough),
-// LICENSE, content-based MRF format sniffing that rejects binary archives, and the CI workflow.
+// LICENSE, content-based MRF format sniffing that rejects binary archives, and the CI configs.
 // 100% offline: temp files only.
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -193,5 +193,30 @@ describe(".github/workflows/ci.yml", () => {
     ]) {
       expect(yml).toContain(needle);
     }
+  });
+});
+
+describe(".circleci/config.yml", () => {
+  it("runs the offline lint/typecheck/test/build gate on every push", () => {
+    const yml = readFileSync(join(repoRoot, ".circleci", "config.yml"), "utf8");
+    for (const needle of [
+      "--frozen-lockfile",
+      "pnpm lint",
+      "pnpm typecheck",
+      "run: pnpm test ",
+      "pnpm test:browser",
+      "pnpm vercel-build",
+      "node scripts/vercel-smoke.mjs",
+      "sh scripts/container-smoke.sh faircare:ci",
+      "sh scripts/container-smoke.sh --refresh faircare:ci-refresh",
+    ]) {
+      expect(yml).toContain(needle);
+    }
+    // A filter could stop develop, main or PR branches from running.
+    const workflows = yml.slice(yml.indexOf("\nworkflows:"));
+    expect(workflows).not.toMatch(/^\s*(filters|when|unless):/m);
+    // The gate gets `pnpm build` from test:browser.
+    const { scripts } = JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8"));
+    expect(scripts["test:browser"]).toContain("pnpm build");
   });
 });
