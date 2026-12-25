@@ -15,12 +15,29 @@ RUN pnpm build && pnpm fixture:build /app/data/demo
 FROM dependencies AS production-dependencies
 RUN pnpm install --prod --frozen-lockfile
 
+# docker build --target refresh . builds the job in docs/refresh.md.
+FROM node-base AS refresh
+# The kernel drops SIGTERM for a PID 1 without a handler, so tini runs as PID 1 and forwards it.
+RUN apt-get update \
+  && apt-get install --yes --no-install-recommends tini \
+  && rm -rf /var/lib/apt/lists/*
+COPY package.json tsconfig.json ./
+COPY config/ ./config/
+COPY --from=build /app/node_modules ./node_modules
+COPY src/ ./src/
+# DuckDB spills the gate and coverage queries to .tmp.
+RUN install -d -o node -g node .tmp
+USER node
+ENTRYPOINT ["tini", "--", "node", "--import", "tsx", "src/cli/refresh.ts"]
+
+# Keep the server last so that it stays the default target.
 FROM node-base AS runtime
 ENV NODE_ENV=production \
     PORT=8787 \
     FAIRCARE_DATA_DIR=/app/data/demo
 COPY package.json ./
-COPY config/ ./config/
+# Payer aliases belong to the refresh target only.
+COPY config/financial-aid-verified.json config/hospitals.phl.json config/shoppable-cms70.json ./config/
 COPY --from=production-dependencies /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
 COPY --from=build /app/data/demo ./data/demo

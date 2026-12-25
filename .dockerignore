@@ -8,6 +8,7 @@
 !vite.config.ts
 !config/financial-aid-verified.json
 !config/hospitals.phl.json
+!config/payer-aliases.json
 !config/shoppable-cms70.json
 !src/**/*.ts
 !src/**/*.tsx
