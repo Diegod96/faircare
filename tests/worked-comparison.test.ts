@@ -40,6 +40,15 @@ let snapshot: Snapshot;
 let result: ComparisonResult;
 const compare = (query: CompareQuery, entries = config.entries) =>
   runComparison(db, snapshot, query, entries, config.allowed_policy_hosts);
+/** Why CPT 00100 leaves out one fixture rate, compared from a snapshot holding only that rate. */
+async function excludedAlone(rateId: string) {
+  const rates = { ...TABLES.rates, rows: TABLES.rates.rows.filter(([id]) => id === rateId) };
+  expect(rates.rows).toHaveLength(1);
+  const alone = await buildWorkedFixture(join(dir, "alone", rateId), { tableOverrides: { rates } });
+  const r = await runComparison(db, loadManifest(alone), CPT_00100_QUERY, [], []);
+  expect(r.price_cohort_n).toBe(0);
+  return r.excluded_counts;
+}
 const byCcn = (ccn: string, r = result) =>
   [...r.hospitals, ...r.unrated_hospitals].find((h) => h.ccn === ccn) as HospitalResult;
 
@@ -144,13 +153,8 @@ describe("worked comparison (hand-verified)", () => {
     );
   });
 
-  it("7. multi-code package item is excluded from single-code ranking", () => {
-    expect(result.excluded_rows).toContainEqual({
-      rate_id: "R06",
-      mrf_id: "M1",
-      amount_usd: 500,
-      reason: "package_item",
-    });
+  it("7. multi-code package item is excluded from single-code ranking", async () => {
+    expect(await excludedAlone("R06")).toEqual([{ reason: "package_item", count: 1 }]);
   });
 
   it("8. identical NDC rows differing only in drug_unit never rank together", async () => {
@@ -165,18 +169,24 @@ describe("worked comparison (hand-verified)", () => {
     expect(drug.hospitals.map((h) => [h.ccn, h.mrf_median_usd, h.price_percentile_rank])).toEqual([
       ["990004", 50, null],
     ]);
-    expect(drug.excluded_rows).toEqual([
-      { rate_id: "R14", mrf_id: "M4", amount_usd: 45, reason: "drug_unit_mismatch" },
-    ]);
+    expect(drug.excluded_counts).toEqual([{ reason: "drug_unit_mismatch", count: 1 }]);
   });
 
-  it("9. professional-only, 999999999 sentinel and '1 through 10' allowed-amount rows are excluded; NULL low_volume contract rates kept", () => {
-    expect(result.excluded_rows).toEqual([
-      { rate_id: "R03", mrf_id: "M1", amount_usd: 300, reason: "billing_class_mismatch" },
-      { rate_id: "R04", mrf_id: "M1", amount_usd: 999999999, reason: "sentinel_amount" },
-      { rate_id: "R05", mrf_id: "M1", amount_usd: 250, reason: "low_volume_allowed_amount" },
-      { rate_id: "R06", mrf_id: "M1", amount_usd: 500, reason: "package_item" },
+  it("9. professional-only, 999999999 sentinel and '1 through 10' allowed-amount rows are excluded; NULL low_volume contract rates kept", async () => {
+    expect(result.excluded_counts).toEqual([
+      { reason: "billing_class_mismatch", count: 1 },
+      { reason: "low_volume_allowed_amount", count: 1 },
+      { reason: "package_item", count: 1 },
+      { reason: "sentinel_amount", count: 1 },
     ]);
+    // Alone in the price file, each rate shows its own reason.
+    for (const [id, reason] of [
+      ["R03", "billing_class_mismatch"],
+      ["R04", "sentinel_amount"],
+      ["R05", "low_volume_allowed_amount"],
+    ] as const) {
+      expect(await excludedAlone(id), id).toEqual([{ reason, count: 1 }]);
+    }
     // R01 ($1000) and R02 ($1200) have low_volume = NULL and are the two eligible M1 rows.
     expect(byCcn("990001")).toMatchObject({ eligible_row_count: 2, mrf_min_usd: 1000 });
   });

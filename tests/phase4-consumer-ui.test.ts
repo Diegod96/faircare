@@ -128,7 +128,7 @@ const comparison = (over: Partial<ComparisonResult> = {}): ComparisonResult => (
   quality_distinguishable: true,
   hospitals: [],
   unrated_hospitals: [],
-  excluded_rows: [],
+  excluded_counts: [],
   ...over,
 });
 
@@ -239,9 +239,7 @@ describe("catalog available_methodologies + derived worked query", () => {
       const res = await fetchComparison(params, undefined, catalog.snapshot_id);
       expect(res.data).toMatchObject({ policy_tier: "strict", price_cohort_n: 1 });
       expect(res.data.hospitals.map((h) => h.mrf_median_usd)).toEqual([index === 0 ? 50 : 45]);
-      expect(res.data.excluded_rows).toEqual([
-        expect.objectContaining({ reason: "drug_unit_mismatch" }),
-      ]);
+      expect(res.data.excluded_counts).toEqual([{ reason: "drug_unit_mismatch", count: 1 }]);
     }
   });
 });
@@ -1135,10 +1133,7 @@ describe("patient-clean output", () => {
           financial_aid: { status: "unverified_draft", policy_url: POLICY_URL },
         }),
       ],
-      excluded_rows: [
-        { rate_id: "R1", mrf_id: "M1", amount_usd: 1, reason: "sentinel_amount" },
-        { rate_id: "R2", mrf_id: "M1", amount_usd: 2, reason: "sentinel_amount" },
-      ],
+      excluded_counts: [{ reason: "sentinel_amount", count: 2 }],
     });
     const out = view(c);
     expect(out).not.toMatch(/Fiber|AsyncResult|TaggedError|claim:/);

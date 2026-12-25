@@ -37,7 +37,7 @@ async function describeSnapshotViews(conn: DuckDBConnection, snapshot: Snapshot)
     keyof Snapshot["files"],
     string,
   ][]) {
-    const src = `read_parquet(${sqlString(file)})`;
+    const src = `read_parquet(${sqlString(file)}${table === "rates" ? ", file_row_number = true" : ""})`;
     const present = new Set(
       (await rows<{ column_name: string }>(conn, `DESCRIBE SELECT * FROM ${src}`)).map(
         (c) => c.column_name,
@@ -72,11 +72,17 @@ export async function createSnapshotViews(conn: DuckDBConnection, snapshot: Snap
 // First failing rule wins, so each excluded row carries exactly one reason. NULL never equals a
 // value but does match NULL (IS DISTINCT FROM); low_volume NULL (negotiated_dollar rows) is kept.
 // Sentinel, missing-amount, low-volume and package rules are never relaxable.
-// Materialized once per connection so prices, exclusions and badges share a single rates scan; only
-// the relaxed dimensions badges need are kept, since one code can match millions of rows.
+// Materialized once per connection so prices, exclusions and badges share a single rates scan. One
+// code can match millions of rows, so excluded rows are only counted by reason. Eligible rows stay
+// separate through their row number (ingestion lists each code once per item, so no rate joins
+// twice). Only the relaxed dimensions badges need are kept.
 const candidatesSql = (relaxedDims: readonly string[]) => `
 CREATE TEMP TABLE candidates AS
-  SELECT r.rate_id, i.mrf_id, r.amount_usd,${relaxedDims.map((d) => ` ${d},`).join("")}
+SELECT reason,${["mrf_id", "amount_usd", ...relaxedDims]
+  .map((c) => ` CASE WHEN reason IS NULL THEN ${c} END AS ${c},`)
+  .join("")} CASE WHEN reason IS NULL THEN file_row_number END AS eligible_row, count(*) AS n
+FROM (
+  SELECT r.file_row_number, i.mrf_id, r.amount_usd,${relaxedDims.map((d) => ` ${d},`).join("")}
     CASE
       WHEN r.sentinel_excluded OR r.amount_usd = ${POLICY.sentinel_amount_usd} THEN 'sentinel_amount'
       WHEN r.amount_usd IS NULL THEN 'missing_amount'
@@ -87,7 +93,9 @@ CREATE TEMP TABLE candidates AS
         .join("\n      ")}
     END AS reason
   FROM rates r JOIN items i USING (item_id) JOIN item_codes c USING (item_id)
-  WHERE c.code_type = $code_type AND c.billing_code = $billing_code`;
+  WHERE c.code_type = $code_type AND c.billing_code = $billing_code
+)
+GROUP BY ALL`;
 
 // Aggregate per distinct eligible MRF in exact DECIMAL(18,3) (preserving half-cent medians so exact
 // ties never split on IEEE-754 rounding) and rank BEFORE fanning out to CCNs.
@@ -129,7 +137,7 @@ FROM ranked LEFT JOIN ccns USING (mrf_id) LEFT JOIN hospitals h USING (ccn)
 ORDER BY ranked.mrf_median_usd, ccns.ccn, ranked.mrf_id`;
 
 const EXCLUDED_SQL = `
-SELECT rate_id, mrf_id, amount_usd::DOUBLE AS amount_usd, reason FROM candidates WHERE reason IS NOT NULL ORDER BY rate_id`;
+SELECT reason, n AS count FROM candidates WHERE reason IS NOT NULL ORDER BY reason`;
 
 // Every distinct value an eligible row carries for a relaxed dimension that differs from the request.
 const badgesSql = (dims: readonly string[]) =>
@@ -213,7 +221,7 @@ export async function runComparison(
     await rows(conn, candidatesSql(relaxedDims), params);
     return [
       await rows<PriceRow>(conn, PRICES_SQL),
-      await rows<ComparisonResult["excluded_rows"][number]>(conn, EXCLUDED_SQL),
+      await rows<{ reason: string; count: bigint }>(conn, EXCLUDED_SQL),
       relaxedDims.length
         ? await rows<{ mrf_id: string; dim: string; value: string | null }>(
             conn,
@@ -292,7 +300,7 @@ export async function runComparison(
     quality_distinguishable: rated.every((h) => h.quality_note === null),
     hospitals: rated,
     unrated_hospitals: all.filter((h) => !rated.includes(h)),
-    excluded_rows: excluded,
+    excluded_counts: excluded.map((e) => ({ ...e, count: toSafeNumber(e.count) })),
   });
 }
 
