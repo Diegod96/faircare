@@ -25,7 +25,8 @@ beforeAll(async () => {
   await withConnection(db, async (conn) => {
     const replace = (table: "items" | "item_codes" | "rates", sql: string) =>
       conn.run(`COPY (${sql}) TO ${sqlString(snapshot.files[table])} (FORMAT parquet)`);
-    // Code 0250 is on almost every item, each with its own code set. NDC 9999 is on the last two.
+    // Code 0250 is on almost every item, each with its own code set, and has 20,000 distinct billing
+    // contexts but no drug options. NDC 9999 is on the last two items.
     const code = (ndc: string, rc: string) =>
       `CASE WHEN n >= ${ITEMS - 2} THEN ${ndc} ELSE ${rc} END`;
     await replace(
@@ -47,7 +48,7 @@ beforeAll(async () => {
       "rates",
       `SELECT 'R' || n AS rate_id, 'I' || (n % ${ITEMS}) AS item_id, 'facility' AS billing_class,
         'negotiated_dollar' AS amount_basis, 'fee_schedule' AS methodology,
-        NULL::VARCHAR AS modifiers,
+        CASE WHEN n % 7 = 0 AND n % ${ITEMS} < ${ITEMS - 2} THEN 'M' || (n % 140000) END AS modifiers,
         CASE WHEN n % 7 = 0 THEN 'synthetic_payer_a' ELSE 'unmapped:plan ' || (n % 90) END AS payer_canonical,
         'commercial' AS line_of_business, 100::DECIMAL(14,2) AS amount_usd,
         NULL::VARCHAR AS allowed_count_raw, NULL::BOOLEAN AS low_volume,
