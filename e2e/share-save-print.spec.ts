@@ -230,7 +230,11 @@ test("saves, reopens and deletes comparisons by keyboard", async ({ page }) => {
   await expect(saved).toHaveText("Saved comparisons (2)");
   const stored = await page.evaluate((key) => localStorage.getItem(key), SAVED_KEY);
   expect(Object.keys(JSON.parse(stored ?? "")[0]).sort()).toEqual(["link", "name", "saved_at"]);
-  expect(stored).not.toMatch(/\$|700|1100/);
+  // The save time can contain "700" by chance.
+  const withoutTimes = JSON.stringify(JSON.parse(stored ?? ""), (key, value) =>
+    key === "saved_at" ? undefined : value,
+  );
+  expect(withoutTimes).not.toMatch(/\$|700|1100/);
 
   await page.reload();
   await saved.press("Enter");
