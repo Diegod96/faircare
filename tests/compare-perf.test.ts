@@ -106,6 +106,33 @@ describe("comparison results", () => {
     `);
   });
 
+  it("orders price files that tie on median and CCN by mrf_id", async () => {
+    // Twenty copies of price file M2, all priced the same for one hospital. Without the mrf_id sort
+    // key their order changes from run to run.
+    const ids = Array.from({ length: 20 }, (_, i) => `T${String(i).padStart(2, "0")}`);
+    const copies = (table: "items" | "item_codes" | "rates" | "mrf_to_ccn", key: string) => ({
+      columns: TABLES[table].columns,
+      rows: ids.map(
+        (id) =>
+          TABLES[table].rows
+            .find((row) => row[0] === key)
+            ?.map((v) => (v === "R07" || v === "I3" || v === "M2" ? id : v)) ?? [],
+      ),
+    });
+    const tied = loadManifest(
+      await buildWorkedFixture(join(root, "tied"), {
+        tableOverrides: {
+          items: copies("items", "I3"),
+          item_codes: copies("item_codes", "I3"),
+          rates: copies("rates", "R07"),
+          mrf_to_ccn: copies("mrf_to_ccn", "M2"),
+        },
+      }),
+    );
+    const { hospitals } = await runComparison(db, tied, CPT_00100_QUERY, [], []);
+    expect(hospitals.map((h) => h.mrf_id)).toEqual(ids);
+  });
+
   it.each([
     ["strict", CPT_00100_QUERY],
     ["relaxed", RELAXED],

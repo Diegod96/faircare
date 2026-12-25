@@ -126,7 +126,7 @@ SELECT ranked.mrf_id,
   ccns.ccn, ccns.campus_names, h.hospital_name, h.health_system, h.lat, h.lon,
   count(ccns.ccn) OVER (PARTITION BY ranked.mrf_id) > 1 AS shared_mrf_sibling
 FROM ranked LEFT JOIN ccns USING (mrf_id) LEFT JOIN hospitals h USING (ccn)
-ORDER BY ranked.mrf_median_usd, ccns.ccn`;
+ORDER BY ranked.mrf_median_usd, ccns.ccn, ranked.mrf_id`;
 
 const EXCLUDED_SQL = `
 SELECT rate_id, mrf_id, amount_usd::DOUBLE AS amount_usd, reason FROM candidates WHERE reason IS NOT NULL ORDER BY rate_id`;
