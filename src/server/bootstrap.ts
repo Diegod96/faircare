@@ -29,7 +29,8 @@ export async function bootstrap(options: Startup) {
   const cms70 = vercel || existsSync(cms70File) ? loadShoppableCms70Config(cms70File) : undefined;
   const db = await createDb({ vercel });
   try {
-    await validateSnapshotParquet(db, snapshot);
+    // The Vercel build already checked these bundled files in full, so cold starts stay fast.
+    await validateSnapshotParquet(db, snapshot, { footersOnly: vercel });
     const app = createApp({
       db,
       snapshot,

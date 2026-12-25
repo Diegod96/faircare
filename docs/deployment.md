@@ -39,7 +39,7 @@ docker run --detach --name faircare --publish 127.0.0.1:8787:8787 \
   "$image"
 ```
 
-Before opening the HTTP port, the server loads the manifest and uses DuckDB to read up to one row from every Parquet file. A missing or unreadable file stops startup and appears in the container logs. This bounded check does not scan all rows. To refresh data, stage a new directory and recreate the container with that directory. Retain the previous serving directory for rollback and keep active serving files outside the ingester's cleanup lifecycle.
+Before opening the HTTP port, the server loads the manifest and uses DuckDB to read up to one row from every Parquet file. It also hashes the price files to confirm that the [catalog lists](refresh.md#catalog-lists) were built from them. A missing, unreadable or mismatched file stops startup and appears in the container logs. The container cannot build the lists itself, so run `pnpm catalog:lists --data-dir "$snapshot_dir"` on the host for a snapshot published before they existed. To refresh data, stage a new directory and recreate the container with that directory. Retain the previous serving directory for rollback and keep active serving files outside the ingester's cleanup lifecycle.
 
 ## Runtime environment
 

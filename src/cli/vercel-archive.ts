@@ -11,6 +11,7 @@ import {
 import { basename, dirname, join, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { create, UnpackSync } from "tar";
+import { CatalogListsError } from "../server/catalog-lists.js";
 import { createDb, validateSnapshotParquet } from "../server/db.js";
 import { blobPath, loadServingSnapshot, servingFiles } from "../server/vercel-snapshot.js";
 
@@ -136,8 +137,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       const { snapshotId, sha256 } = await packArchive(source, destination);
       console.log(blobPath(sha256));
       console.log(`FAIRCARE_SNAPSHOT=${snapshotId}:${sha256}`);
-    } catch {
-      console.error("Packing failed. Check the release and choose a new external .tar file.");
+    } catch (error) {
+      console.error(
+        error instanceof CatalogListsError
+          ? error.message
+          : "Packing failed. Check the release and choose a new external .tar file.",
+      );
       process.exitCode = 1;
     }
   }

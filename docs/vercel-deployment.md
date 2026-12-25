@@ -112,7 +112,7 @@ An unconnected export leaves the branch filter empty. An existing dedicated Git 
 
 Keep the full local release privately plus one `.tar` and pin (serving archives omit writer history). Roll back to a retained protected Preview URL after checking expiry. Revert to synthetic by deleting `FAIRCARE_SNAPSHOT` and `VERCEL_SUPPORT_LARGE_FUNCTIONS` from Preview and running `npx --yes vercel@69.2.0 deploy`. To rebuild an older snapshot, check Blob quota, confirm or re-upload its archive, set its pin, and redeploy Preview.
 
-Owners using the supplied archive skip package install. Maintainers rebuilding from a relocatable release ([deployment.md](deployment.md), [refresh.md](refresh.md)) run `pnpm install --frozen-lockfile` first. Pick a new `.tar` file under an existing private directory outside the repo and release (on a local filesystem supporting hard links), pack the archive, and save the printed pathname and pin.
+Owners using the supplied archive skip package install. Maintainers rebuilding from a relocatable release ([deployment.md](deployment.md), [refresh.md](refresh.md)) run `pnpm install --frozen-lockfile` first. Pick a new `.tar` file under an existing private directory outside the repo and release (on a local filesystem supporting hard links), pack the archive, and save the printed pathname and pin. Releases and archives made before the [catalog lists](refresh.md#catalog-lists) existed no longer build. Run `pnpm catalog:lists --data-dir "/path/to/release-dir"` on the release, then pack a new archive and update the pin.
 
 ```sh
 pnpm vercel:pack "/path/to/release-dir" "/path/outside/source/release.tar"

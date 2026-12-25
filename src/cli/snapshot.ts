@@ -16,6 +16,7 @@ import {
 } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import type { DuckDBConnection } from "@duckdb/node-api";
+import { verifyCatalogLists } from "../server/catalog-lists.js";
 import { sqlString } from "../server/db.js";
 import {
   assertSafeSnapshotsRoot,
@@ -342,6 +343,15 @@ export function publishSnapshotFromStaging(
   if (tryLstat(finalDir)) {
     throw new Error(`Immutable snapshot directory already exists: ${finalDir}`);
   }
+  const stagedFile = (table: Table) => join(staging, `${table}.parquet`);
+  verifyCatalogLists({
+    snapshot_id: snapshotId,
+    files: {
+      items: stagedFile("items"),
+      item_codes: stagedFile("item_codes"),
+      rates: stagedFile("rates"),
+    },
+  });
   recordRollbackBackup(snapshotsRoot, activeSnapshotId(dataDir));
   renameSync(staging, finalDir);
 

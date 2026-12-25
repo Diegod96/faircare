@@ -2,6 +2,7 @@ import { lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { ManifestSchema } from "../shared/schemas.js";
+import { CATALOG_LISTS_FILENAME, CATALOG_LISTS_RECEIPT_FILENAME } from "./catalog-lists.js";
 import { loadManifest, type Snapshot } from "./manifest.js";
 import { loadPolicyLookupFailures, POLICY_LOOKUPS_FILENAME } from "./policy-lookups.js";
 
@@ -38,6 +39,8 @@ export function servingFiles(snapshotId: string): string[] {
   return [
     "manifest.json",
     ...Object.keys(ManifestSchema.shape.files.shape).map((table) => `${prefix}${table}.parquet`),
+    prefix + CATALOG_LISTS_FILENAME,
+    prefix + CATALOG_LISTS_RECEIPT_FILENAME,
     prefix + POLICY_LOOKUPS_FILENAME,
   ];
 }
@@ -82,7 +85,7 @@ export function loadBundledSnapshot(dir: string, value: string | undefined): Sna
   const snapshot = loadServingSnapshot(dir, selection);
   // Every required path was checked above. Disallow any other data in the generated tree.
   const snapshots = join(dir, "snapshots");
-  const payloadCount = Object.keys(snapshot.files).length + (selection.mode === "real" ? 1 : 0);
+  const payloadCount = Object.keys(snapshot.files).length + 2 + (selection.mode === "real" ? 1 : 0);
   if (
     readdirSync(dir).length !== 3 ||
     readdirSync(snapshots).length !== 1 ||

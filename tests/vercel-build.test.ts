@@ -66,7 +66,7 @@ it("stages a new demo and never falls back to a previous build for a broken pin"
   await stageSnapshot(root, {});
   const snapshot = loadBundledSnapshot(stage, undefined);
   expect(snapshot.is_synthetic_demo).toBe(true);
-  expect(readdirSync(join(stage, "snapshots", snapshot.snapshot_id))).toHaveLength(8);
+  expect(readdirSync(join(stage, "snapshots", snapshot.snapshot_id))).toHaveLength(10);
   await expect(stageSnapshot(root, { FAIRCARE_SNAPSHOT: "" })).rejects.toThrow();
   expect(existsSync(stage)).toBe(false);
   expect(readdirSync(join(root, "dist"))).toEqual([]);

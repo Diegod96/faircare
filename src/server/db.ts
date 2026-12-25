@@ -1,4 +1,5 @@
 import { type DuckDBConnection, DuckDBInstance } from "@duckdb/node-api";
+import { verifyCatalogLists } from "./catalog-lists.js";
 import type { Snapshot } from "./manifest.js";
 
 // Checked here because DuckDB reads "-1GB" as unlimited and "1.5" threads as 2, and its own errors
@@ -52,10 +53,11 @@ export async function withConnection<T>(
   }
 }
 
-/** Open every Parquet file and materialize up to one row before accepting requests. */
+/** Read a row from every Parquet file and check the catalog lists before accepting requests. */
 export async function validateSnapshotParquet(
   db: DuckDBInstance,
   snapshot: Snapshot,
+  options?: { footersOnly?: boolean },
 ): Promise<void> {
   await withConnection(db, async (conn) => {
     for (const [table, file] of Object.entries(snapshot.files)) {
@@ -71,6 +73,7 @@ export async function validateSnapshotParquet(
       }
     }
   });
+  verifyCatalogLists(snapshot, options);
 }
 
 /** BIGINT -> number, throwing instead of silently losing precision. */

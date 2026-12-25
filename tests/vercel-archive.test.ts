@@ -45,7 +45,7 @@ beforeEach(async () => {
 
 afterEach(() => rmSync(root, { recursive: true, force: true }));
 
-it("preserves the release and packs only ten reproducible, byte-identical serving files", async () => {
+it("preserves the release and packs only twelve reproducible, byte-identical serving files", async () => {
   const history = ["ingest-report.json", "previous-manifest.json", "verified-policy-baseline.json"];
   for (const name of history) writeFileSync(join(source, name), "private history");
   const originals = [...files, ...history].map((name) => readFileSync(join(source, name)));
@@ -55,7 +55,7 @@ it("preserves the release and packs only ten reproducible, byte-identical servin
   expect(lstatSync(archive).mode & 0o777).toBe(0o600);
   const members: string[] = [];
   await list({ file: archive, onReadEntry: (entry) => members.push(entry.path) });
-  expect(members).toHaveLength(10);
+  expect(members).toHaveLength(12);
   expect(members).toEqual(files);
   await extractArchive(archive, target, snapshotId);
   files.forEach((name, i) => {

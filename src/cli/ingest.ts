@@ -41,6 +41,7 @@ import {
   PayerAliasesConfigSchema,
 } from "../shared/ingest-schemas.js";
 import type { Manifest, QualityMeasure } from "../shared/schemas.js";
+import { buildCatalogLists } from "./catalog-lists.js";
 import {
   CMS_DATASET_IDS,
   parseComplicationsCsv,
@@ -1216,6 +1217,10 @@ async function runLockedIngest(
         "facility_id, measure_id, reporting_period",
       );
       await writeRowsParquet(ctx, "financial_aid_policies", [], out("financial_aid_policies"));
+      await buildCatalogLists({
+        snapshot_id: snapshotId,
+        files: { items: out("items"), item_codes: out("item_codes"), rates: out("rates") },
+      });
       recordTempDisk(ctx, dirBytes(staging));
       for (const table of Object.keys(PARQUET_TABLE_COLUMNS) as Table[]) {
         tableRows[table] = await parquetRowCount(conn, out(table));
