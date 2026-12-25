@@ -293,12 +293,15 @@ it("retains the latest refresh backup and target past later publications and res
   writeFileSync(orphanBackup, readFileSync(manifestFile()));
   const future = new Date("2100-01-01");
   utimesSync(orphanBackup, future, future);
+  // Policy enrichment copies the live snapshot's lists, or builds them if it has none.
+  rmSync(join(dataDir, "snapshots", refresh.run_id, CATALOG_LISTS_FILENAME));
   for (const id of ["later-1", "later-2", "later-3"]) {
     await runCharityCareIngest({
       ...opts(),
       snapshotId: id,
       fetchImpl: async () => new Response("<html>Financial assistance</html>"),
     });
+    verifyCatalogLists(loadManifest(dataDir));
   }
   const lock = SnapshotWriterLock.acquire(dataDir);
   try {

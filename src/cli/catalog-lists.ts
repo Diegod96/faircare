@@ -124,7 +124,7 @@ export async function buildCatalogLists(
           await conn.run(`COPY (${LISTS_SQL}) TO ${part} (FORMAT parquet, COMPRESSION zstd)`);
           parts.push(part);
         }
-        // Small row groups let a search skip the codes it did not match.
+        // Sorted codes in small row groups let a search for a narrow range of codes read less.
         await conn.run(
           `COPY (SELECT * FROM read_parquet([${parts.join(", ")}]) ORDER BY code_type, billing_code)
            TO ${sqlString(output)} (FORMAT parquet, COMPRESSION zstd, ROW_GROUP_SIZE 4096)`,

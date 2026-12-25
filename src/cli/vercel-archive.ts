@@ -11,7 +11,7 @@ import {
 import { basename, dirname, join, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { create, UnpackSync } from "tar";
-import { CatalogListsError } from "../server/catalog-lists.js";
+import { CATALOG_LISTS_FILENAME, CatalogListsError } from "../server/catalog-lists.js";
 import { createDb, validateSnapshotParquet } from "../server/db.js";
 import { blobPath, loadServingSnapshot, servingFiles } from "../server/vercel-snapshot.js";
 
@@ -124,7 +124,11 @@ export async function extractArchive(archive: string, destination: string, snaps
     unpack.write(chunk);
   }
   unpack.end();
-  if (!ended || remaining.size) throw new Error("Incomplete archive.");
+  if (!ended) throw new Error("Incomplete archive.");
+  if ([...remaining].some((name) => basename(name) === CATALOG_LISTS_FILENAME)) {
+    throw new CatalogListsError(snapshotId, "are missing");
+  }
+  if (remaining.size) throw new Error("Incomplete archive.");
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

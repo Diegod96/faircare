@@ -39,7 +39,7 @@ Arguments after the image name go to the command, for example `faircare:refresh 
 
 Plan for at least 10 GB free on the data disk. The December 2026 run for 26 hospitals produced snapshots of about 500 MB each and a 470 MB MRF cache. A run also holds two staged snapshots and temporary downloads, and a single hospital file can exceed 2 GB. DuckDB spills the final checks to `/app/.tmp` in the container's own layer, so leave space on the Docker disk too.
 
-See [deployment](deployment.md) for `FAIRCARE_DUCKDB_MEMORY_LIMIT`, `FAIRCARE_DUCKDB_THREADS` and `FAIRCARE_DUCKDB_MAX_TEMP_SIZE`. Pass them with `--env`. The price step always sets its own memory limit of 2 GB and four threads, so the first two variables affect only the other steps. The [catalog lists](#catalog-lists) step sets its own limits too: 768 MB and two threads. Node.js needs memory on top of that.
+See [deployment](deployment.md) for `FAIRCARE_DUCKDB_MEMORY_LIMIT`, `FAIRCARE_DUCKDB_THREADS` and `FAIRCARE_DUCKDB_MAX_TEMP_SIZE`. Pass them with `--env`. The price step always sets its own memory limit of 2 GB and four threads, so the first two variables affect only the other steps. The [catalog lists](#catalog-lists) step sets its own limits too: 768 MB and two threads. Node.js and DuckDB use memory beyond these limits, so the whole process peaks higher. On the December 2026 snapshot, the lists step peaked at just under 2 GB, and also finished in a container limited to 1 GB.
 
 `docker stop` sends SIGTERM, which ends the refresh at once with exit code 143. The live manifest is unchanged unless activation had already finished, but the lock files and any `.refresh-stage/.ingest-tmp` downloads stay behind. Follow [writer lock and recovery](#writer-lock-and-recovery) before the next run.
 

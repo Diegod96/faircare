@@ -78,6 +78,14 @@ it("refuses to pack a release whose catalog lists are missing or damaged", async
   expect(existsSync(archive)).toBe(false);
 });
 
+it("names the catalog lists when an archive was packed before they existed", async () => {
+  const older = files.filter((name) => !name.includes("catalog-lists"));
+  await create({ cwd: source, file: archive, portable: true, noDirRecurse: true }, older);
+  await expect(extractArchive(archive, target, snapshotId)).rejects.toThrow(
+    /Catalog lists .* are missing/,
+  );
+});
+
 it("refuses to clobber files, follow output links or write inside the release or project", async () => {
   writeFileSync(archive, "existing");
   const alias = join(root, "alias");
