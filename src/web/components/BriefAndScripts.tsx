@@ -64,7 +64,7 @@ function ClaimList({
   return (
     <ul className="space-y-3">
       {claims.map((c) => (
-        <li key={c.id} className="text-sm leading-relaxed">
+        <li key={c.id} className="break-inside-avoid text-sm leading-relaxed">
           {KIND_HEADING[c.kind] && (
             <span className="mr-1 font-semibold">{KIND_HEADING[c.kind]}:</span>
           )}
@@ -123,7 +123,7 @@ export function BriefAndScripts({
   const stale = errorMessage === SNAPSHOT_UPDATED_MESSAGE;
 
   return (
-    <div className="grid gap-6 lg:grid-cols-2">
+    <div className="grid gap-6 lg:grid-cols-2 print:block">
       <section aria-labelledby="brief-heading" className="card space-y-4">
         <h2 id="brief-heading" className="text-lg font-semibold">
           What the numbers say
@@ -171,7 +171,7 @@ export function BriefAndScripts({
           </details>
         )}
       </section>
-      <section aria-labelledby="scripts-heading" className="card space-y-4">
+      <section aria-labelledby="scripts-heading" className="card space-y-4 print:hidden">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <h2 id="scripts-heading" className="text-lg font-semibold">
             Questions to ask when you call

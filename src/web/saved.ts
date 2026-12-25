@@ -1,0 +1,207 @@
+import {
+  AMOUNT_BASES,
+  BILLING_CLASSES,
+  COMPARABILITY_POLICY_V1,
+  SETTINGS,
+} from "../shared/policy.js";
+import type { CatalogResult } from "../shared/schemas.js";
+import type { CompareParams } from "./api.js";
+import {
+  drugBillingKey,
+  drugBillingOptions,
+  formatAmountBasis,
+  formatBillingClass,
+  formatDrugBilling,
+  formatLob,
+  formatMethodology,
+  formatPayer,
+  formatRelaxableField,
+  formatReportingPeriod,
+  formatSetting,
+  type Procedure,
+  syncParamsForDrugBilling,
+} from "./format.js";
+
+/** The one shareable form of a comparison: its choices and data snapshot, never search text or prices. */
+export type SharedComparison = { snapshot_id: string; params: CompareParams };
+
+const VERSION = "1";
+const PREFIX = "#compare=";
+const REQUIRED = [
+  "snapshot_id",
+  "code_type",
+  "billing_code",
+  "setting",
+  "billing_class",
+  "amount_basis",
+  "payer_canonical",
+  "line_of_business",
+  "measure_id",
+  "reporting_period",
+  "tier",
+] as const;
+const NULLABLE = ["methodology", "modifiers", "drug_unit", "drug_type"] as const;
+const KEYS = new Set<string>(["compare", ...REQUIRED, ...NULLABLE, "relaxed_dimensions"]);
+const MAX_VALUE_LENGTH = 300;
+
+/** `#compare=1&…`. Browsers never send a URL fragment to the server. */
+export function encodeComparison({ snapshot_id, params }: SharedComparison): string {
+  const values = { ...params, snapshot_id };
+  return `#${new URLSearchParams([
+    ["compare", VERSION],
+    ...REQUIRED.map((key) => [key, values[key]]),
+    ...NULLABLE.map((key) => [key, values[key] ?? ""]),
+    ["relaxed_dimensions", params.relaxed_dimensions.join(",")],
+  ])}`;
+}
+
+const oneOf = <T extends string>(allowed: readonly T[], value: string | undefined) =>
+  allowed.find((item) => item === value);
+
+/** Null when the fragment isn't a comparison; "invalid" when it is one that can't be trusted. */
+export function decodeComparison(hash: string): SharedComparison | "invalid" | null {
+  if (!hash.startsWith(PREFIX)) return null;
+  const entries = [...new URLSearchParams(hash.slice(1))];
+  const values: Partial<Record<string, string>> = Object.fromEntries(entries);
+  if (
+    values.compare !== VERSION ||
+    entries.length !== KEYS.size ||
+    entries.some(([key, value]) => !KEYS.has(key) || value.length > MAX_VALUE_LENGTH) ||
+    [...KEYS].some((key) => values[key] === undefined) ||
+    REQUIRED.some((key) => !values[key])
+  )
+    return "invalid";
+  const text = (key: (typeof REQUIRED)[number]) => values[key] ?? "";
+  const setting = oneOf(SETTINGS, values.setting);
+  const billingClass = oneOf(BILLING_CLASSES, values.billing_class);
+  const basis = oneOf(AMOUNT_BASES, values.amount_basis);
+  const tier = oneOf(["strict", "relaxed"], values.tier);
+  const names = values.relaxed_dimensions ? values.relaxed_dimensions.split(",") : [];
+  const relaxed = COMPARABILITY_POLICY_V1.relaxable_fields.filter((f) => names.includes(f));
+  if (
+    !setting ||
+    !billingClass ||
+    !basis ||
+    !tier ||
+    relaxed.length !== names.length ||
+    (tier === "relaxed") !== relaxed.length > 0
+  )
+    return "invalid";
+  return {
+    snapshot_id: text("snapshot_id"),
+    params: {
+      code_type: text("code_type"),
+      billing_code: text("billing_code"),
+      setting,
+      billing_class: billingClass,
+      amount_basis: basis,
+      methodology: values.methodology || null,
+      modifiers: values.modifiers || null,
+      drug_unit: values.drug_unit || null,
+      drug_type: values.drug_type || null,
+      payer_canonical: text("payer_canonical"),
+      line_of_business: text("line_of_business"),
+      measure_id: text("measure_id"),
+      reporting_period: text("reporting_period"),
+      tier,
+      relaxed_dimensions: relaxed,
+    },
+  };
+}
+
+/** Whether every free-form choice is one the snapshot offers, so the filters can show it as is. */
+export function isOffered(
+  params: CompareParams,
+  proc: Procedure,
+  catalog: Pick<CatalogResult, "payers" | "measures">,
+): boolean {
+  const billing = drugBillingOptions(proc, params);
+  return (
+    catalog.payers.some(
+      (p) =>
+        p.payer_canonical === params.payer_canonical &&
+        p.line_of_business === params.line_of_business,
+    ) &&
+    catalog.measures.some(
+      (m) => m.measure_id === params.measure_id && m.reporting_period === params.reporting_period,
+    ) &&
+    (params.methodology === null || proc.available_methodologies.includes(params.methodology)) &&
+    syncParamsForDrugBilling(params, proc).modifiers === params.modifiers &&
+    (billing.length > 0
+      ? billing.some((pair) => drugBillingKey(pair) === drugBillingKey(params))
+      : params.drug_unit === null && params.drug_type === null)
+  );
+}
+
+/** Every choice in a link, in plain language. Also printed with the comparison. */
+export function describeChoices(
+  { snapshot_id, params: p }: SharedComparison,
+  measureLabel?: string,
+): [label: string, value: string][] {
+  const relaxed = p.relaxed_dimensions;
+  return [
+    ["Procedure code", `${p.code_type} ${p.billing_code}`],
+    ["Insurance payer", formatPayer(p.payer_canonical)],
+    ["Plan type", formatLob(p.line_of_business)],
+    ["Price type", formatAmountBasis(p.amount_basis)],
+    ["Care setting", formatSetting(p.setting)],
+    ["Billing class", formatBillingClass(p.billing_class)],
+    ["Rate methodology", formatMethodology(p.methodology)],
+    ["Billing modifiers", relaxed.includes("modifiers") ? "Any" : (p.modifiers ?? "None")],
+    ...(p.code_type === "NDC" || p.drug_unit !== null || p.drug_type !== null
+      ? [["Drug billing", formatDrugBilling(p, relaxed)] as [string, string]]
+      : []),
+    [
+      "Quality measure",
+      `${measureLabel ?? p.measure_id} (${formatReportingPeriod(p.reporting_period)})`,
+    ],
+    [
+      "Comparability",
+      relaxed.length ? `Relaxed: ${relaxed.map(formatRelaxableField).join(", ")}` : "Strict",
+    ],
+    ["Data snapshot", snapshot_id],
+  ];
+}
+
+// ---- Saved on this device ----
+
+export const SAVED_KEY = "faircare-saved-comparisons";
+/** `link` is the same versioned fragment used for sharing. */
+export type SavedEntry = { name: string; saved_at: string; link: string };
+
+/** Raw items, so damaged or newer-version ones stay visible and are only removed on request. */
+export function readSaved(): unknown[] {
+  let raw: string | null;
+  try {
+    raw = localStorage.getItem(SAVED_KEY);
+  } catch {
+    return []; // Storage is blocked.
+  }
+  if (!raw) return [];
+  try {
+    const items: unknown = JSON.parse(raw);
+    return Array.isArray(items) ? items : [raw];
+  } catch {
+    return [raw];
+  }
+}
+
+/** False when storage is blocked or full; whatever was stored before is untouched. */
+export function writeSaved(items: unknown[]): boolean {
+  try {
+    localStorage.setItem(SAVED_KEY, JSON.stringify(items));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function parseSaved(item: unknown): (SavedEntry & { comparison: SharedComparison }) | null {
+  if (typeof item !== "object" || item === null) return null;
+  const { name, saved_at, link } = item as Partial<Record<keyof SavedEntry, unknown>>;
+  if (typeof name !== "string" || typeof saved_at !== "string" || typeof link !== "string")
+    return null;
+  const comparison = decodeComparison(link);
+  if (!comparison || comparison === "invalid" || Number.isNaN(Date.parse(saved_at))) return null;
+  return { name, saved_at, link, comparison };
+}

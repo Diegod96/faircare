@@ -115,7 +115,7 @@ function HospitalRows(props: {
         return (
           <div
             key={key}
-            className={`grid grid-cols-[minmax(min-content,1fr)_minmax(0,1fr)] gap-4 px-4 py-5 lg:grid-cols-12 lg:items-start ${checked ? "bg-teal-50 dark:bg-teal-950/40" : ""}`}
+            className={`grid grid-cols-[minmax(min-content,1fr)_minmax(0,1fr)] break-inside-avoid gap-4 px-4 py-5 lg:grid-cols-12 lg:items-start print:grid-cols-12 print:items-start print:py-3 ${checked ? "bg-teal-50 dark:bg-teal-950/40" : ""}`}
           >
             {/* biome-ignore lint/a11y/useSemanticElements: a styled button carries the radio role so the whole hospital summary is the hit target. */}
             <button
@@ -125,11 +125,11 @@ function HospitalRows(props: {
               data-key={key}
               tabIndex={checked || (!anySelected && i === 0) ? 0 : -1}
               onClick={() => onSelect(key)}
-              className="group col-span-2 flex min-w-0 items-start gap-2 rounded-md text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 lg:col-span-3"
+              className="group col-span-2 flex min-w-0 items-start gap-2 rounded-md text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 lg:col-span-3 print:col-span-3"
             >
               <span
                 aria-hidden="true"
-                className={`mt-1 size-4 shrink-0 rounded-full border group-hover:border-teal-600 ${checked ? "border-5 border-teal-700 dark:border-teal-300" : "border-slate-400"}`}
+                className={`mt-1 size-4 shrink-0 rounded-full border print:hidden group-hover:border-teal-600 ${checked ? "border-5 border-teal-700 dark:border-teal-300" : "border-slate-400"}`}
               />
               <span className="min-w-0">
                 <span className="block font-semibold text-slate-900 group-hover:underline dark:text-slate-50">
@@ -150,7 +150,7 @@ function HospitalRows(props: {
                 )}
               </span>
             </button>
-            <div className="space-y-1 text-sm lg:col-span-3">
+            <div className="space-y-1 text-sm lg:col-span-3 print:col-span-3">
               <p className="whitespace-nowrap text-xl font-semibold tabular-nums text-teal-800 dark:text-teal-200">
                 {formatUsd(h.mrf_median_usd)}
               </p>
@@ -165,7 +165,7 @@ function HospitalRows(props: {
                 Price rank: {formatPercentileRank(h.price_percentile_rank, c.price_cohort_n)}
               </p>
             </div>
-            <div className="space-y-1 text-sm lg:col-span-3">
+            <div className="space-y-1 text-sm lg:col-span-3 print:col-span-3">
               {props.rated && h.quality ? (
                 <>
                   <p className="text-xl font-semibold tabular-nums">
@@ -189,7 +189,7 @@ function HospitalRows(props: {
                 <p className="text-slate-600 dark:text-slate-300">No CMS acute-care rating</p>
               )}
             </div>
-            <div className="col-span-2 flex flex-col items-start gap-3 text-sm lg:col-span-3">
+            <div className="col-span-2 flex flex-col items-start gap-3 text-sm lg:col-span-3 print:col-span-3">
               <FinancialAidGate aid={h.financial_aid} />
               <button
                 type="button"
@@ -205,7 +205,7 @@ function HospitalRows(props: {
             </div>
             {h.relaxed_badges.length > 0 && (
               <ul
-                className="flex flex-wrap gap-1.5 col-span-2 lg:col-span-12"
+                className="flex flex-wrap gap-1.5 col-span-2 lg:col-span-12 print:col-span-12"
                 aria-label="Relaxed match details"
               >
                 {h.relaxed_badges.map((b) => (
@@ -275,7 +275,7 @@ export function HospitalList(props: {
           <h3 id="rated-heading" className="px-4 pt-4 text-base font-semibold">
             Rated hospitals ({c.hospitals.length})
           </h3>
-          <div className="mt-3 hidden grid-cols-12 gap-4 border-y border-slate-200 bg-slate-50 px-4 py-2 text-sm font-semibold text-slate-600 lg:grid dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200">
+          <div className="mt-3 hidden break-after-avoid grid-cols-12 gap-4 border-y border-slate-200 bg-slate-50 px-4 py-2 text-sm font-semibold text-slate-600 lg:grid print:grid dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200">
             <span className="col-span-3">Hospital</span>
             <span className="col-span-3">Price</span>
             <span className="col-span-3">Quality</span>
@@ -286,7 +286,7 @@ export function HospitalList(props: {
       )}
       {c.unrated_hospitals.length > 0 && (
         <section aria-labelledby="unrated-heading" className="card p-0" data-lane="unrated">
-          <div className="space-y-1 px-4 pt-4">
+          <div className="break-inside-avoid break-after-avoid space-y-1 px-4 pt-4">
             <h3 id="unrated-heading" className="text-base font-semibold">
               Specialty &amp; pediatric hospitals without a rating ({c.unrated_hospitals.length})
             </h3>

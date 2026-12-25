@@ -5,7 +5,7 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
-import { useEffect, useId, useRef, useState } from "react";
+import { type ReactNode, useEffect, useId, useRef, useState } from "react";
 import type { ComparisonResult, HospitalResult, InsuranceMode } from "../shared/schemas.js";
 import {
   ApiError,
@@ -20,11 +20,13 @@ import {
   SNAPSHOT_UPDATED_MESSAGE,
 } from "./api.js";
 import { BriefAndScripts } from "./components/BriefAndScripts.js";
+import { ComparisonActions, PrintDetails } from "./components/ComparisonActions.js";
 import { DiagnosticsDrawer } from "./components/DiagnosticsDrawer.js";
 import { HospitalList } from "./components/HospitalList.js";
 import { HospitalMap, type MapStatus } from "./components/HospitalMap.js";
 import { hospitalKey, ParetoChart } from "./components/ParetoChart.js";
 import { ProvenancePanel } from "./components/ProvenancePanel.js";
+import { SavedComparisons, useSavedComparisons } from "./components/SavedComparisons.js";
 import { SearchControls } from "./components/SearchControls.js";
 import {
   compareContextLabel,
@@ -42,6 +44,7 @@ import {
   syncParamsForDrugBilling,
   syncParamsForProcedure,
 } from "./format.js";
+import { decodeComparison, isOffered } from "./saved.js";
 
 // ---- Theme (System / Light / Dark) ----
 
@@ -73,7 +76,7 @@ function useTheme() {
 
 function ThemeSwitcher({ theme, onChange }: { theme: Theme; onChange: (t: Theme) => void }) {
   return (
-    <fieldset className="ml-auto inline-flex rounded-lg border border-slate-300 p-0.5 text-xs dark:border-slate-700">
+    <fieldset className="ml-auto inline-flex rounded-lg border border-slate-300 p-0.5 text-xs dark:border-slate-700 print:hidden">
       <legend className="sr-only">Color theme</legend>
       {(["system", "light", "dark"] as const).map((t) => (
         <button
@@ -253,6 +256,7 @@ export function ComparisonView(props: {
   insuranceMode?: InsuranceMode;
   onInsuranceModeChange?: (mode: InsuranceMode) => void;
   mapInitialStatus?: MapStatus;
+  actions?: ReactNode;
 }) {
   const { comparison: c, query, sourceFor, onCloseSource } = props;
   const hospitalsHeadingRef = useRef<HTMLHeadingElement>(null);
@@ -300,6 +304,7 @@ export function ComparisonView(props: {
             </button>
           )}
         </div>
+        {props.actions}
         {c.price_cohort_n > 0 &&
           c.relaxed_dimensions.some((d) => d === "drug_unit" || d === "drug_type") && (
             <p role="note" className="text-sm text-amber-800 dark:text-amber-200">
@@ -311,7 +316,7 @@ export function ComparisonView(props: {
       <CohortStateNotice comparison={c} onReset={props.onReset} onTryRelaxed={props.onTryRelaxed} />
       {c.price_cohort_n > 0 && (
         <>
-          <div className="grid gap-6 lg:grid-cols-3">
+          <div className="grid gap-6 lg:grid-cols-3 print:hidden">
             <section aria-labelledby="chart-heading" className="card space-y-3 lg:col-span-2">
               <h2 id="chart-heading" className="text-lg font-semibold">
                 Price vs. quality
@@ -363,7 +368,7 @@ export function ComparisonView(props: {
                 ref={sourceRef}
                 aria-label="Price source"
                 tabIndex={-1}
-                className="card space-y-2 scroll-mt-4"
+                className="card space-y-2 scroll-mt-4 print:hidden"
               >
                 <div className="flex items-center justify-between gap-2">
                   <h3 className="font-semibold">Source for {sourceFor.hospital_name}</h3>
@@ -398,9 +403,11 @@ export function ComparisonView(props: {
   );
 }
 
-function ErrorCard(props: { message: string; action: string; onAction: () => void }) {
+function ErrorCard(props: { id?: string; message: string; action: string; onAction: () => void }) {
   return (
     <div
+      id={props.id}
+      tabIndex={props.id ? -1 : undefined}
       role="alert"
       className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-rose-300 bg-rose-50 p-3 text-sm text-rose-900 dark:border-rose-800 dark:bg-rose-950 dark:text-rose-100"
     >
@@ -424,8 +431,21 @@ type SearchSelection = {
 };
 type ResultSelection = { key: string | null; hospital: string | null; source: string | null };
 
-const sameProcedure = (a: Procedure, b: Pick<Procedure, "code_type" | "billing_code">) =>
-  a.code_type === b.code_type && a.billing_code === b.billing_code;
+// Offline render tests have no address bar.
+const readLink = () =>
+  typeof window === "undefined" ? null : decodeComparison(window.location.hash);
+
+/** Drops a link from the address bar once the page no longer shows that comparison. */
+function clearLink() {
+  if (readLink()) {
+    window.history.replaceState(null, "", window.location.pathname + window.location.search);
+  }
+}
+
+const sameProcedure = (
+  a: Pick<Procedure, "code_type" | "billing_code">,
+  b: Pick<Procedure, "code_type" | "billing_code">,
+) => a.code_type === b.code_type && a.billing_code === b.billing_code;
 
 const policyQuery = ({ queryKey }: Query) =>
   queryKey[0] === "compare" || queryKey[0] === "brief" || queryKey[0] === "provenance";
@@ -488,6 +508,10 @@ export function App() {
     hospital: null,
     source: null,
   });
+  // A shared or saved comparison, pinned to its snapshot until the user changes a choice.
+  const [link, setLink] = useState(readLink);
+  const saved = useSavedComparisons();
+  const focusNext = useRef<"results-heading" | "search-heading" | null>(null);
   const [prevDerivedCoverage, setPrevDerivedCoverage] = useState<InsuranceMode | null>(null);
   const [coverageOverride, setCoverageOverride] = useState<InsuranceMode | null>(null);
 
@@ -524,11 +548,16 @@ export function App() {
     results.isSuccess && results.data.data.snapshot_id === snapshotId
       ? results.data.data.procedures
       : [];
-  const previousSelection = catalog && selection?.snapshotId !== snapshotId ? selection : null;
-  const previousProc = previousSelection?.procedure;
+  const linked = link === "invalid" ? null : link;
+  const linkServed = !!linked && linked.snapshot_id === snapshotId;
+  const openingLink = linkServed && selection?.params !== linked.params ? linked : null;
+  const linkBlocked = !!link && (!linkServed || !!openingLink);
+  const previousSelection =
+    catalog && !link && selection?.snapshotId !== snapshotId ? selection : null;
+  const previousProc = openingLink?.params ?? previousSelection?.procedure;
   const listedProc =
     previousProc && catalog?.procedures.find((p) => sameProcedure(p, previousProc));
-  // The unfiltered catalog is limited, so a prior search selection may need an exact lookup.
+  // The unfiltered catalog is limited, so a link or prior search selection may need an exact lookup.
   const lookupProc = snapshotId && previousProc && !listedProc ? previousProc : null;
   const revalidation = useQuery({
     queryKey: [
@@ -570,9 +599,22 @@ export function App() {
         : null,
     );
   }
+  if (catalog && openingLink && (!lookupProc || revalidation.isSuccess)) {
+    const { params: linkParams } = openingLink;
+    const procedure =
+      listedProc ?? revalidation.data?.data.procedures.find((p) => sameProcedure(p, linkParams));
+    if (procedure && isOffered(linkParams, procedure, catalog)) {
+      setSelection({
+        snapshotId: catalog.snapshot_id,
+        procedure,
+        params: linkParams,
+        explicitBilling: false,
+      });
+    } else setLink("invalid");
+  }
   const currentSelection = selection?.snapshotId === snapshotId ? selection : null;
   const params =
-    !catalog || previousSelection
+    !catalog || previousSelection || linkBlocked
       ? null
       : (currentSelection?.params ?? deriveInitialParams(catalog));
   const proc = currentSelection?.procedure ?? (catalog ? pickInitialProcedure(catalog) : undefined);
@@ -628,8 +670,56 @@ export function App() {
         : ["brief", "idle"],
     queryFn: skipToken,
   });
+  const revalidationError =
+    lookupProc && revalidation.isError ? friendlyError(revalidation.error) : null;
+  const linkExpired =
+    !!linked &&
+    ((!!catalog && !linkServed) ||
+      compareError === SNAPSHOT_UPDATED_MESSAGE ||
+      revalidationError === SNAPSHOT_UPDATED_MESSAGE);
+  const linkNotice = link === "invalid" || linkExpired;
+  const leaveLink = () => {
+    focusNext.current = null;
+    setLink(null);
+    clearLink();
+  };
+  const startOver = () => {
+    leaveLink();
+    setSelection(null);
+    setCoverageOverride(null);
+    if (linkExpired) refresh();
+    focusNext.current = "search-heading";
+  };
+  const openLink = (next: ReturnType<typeof readLink>) => {
+    if (!next && !link) return;
+    // The server may have moved on since this tab loaded its catalog.
+    if (next && next !== "invalid" && next.snapshot_id !== snapshotId) refresh();
+    setLink(next);
+    setSelection(null);
+    setCoverageOverride(null);
+    focusNext.current = "results-heading";
+  };
+  useEffect(() => {
+    const onHashChange = () => openLink(readLink());
+    window.addEventListener("hashchange", onHashChange);
+    return () => window.removeEventListener("hashchange", onHashChange);
+  });
+  // After opening a comparison or starting over, move focus once its destination has rendered.
+  useEffect(() => {
+    if (!focusNext.current || (focusNext.current === "results-heading" && !linkNotice && !canAct))
+      return;
+    const target = linkNotice ? "link-notice" : focusNext.current;
+    if (!document.getElementById(target)) return;
+    focusNext.current = null;
+    jumpTo(target);
+  });
+  const procedureName =
+    displayed && proc && sameProcedure(proc, displayed.query)
+      ? (proc.consumer_label ?? proc.description)
+      : null;
   const update = (next: SearchParams, nextProc = proc, explicitBilling = false) => {
     if (snapshotId && nextProc) {
+      leaveLink();
       setSelection({ snapshotId, procedure: nextProc, params: next, explicitBilling });
     }
   };
@@ -674,7 +764,19 @@ export function App() {
             onAction={() => base.refetch()}
           />
         )}
-        {catalog && params && (
+        {linkNotice && (
+          <ErrorCard
+            id="link-notice"
+            message={
+              linkExpired
+                ? "This comparison uses a data snapshot that is no longer available, so its prices can't be shown. Current prices may be different."
+                : "This comparison can't be opened. The link may be incomplete, changed, or from a different version of FairCare."
+            }
+            action={linkExpired ? "Start over with current data" : "Start a new comparison"}
+            onAction={startOver}
+          />
+        )}
+        {catalog && params && !linkNotice && (
           <SearchControls
             key={catalog.snapshot_id}
             search={searchInput}
@@ -702,30 +804,36 @@ export function App() {
             onRefreshSnapshot={refresh}
           />
         )}
+        <SavedComparisons
+          items={saved.items}
+          snapshotId={snapshotId}
+          onOpen={(savedLink) => openLink(decodeComparison(savedLink))}
+          onRemove={saved.remove}
+        />
         {lookupProc && (revalidation.isFetching || revalidation.isPaused) && (
           <p role="status" className="text-sm">
-            {revalidation.isPaused
-              ? "Procedure check paused. We’ll check the updated data when you’re back online."
-              : "Checking your procedure in the updated data…"}
+            {openingLink
+              ? revalidation.isPaused
+                ? "Opening this comparison is paused until you’re back online."
+                : "Opening this comparison…"
+              : revalidation.isPaused
+                ? "Procedure check paused. We’ll check the updated data when you’re back online."
+                : "Checking your procedure in the updated data…"}
           </p>
         )}
-        {lookupProc && revalidation.isError && (
+        {revalidationError && !linkNotice && (
           <ErrorCard
-            message={friendlyError(revalidation.error)}
-            action={
-              friendlyError(revalidation.error) === SNAPSHOT_UPDATED_MESSAGE ? "Refresh" : "Retry"
-            }
+            message={revalidationError}
+            action={revalidationError === SNAPSHOT_UPDATED_MESSAGE ? "Refresh" : "Retry"}
             onAction={() =>
-              friendlyError(revalidation.error) === SNAPSHOT_UPDATED_MESSAGE
-                ? refresh()
-                : revalidation.refetch()
+              revalidationError === SNAPSHOT_UPDATED_MESSAGE ? refresh() : revalidation.refetch()
             }
           />
         )}
-        {catalog && !params && !previousSelection && (
+        {catalog && !params && !previousSelection && !linkBlocked && (
           <p className="card text-sm">This data snapshot has no procedures to compare yet.</p>
         )}
-        {searchFailed && (
+        {searchFailed && !linkNotice && (
           <ErrorCard
             message={`Procedure search failed: ${friendlyError(results.error)}`}
             action={friendlyError(results.error) === SNAPSHOT_UPDATED_MESSAGE ? "Refresh" : "Retry"}
@@ -736,7 +844,7 @@ export function App() {
             }
           />
         )}
-        {compareError && (
+        {compareError && !linkNotice && (
           <ErrorCard
             message={compareError}
             action={compareError === SNAPSHOT_UPDATED_MESSAGE ? "Refresh" : "Retry"}
@@ -767,12 +875,25 @@ export function App() {
           >
             <ComparisonView
               comparison={displayed.data}
-              procedureName={
-                proc && sameProcedure(proc, displayed.query)
-                  ? (proc.consumer_label ?? proc.description)
-                  : null
-              }
+              procedureName={procedureName}
               query={displayed.query}
+              actions={
+                <ComparisonActions
+                  key={displayedKey}
+                  comparison={displayed.data}
+                  query={displayed.query}
+                  onSave={(savedLink) =>
+                    saved.save({
+                      name:
+                        procedureName ??
+                        `${displayed.query.code_type} ${displayed.query.billing_code}`,
+                      saved_at: new Date().toISOString(),
+                      link: savedLink,
+                    })
+                  }
+                  onRefreshSnapshot={refresh}
+                />
+              }
               selectedKey={canAct ? resultSelection.hospital : null}
               onSelect={(hospital) => {
                 if (canAct) setResultSelection((prev) => ({ ...prev, hospital }));
@@ -790,6 +911,7 @@ export function App() {
               onCloseSource={() => setResultSelection((prev) => ({ ...prev, source: null }))}
               onReset={() => {
                 if (!canAct) return;
+                leaveLink();
                 setSelection(null);
                 setCoverageOverride(null);
               }}
@@ -819,6 +941,7 @@ export function App() {
           brief={briefDiag.data?.data}
           coverageMode={activeCoverage}
         />
+        {displayed && <PrintDetails comparison={displayed.data} query={displayed.query} />}
         <p className="text-xs text-slate-500 dark:text-slate-400">
           FairCare shows hospital-published prices and public CMS quality data. It is not medical,
           billing, or insurance advice; confirm costs with the hospital and your insurer.
