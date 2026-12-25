@@ -255,7 +255,7 @@ describe("choices a link may contain", () => {
       if (after && isReadyToCompare(after.params) && !accepted(after.params, refreshed))
         wronglyRejected.push(`after refresh ${JSON.stringify(after.params)}`);
     }
-    expect(wronglyRejected).toEqual([]);
+    expect(wronglyRejected.slice(0, 5), `${wronglyRejected.length} wrongly rejected`).toEqual([]);
   });
 
   it("rejects unpublished text in any free-form choice, relaxed or not", {
@@ -279,7 +279,7 @@ describe("choices a link may contain", () => {
         .filter((field) => accepted({ ...state, [field]: text }))
         .map((field) => `${field} ${JSON.stringify(state)}`),
     );
-    expect(wronglyAccepted).toEqual([]);
+    expect(wronglyAccepted.slice(0, 5), `${wronglyAccepted.length} wrongly accepted`).toEqual([]);
   });
 
   it("keeps having no modifier when modifiers are relaxed", () => {
