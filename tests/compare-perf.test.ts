@@ -110,9 +110,9 @@ describe("comparison results", () => {
     const { columns, rows: source } = TABLES.rates;
     const names = Object.keys(columns);
     let copies = 0;
-    const copy = (id: string, changes: Record<string, unknown> = {}) => {
+    const copy = (id: string, changes: Record<string, string> = {}) => {
       const row = source.find(([rateId]) => rateId === id) ?? [];
-      return names.map((name, i) => (i === 0 ? `${id}-${copies++}` : (changes[name] ?? row[i])));
+      return names.map((name, i) => (i === 0 ? `${id}-${copies++}` : (changes[name] ?? row[i] ?? null)));
     };
     const rates = [
       // M1: 1000 three times and 1200, plus 300 twice under another billing class.
