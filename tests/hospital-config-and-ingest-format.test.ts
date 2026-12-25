@@ -175,9 +175,9 @@ describe("sniffFormat", () => {
   });
 });
 
-describe(".circleci/config.yml", () => {
-  it("runs the offline lint/typecheck/test/build gate on every push", () => {
-    const yml = readFileSync(join(repoRoot, ".circleci", "config.yml"), "utf8");
+describe(".github/workflows/ci.yml", () => {
+  it("runs the offline lint/typecheck/test/build gate on every PR and every develop or main push", () => {
+    const yml = readFileSync(join(repoRoot, ".github", "workflows", "ci.yml"), "utf8");
     for (const needle of [
       "--frozen-lockfile",
       "pnpm lint",
@@ -191,9 +191,9 @@ describe(".circleci/config.yml", () => {
     ]) {
       expect(yml).toContain(needle);
     }
-    // A filter could stop develop, main or PR branches from running.
-    const workflows = yml.slice(yml.indexOf("\nworkflows:"));
-    expect(workflows).not.toMatch(/^\s*(filters|when|unless):/m);
+    // A narrower trigger or a job condition could stop develop, main or PR branches from running.
+    expect(yml).toContain("\n  pull_request:\n  push:\n    branches: [develop, main]\n\n");
+    expect(yml).not.toMatch(/^ {4}if:/m);
     // The gate gets `pnpm build` from test:browser.
     const { scripts } = JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8"));
     expect(scripts["test:browser"]).toContain("pnpm build");
