@@ -1,0 +1,74 @@
+version: 2.1
+
+# There is no branch filter, so the default "all pushes" trigger covers develop, main and every PR
+# branch. It works for both GitHub OAuth and GitHub App projects.
+
+commands:
+  install:
+    steps:
+      - checkout
+      - restore_cache:
+          key: &pnpm pnpm-v1-{{ arch }}-{{ checksum "pnpm-lock.yaml" }}
+      # The image's pnpm switches to the version in package.json "packageManager".
+      - run: pnpm install --frozen-lockfile
+      - save_cache:
+          key: *pnpm
+          paths:
+            - ~/.local/share/pnpm
+
+jobs:
+  # `browser` runs `pnpm build`, so this job doesn't repeat it.
+  verify:
+    docker:
+      - image: cimg/node:22.24.0
+    resource_class: large
+    steps:
+      - install
+      - run: pnpm lint
+      - run: pnpm typecheck
+      # Set the worker count because a container can see all of its host's CPUs.
+      - run: pnpm test --maxWorkers=4
+
+  browser:
+    docker:
+      - image: cimg/node:22.24.0
+    resource_class: large
+    steps:
+      - install
+      - run: pnpm exec playwright install --with-deps --only-shell chromium
+      # Type-checks e2e, runs `pnpm build`, then runs Playwright.
+      - run: pnpm test:browser --workers=4
+      - store_artifacts:
+          path: playwright-report
+      - store_artifacts:
+          path: test-results
+
+  # Vercel runs the app on Node 26.
+  vercel:
+    docker:
+      - image: cimg/node:26.15.1
+    resource_class: medium
+    steps:
+      - install
+      - run: pnpm exec vite build
+      - run: pnpm vercel-build
+      - run: node scripts/vercel-smoke.mjs
+
+  container:
+    machine:
+      image: ubuntu-2404:2026.11.1
+    resource_class: medium
+    steps:
+      - checkout
+      - run: docker build --tag faircare:ci .
+      - run: sh scripts/container-smoke.sh faircare:ci
+      - run: docker build --target refresh --tag faircare:ci-refresh .
+      - run: sh scripts/container-smoke.sh --refresh faircare:ci-refresh
+
+workflows:
+  ci:
+    jobs:
+      - verify
+      - browser
+      - vercel
+      - container

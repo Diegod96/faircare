@@ -32,4 +32,4 @@ Additional cases delay comparison responses and check that the previous results 
 
 The policy tests simulate HTTP 503 from comparison, source or brief requests. Each test starts with a visible verified excerpt, checks that cached policy information disappears and uses Retry to reload the result. A successful source request made after a policy host is revoked also invalidates the comparison and self-pay brief. The suite waits for the new brief and checks that the revoked link stays hidden.
 
-The separate Browser regressions workflow uploads screenshots, traces, and the HTML report on failure. Locally, open a saved trace with `pnpm exec playwright show-trace <path-to-trace.zip>`. Browser artifacts are gitignored. `pnpm test` runs the separate Vitest suite with its existing offline guard.
+On failure, the separate Browser regressions workflow and the CircleCI `browser` job upload screenshots, traces, and the HTML report. Locally, open a saved trace with `pnpm exec playwright show-trace <path-to-trace.zip>`. Browser artifacts are gitignored. `pnpm test` runs the separate Vitest suite with its existing offline guard.
