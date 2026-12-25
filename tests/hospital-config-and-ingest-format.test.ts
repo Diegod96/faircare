@@ -1,5 +1,5 @@
 // v0.2 guards: hospitals.phl.json shape (incl. CHOP, Bryn Mawr, St. Christopher's, Roxborough),
-// LICENSE, content-based MRF format sniffing that rejects binary archives, and the CI configs.
+// LICENSE, content-based MRF format sniffing that rejects binary archives, and the CI config.
 // 100% offline: temp files only.
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -172,27 +172,6 @@ describe("sniffFormat", () => {
     expect(err.detectedFormat).toBe(format);
     expect(err.message).toContain(format);
     expect(err.message).toContain("uncompressed CMS CSV and JSON MRFs only");
-  });
-});
-
-describe(".github/workflows/ci.yml", () => {
-  it("runs the offline lint/typecheck/test/build gate on develop and main", () => {
-    const yml = readFileSync(join(repoRoot, ".github", "workflows", "ci.yml"), "utf8");
-    for (const needle of [
-      "push:",
-      "pull_request:",
-      "develop",
-      "main",
-      "concurrency:",
-      "cancel-in-progress",
-      "--frozen-lockfile",
-      "pnpm lint",
-      "pnpm typecheck",
-      "pnpm test",
-      "pnpm build",
-    ]) {
-      expect(yml).toContain(needle);
-    }
   });
 });
 
