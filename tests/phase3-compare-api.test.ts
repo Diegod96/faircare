@@ -903,6 +903,25 @@ describe("buildBriefClaims", () => {
     expect(claims.find((c) => c.id === "claim:quality_indistinguishable")?.text).toContain(
       "same Synthetic star rating",
     );
+    expect(claims.find((c) => c.id === "claim:hospital:990201")?.text).toContain(
+      "another hospital has a lower price for the same rating or a better rating at no higher price",
+    );
+  });
+
+  it("explains a better rating at the same price only when intervals separate", () => {
+    const summary = (lower: number) =>
+      buildBriefClaims(
+        comparisonOf(
+          [
+            hr("990101", "MA", 1000, qm("990101", 0.8, [0.7, 0.9])),
+            hr("990201", "MB", 1000, qm("990201", 1.2, [lower, 1.3])),
+          ],
+          [],
+        ),
+        Q,
+      ).find((c) => c.id === "claim:hospital:990201")?.text;
+    expect(summary(1.1)).toContain("a better rating at no higher price");
+    expect(summary(0.9)).not.toContain("another hospital");
   });
 });
 
