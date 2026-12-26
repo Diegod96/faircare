@@ -227,11 +227,36 @@ describe("choices a link may contain", () => {
   const accepted = (p: CompareParams, from = catalog) => {
     const decoded = decodeComparison(encodeComparison({ snapshot_id: "synthetic", params: p }));
     if (!decoded || decoded === "invalid") return false;
-    const [actual, expected] = [decoded.params, p].map((x) => ({ ...x, relaxed_dimensions: [] }));
+    const [actual, expected] = [decoded.params, p].map((x) => ({
+      ...x,
+      relaxed_dimensions: [...x.relaxed_dimensions].sort(),
+    }));
     // Vitest matchers are slow over thousands of states, so they only run to explain a mismatch.
     if (!isDeepStrictEqual(actual, expected)) expect(actual).toEqual(expected);
     return isOffered(decoded.params, find(p, from), from);
   };
+
+  it("round-trips class and measure changes with multiple relaxed fields", () => {
+    const initial = deriveInitialParams({
+      ...catalog,
+      procedures: catalog.procedures.slice(1),
+    }) as CompareParams;
+    for (const change of [
+      { billing_class: "professional" as const },
+      { measure_id: "OTHER", reporting_period: "2023" },
+    ]) {
+      const next = syncParamsForDrugBilling(
+        {
+          ...initial,
+          ...change,
+          tier: "relaxed",
+          relaxed_dimensions: ["code_set_signature", "methodology"],
+        },
+        find(initial),
+      );
+      expect(isReadyToCompare(next) && accepted(next)).toBe(true);
+    }
+  });
 
   it("accepts every state the filters can reach, before and after a refresh", {
     timeout: 30_000,

@@ -6,7 +6,11 @@ import { createApp } from "../src/server/app.js";
 import { createDb } from "../src/server/db.js";
 import { loadManifest } from "../src/server/manifest.js";
 import type { CatalogResult } from "../src/shared/schemas.js";
-import { buildWorkedFixture, TABLES } from "../tests/fixtures/worked-comparison/build-fixture.js";
+import {
+  buildWorkedFixture,
+  CPT_00100_QUERY,
+  TABLES,
+} from "../tests/fixtures/worked-comparison/build-fixture.js";
 import { expect, isolatedTest } from "./fixtures/faircare";
 
 const ndc = "00002-0800-01";
@@ -73,27 +77,48 @@ for (const outcome of [
   "pair removed",
   "newly ambiguous",
   "retained",
+  "saved after measure change",
 ] as const) {
   apiTest(
     `revalidates the selection after snapshot refresh (${outcome})`,
     async ({ page, baseURL, buildSnapshot }) => {
       const first = "synthetic-comparison-original";
       const next = "synthetic-comparison-refreshed";
+      const saved = outcome === "saved after measure change";
+      const measures = TABLES.quality_measures;
+      const extraMeasure = saved
+        ? {
+            quality_measures: {
+              ...measures,
+              rows: [
+                ...measures.rows,
+                ...measures.rows.map((row) =>
+                  row.map((value, index) =>
+                    index === 1 ? "OTHER" : index === 2 ? "Other synthetic measure" : value,
+                  ),
+                ),
+              ],
+            },
+          }
+        : {};
       let app = await buildSnapshot(first, {
         tableOverrides: {
+          ...extraMeasure,
           rates: {
             ...TABLES.rates,
-            rows: fixtureRates.filter((r) => outcome === "retained" || r[1] !== "I9"),
+            rows: fixtureRates.filter((r) => saved || outcome === "retained" || r[1] !== "I9"),
           },
         },
       });
       const updated = await buildSnapshot(next, {
         tableOverrides: {
+          ...extraMeasure,
           rates: {
             ...TABLES.rates,
             rows: fixtureRates.filter(
               (r) =>
                 !ndcRate(r) ||
+                saved ||
                 outcome === "newly ambiguous" ||
                 outcome === "retained" ||
                 (outcome === "pair removed" && r[1] === "I9"),
@@ -137,14 +162,29 @@ for (const outcome of [
       await expect(summary(page)).toContainText("Median $1,100.00");
       await procedure(page).selectOption(`NDC|${ndc}`);
       if (outcome === "retained") await billing(page).selectOption({ label: "1 ML" });
-      await expect(billing(page).locator("option:checked")).toHaveText("1 ML");
-      const summitRow = rated(page).getByRole("radio", { name: new RegExp(summit) });
-      await summitRow.click();
-      await expect(summitRow).toBeChecked();
-      await expect(rated(page).getByText("$50.00", { exact: true })).toBeVisible();
+      if (saved) {
+        await billing(page).selectOption({ label: "10 ML" });
+        await page.getByRole("button", { name: "Save", exact: true }).click();
+        await page.getByText("Saved comparisons (1)", { exact: true }).click();
+        await billing(page).selectOption({ label: "1 ML" });
+        await page.getByRole("list", { name: "Saved comparisons" }).getByRole("link").click();
+        await expect(billing(page).locator("option:checked")).toHaveText("10 ML");
+        await page.getByText("Billing and quality filters").click();
+        const measure = page.getByRole("combobox", { name: "CMS quality measure" });
+        await measure.selectOption(`OTHER|${CPT_00100_QUERY.reporting_period}`);
+        await expect(measure).toHaveValue(/^OTHER\|/);
+      }
+      const hospital = saved ? harbor : summit;
+      await expect(billing(page).locator("option:checked")).toHaveText(saved ? "10 ML" : "1 ML");
+      const row = rated(page).getByRole("radio", { name: new RegExp(hospital) });
+      await row.click();
+      await expect(row).toBeChecked();
+      await expect(
+        rated(page).getByText(saved ? "$45.00" : "$50.00", { exact: true }),
+      ).toBeVisible();
       app = updated;
       const beforeRefresh = comparisons.length;
-      await refreshFromExpiredSource(page, summit);
+      await refreshFromExpiredSource(page, hospital);
 
       if (outcome === "procedure removed") {
         await expect(procedure(page)).toHaveValue("CPT|00100");
@@ -179,6 +219,7 @@ for (const outcome of [
         ).toBeVisible();
         expect(comparisons.at(-1)?.get("drug_unit")).toBe(retained ? "1" : "10");
       }
+      if (saved) expect(comparisons.at(-1)?.get("measure_id")).toBe("OTHER");
       expect(comparisons.slice(beforeRefresh).map((q) => q.get("snapshot_id"))).toEqual([next]);
     },
   );

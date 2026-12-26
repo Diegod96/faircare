@@ -1,5 +1,5 @@
 import type { AmountBasis } from "./ingest-schemas.js";
-import { COMPARABILITY_POLICY_V1 as POLICY } from "./policy.js";
+import { billingScopeNote, COMPARABILITY_POLICY_V1 as POLICY, unrankedPrices } from "./policy.js";
 import type {
   ApprovedScriptPrompt,
   BriefClaim,
@@ -45,10 +45,18 @@ const qualityRank = (q: QualityMeasure) =>
   q.direction === "lower_is_better" ? (q.score_numeric as number) : -(q.score_numeric as number);
 
 function describeScore(q: QualityMeasure): string {
-  const score = q.score_raw ?? String(q.score_numeric);
+  const suffix = {
+    stars_1_to_5: " of 5 stars",
+    percent: "%",
+    ratio: " (ratio)",
+    rate_per_1000: " per 1,000",
+    linear_mean_0_100: " of 100",
+  }[q.score_unit];
+  const raw = q.score_raw?.trim();
+  const score = `${raw && Number(raw) === q.score_numeric ? raw : q.score_numeric}${suffix}`;
   const ci =
     q.lower_estimate !== null && q.higher_estimate !== null
-      ? ` (interval ${q.lower_estimate}–${q.higher_estimate})`
+      ? ` (interval ${q.lower_estimate}${suffix}–${q.higher_estimate}${suffix})`
       : "";
   return `${score}${ci}, ${q.direction === "lower_is_better" ? "lower" : "higher"} is better`;
 }
@@ -67,6 +75,7 @@ export function buildBriefClaims(
   mrfUpdatedByMrfId: ReadonlyMap<string, string | null> = new Map(),
 ): BriefClaim[] {
   const n = comparison.price_cohort_n;
+  const unranked = unrankedPrices(comparison);
   const basis = BASIS_LABEL[query.amount_basis];
   const code = `${query.code_type} ${query.billing_code}`;
   type ClaimInput = Omit<BriefClaim, "source" | "ccn" | "mrf_id" | "requires"> &
@@ -100,18 +109,28 @@ export function buildBriefClaims(
       pinned(
         ID.facilityScope,
         "caveat",
-        `Prices are hospital-published ${basis}s for ${code} (${query.billing_class} billing class). ` +
-          "Separate professional bills, such as radiologist reading, anesthesiologist, pathologist, " +
-          "or surgeon fees, may be charged on top and are not included.",
+        `Prices are hospital-published ${basis}s for ${code}. ` +
+          billingScopeNote(
+            query.billing_class,
+            comparison.relaxed_dimensions.includes("billing_class"),
+          ),
       ),
     );
   }
-  if (n >= 2 && n < 3) {
+  if (unranked) {
+    caveats.push(
+      pinned(
+        "claim:caveat:drug_units",
+        "caveat",
+        "Drug quantities or unit types differ or are missing. No unit conversion was made. File ranges may cover different units and cannot be ranked.",
+      ),
+    );
+  } else if (n === 2) {
     caveats.push(
       pinned(
         ID.smallCohort,
         "caveat",
-        `Only ${n} comparable price files matched this policy, too few for percentile ranks or ` +
+        `Only ${n} comparable price files matched this policy, too few for ` +
           "spreads to describe the wider market.",
       ),
     );
@@ -138,7 +157,10 @@ export function buildBriefClaims(
   const caveatIds = caveats.map((c) => c.id);
 
   const all = [...comparison.hospitals, ...comparison.unrated_hospitals].sort(
-    (a, b) => a.mrf_median_usd - b.mrf_median_usd || a.ccn.localeCompare(b.ccn),
+    (a, b) =>
+      (unranked
+        ? a.hospital_name.localeCompare(b.hospital_name) || a.mrf_id.localeCompare(b.mrf_id)
+        : a.mrf_median_usd - b.mrf_median_usd) || a.ccn.localeCompare(b.ccn),
   );
   if (n === 0 || all.length === 0) {
     return [
@@ -162,7 +184,7 @@ export function buildBriefClaims(
   const notices: BriefClaim[] = [];
   const facts: BriefClaim[] = [];
 
-  if (n === 1) {
+  if (n === 1 && !unranked) {
     notices.push(
       pinned(
         ID.singlePriceSource,
@@ -171,7 +193,7 @@ export function buildBriefClaims(
           "comparison or percentile rank.",
       ),
     );
-  } else {
+  } else if (!unranked) {
     facts.push(
       claim({
         id: ID.priceLow,
@@ -199,7 +221,8 @@ export function buildBriefClaims(
     );
 
     const rated = comparison.hospitals.filter((h) => h.quality?.score_numeric != null);
-    const period = `${label}, ${query.reporting_period}`;
+    const scope = rated[0]?.quality?.scope;
+    const period = `${label}, ${query.reporting_period} (CMS${scope ? `, ${scope.replace("_", "-")}` : ""})`;
     if (comparison.rated_ccn_count >= 2 && comparison.quality_distinguishable) {
       const byQuality = [...rated].sort(
         (a, b) =>
@@ -219,14 +242,12 @@ export function buildBriefClaims(
       );
       const leaderQuality = (leaders[0] as HospitalResult).quality as QualityMeasure;
       const counterpartQuality = (counterparts[0] as HospitalResult).quality as QualityMeasure;
-      const scope =
-        leaderQuality.scope === "hospital_wide" ? " This is a hospital-wide measure." : "";
       if (bestRank === worstRank) {
         facts.push(
           claim({
             id: ID.qualityIndistinguishable,
             kind: "quality_indistinguishable",
-            text: `All ${comparison.rated_ccn_count} rated hospitals have the same ${period} score (${describeScore(leaderQuality)}): ${joinNames(leaders)}.${scope}`,
+            text: `All ${comparison.rated_ccn_count} rated hospitals have the same ${period} score (${describeScore(leaderQuality)}): ${joinNames(leaders)}.`,
             ccn: single(leaders.map((h) => h.ccn)),
             mrf_id: single(leaders.map((h) => h.mrf_id)),
             required_comparison_fact: true,
@@ -239,7 +260,7 @@ export function buildBriefClaims(
           claim({
             id: ID.qualityLeader,
             kind: "quality_leader",
-            text: `Best ${period} score among ${comparison.rated_ccn_count} rated hospitals: ${joinNames(leaders)} (${describeScore(leaderQuality)}).${scope}`,
+            text: `Best ${period} score among ${comparison.rated_ccn_count} rated hospitals: ${joinNames(leaders)} (${describeScore(leaderQuality)}).`,
             ccn: single(leaders.map((h) => h.ccn)),
             mrf_id: single(leaders.map((h) => h.mrf_id)),
             required_comparison_fact: true,
@@ -249,7 +270,7 @@ export function buildBriefClaims(
           claim({
             id: ID.qualityCounterpart,
             kind: "quality_leader",
-            text: `Weakest ${period} score among ${comparison.rated_ccn_count} rated hospitals: ${joinNames(counterparts)} (${describeScore(counterpartQuality)}).${scope}`,
+            text: `Weakest ${period} score among ${comparison.rated_ccn_count} rated hospitals: ${joinNames(counterparts)} (${describeScore(counterpartQuality)}).`,
             ccn: single(counterparts.map((h) => h.ccn)),
             mrf_id: single(counterparts.map((h) => h.mrf_id)),
             required_comparison_fact: true,
@@ -291,19 +312,21 @@ export function buildBriefClaims(
 
   const seen = new Set<string>();
   const hospitalClaims = all.flatMap((h) => {
-    // One summary per CCN; a CCN linked to two MRFs keeps its lowest-priced row.
+    // One summary per CCN. For incompatible units use stable file order, never price.
     if (seen.has(h.ccn)) return [];
     seen.add(h.ccn);
     const siblings = h.shared_mrf_sibling
       ? all.filter((o) => o.mrf_id === h.mrf_id && o.ccn !== h.ccn)
       : [];
     const counterpartId =
-      n < 2 ? [] : [h.mrf_median_usd === first.mrf_median_usd ? ID.priceHigh : ID.priceLow];
+      n < 2 || unranked
+        ? []
+        : [h.mrf_median_usd === first.mrf_median_usd ? ID.priceHigh : ID.priceLow];
     return [
       claim({
         id: ID.hospital(h.ccn),
         kind: "hospital_summary",
-        text: describeHospital(h, basis, label, siblings),
+        text: describeHospital(h, basis, label, siblings, query.reporting_period, unranked),
         ccn: h.ccn,
         mrf_id: h.mrf_id,
         required_comparison_fact: false,
@@ -323,23 +346,27 @@ function describeHospital(
   basis: string,
   measureLabel: string,
   siblings: readonly HospitalResult[],
+  period: string,
+  unranked: boolean,
 ): string {
   const parts = [
-    `${h.hospital_name}: median ${basis} ${usd(h.mrf_median_usd)} ` +
+    (unranked
+      ? `${h.hospital_name}: published ${basis} amounts across unconfirmed units `
+      : `${h.hospital_name}: median ${basis} ${usd(h.mrf_median_usd)} `) +
       `(range ${usd(h.mrf_min_usd)}–${usd(h.mrf_max_usd)} across ${h.eligible_row_count} eligible rate${h.eligible_row_count === 1 ? "" : "s"})`,
   ];
-  if (h.price_percentile_rank !== null) {
+  if (!unranked && h.price_percentile_rank !== null) {
     parts.push(
       `price percentile rank ${Math.round(h.price_percentile_rank * 100)}% (0% is lowest)`,
     );
   }
   parts.push(
     h.quality && h.quality.score_numeric != null
-      ? `${measureLabel} ${describeScore(h.quality)}`
-      : `no ${measureLabel} rating for this hospital`,
+      ? `CMS ${measureLabel}, ${period} (${h.quality.scope === "hospital_wide" ? "hospital-wide" : "procedure-specific"}): ${describeScore(h.quality)}`
+      : `no ${measureLabel} rating for this hospital in CMS data for ${period}`,
   );
-  if (h.pareto_nondominated === true) parts.push("on the price–quality frontier");
-  if (h.pareto_nondominated === false) {
+  if (!unranked && h.pareto_nondominated === true) parts.push("on the price–quality frontier");
+  if (!unranked && h.pareto_nondominated === false) {
     parts.push(
       "another hospital has a lower price for the same rating or a better rating at no higher price",
     );
@@ -412,7 +439,7 @@ export function buildApprovedScriptPrompts(
         "professional_bills",
         "Separate professional bills",
         "Will the radiologist, anesthesiologist, pathologist, or surgeon bill separately, and are they in-network too?",
-        "Professional fees are often billed separately from the facility rate shown here.",
+        "The published amount may not cover every facility or professional fee.",
       ),
       prompt(
         "prior_authorization",

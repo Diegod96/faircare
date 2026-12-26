@@ -39,7 +39,7 @@ export function ProvenancePanel({
   if (q.isPending) {
     return (
       <p role="status" className="text-sm text-slate-500 dark:text-slate-400">
-        Loading source details…
+        {q.isPaused ? "Source details paused until you’re back online." : "Loading source details…"}
       </p>
     );
   }

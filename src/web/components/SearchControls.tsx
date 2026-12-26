@@ -8,7 +8,7 @@ import {
   useState,
 } from "react";
 import type { AmountBasis, BillingClass, Setting } from "../../shared/ingest-schemas.js";
-import { COMPARABILITY_POLICY_V1 } from "../../shared/policy.js";
+import { AMOUNT_BASES, COMPARABILITY_POLICY_V1 } from "../../shared/policy.js";
 import type {
   AiStatus,
   CatalogResult,
@@ -29,6 +29,7 @@ import {
   formatRelaxableField,
   formatReportingPeriod,
   formatSetting,
+  hasSupportedBasis,
   isReadyToCompare,
   type Procedure,
   type SearchParams,
@@ -79,7 +80,7 @@ function WrappingSelect({ label, ...props }: ComponentProps<"select"> & { label:
 type ApplyInterpreted = (proc: Procedure | undefined, params: SearchParams) => void;
 
 const MODE_NOTE: Record<QueryInterpretResponse["mode"], string> = {
-  ai: "Suggested by the AI helper from your words. Prices and ratings still come only from the price files.",
+  ai: "Suggested by the AI helper from your words. Hospitals publish prices. CMS supplies quality ratings.",
   fallback_local: "",
   disabled_local: "Matched by searching your words directly (AI assistance is off).",
 };
@@ -101,17 +102,18 @@ export function InterpretConfirmationPanel(props: {
   const settingOk = setting !== null && (proc?.available_settings ?? []).includes(setting);
   const hasSuggestion =
     candidate !== undefined || payer !== null || amount_basis !== null || settingOk;
-  const apply = () => {
-    let next = candidate ? syncParamsForProcedure(props.params, candidate, catalog) : props.params;
-    if (payer) next = syncParamsForPayer(next, payer, proc);
+  const next = (() => {
+    if (proc && !hasSupportedBasis(proc)) return null;
+    let filters = candidate
+      ? syncParamsForProcedure(props.params, candidate, catalog)
+      : props.params;
+    if (payer) filters = syncParamsForPayer(filters, payer, proc);
     else if (amount_basis)
-      next = syncParamsForAmountBasis(next, amount_basis, proc, catalog.payers);
-    if (settingOk && setting !== next.setting) {
-      next = syncParamsForDrugBilling({ ...next, setting }, proc);
-    }
-    props.onApply(candidate, next);
-  };
-  const keep = "Keep your current choice";
+      filters = syncParamsForAmountBasis(filters, amount_basis, proc, catalog.payers);
+    return settingOk && setting !== filters.setting
+      ? syncParamsForDrugBilling({ ...filters, setting }, proc)
+      : filters;
+  })();
   return (
     <section
       aria-label="Suggested filters"
@@ -147,26 +149,35 @@ export function InterpretConfirmationPanel(props: {
             </Field>
           )}
         </dd>
-        <dt className="font-medium">Insurance</dt>
-        <dd>
-          {payer
-            ? formatPayer(payer.payer_canonical, payer.line_of_business)
-            : amount_basis
-              ? formatAmountBasis(amount_basis)
-              : keep}
-        </dd>
-        <dt className="font-medium">Care setting</dt>
-        <dd>
-          {setting === null
-            ? keep
-            : settingOk
-              ? formatSetting(setting)
-              : `${formatSetting(setting)} isn't listed for this procedure, so we'll keep your current choice`}
-        </dd>
+        {next && (
+          <>
+            <dt className="font-medium">Insurance</dt>
+            <dd>{formatPayer(next.payer_canonical, next.line_of_business)}</dd>
+            <dt className="font-medium">Price type</dt>
+            <dd>{formatAmountBasis(next.amount_basis)}</dd>
+            <dt className="font-medium">Care setting</dt>
+            <dd aria-live="polite">
+              {formatSetting(next.setting)}
+              {setting &&
+                !settingOk &&
+                ` (${formatSetting(setting)} isn't listed for this procedure.)`}
+            </dd>
+          </>
+        )}
       </dl>
+      {!next && (
+        <p role="status">
+          No supported price type is available for this procedure. Choose another match or dismiss
+          these suggestions.
+        </p>
+      )}
       <div className="flex flex-wrap gap-2">
-        {hasSuggestion && (
-          <button type="button" className="btn-primary" onClick={apply}>
+        {hasSuggestion && next && (
+          <button
+            type="button"
+            className="btn-primary"
+            onClick={() => props.onApply(candidate, next)}
+          >
             Apply these filters
           </button>
         )}
@@ -189,6 +200,7 @@ const measureOption = (m: CatalogResult["measures"][number]) =>
 
 function PlainLanguageHelper(props: {
   ai: AiStatus | null | undefined;
+  retryHealth?: () => void;
   snapshotId: string | undefined;
   catalog: CatalogResult;
   params: SearchParams;
@@ -196,13 +208,14 @@ function PlainLanguageHelper(props: {
   onApply: ApplyInterpreted;
   onRefreshSnapshot?: () => void;
 }) {
+  const suggestRef = useRef<HTMLButtonElement>(null);
   const [text, setText] = useState("");
   const interpret = useMutation({
     mutationFn: (query: string) => interpretQueryApi({ query, snapshot_id: props.snapshotId }),
   });
   const submit = (e: FormEvent) => {
     e.preventDefault();
-    if (text.trim()) interpret.mutate(text.trim());
+    if (props.ai && !interpret.isPending && text.trim()) interpret.mutate(text.trim());
   };
   const errorMessage = interpret.isError ? friendlyError(interpret.error) : null;
   const stale = errorMessage === SNAPSHOT_UPDATED_MESSAGE;
@@ -217,25 +230,38 @@ function PlainLanguageHelper(props: {
               maxLength={300}
               value={text}
               placeholder="e.g. knee MRI, paying cash"
-              onChange={(e) => setText(e.target.value)}
+              onChange={(e) => {
+                interpret.reset();
+                setText(e.target.value);
+              }}
               className="input"
             />
           )}
         </Field>
         <button
           type="submit"
+          ref={suggestRef}
           className="btn-secondary self-end py-2"
           disabled={!props.ai || interpret.isPending || !text.trim()}
         >
           Suggest filters
         </button>
       </form>
-      {!props.ai?.enabled && (
-        <p role="note" className="text-xs text-slate-600 dark:text-slate-300">
-          {!props.ai
-            ? "Checking whether AI assistance is on…"
-            : "AI assistance is off. Your words are only matched against FairCare's price data."}
+      {props.retryHealth ? (
+        <p role="alert" className="text-sm">
+          Search helper unavailable.{" "}
+          <button type="button" className="link" onClick={props.retryHealth}>
+            Retry helper
+          </button>
         </p>
+      ) : (
+        !props.ai?.enabled && (
+          <p role="note" className="text-xs text-slate-600 dark:text-slate-300">
+            {!props.ai
+              ? "Checking whether AI assistance is on…"
+              : "AI assistance is off. Your words are only matched against FairCare's price data."}
+          </p>
+        )
       )}
       {interpret.isPending && (
         <p role="status" className="text-xs">
@@ -251,9 +277,7 @@ function PlainLanguageHelper(props: {
           <button
             type="button"
             className="btn-secondary"
-            onClick={() =>
-              stale ? props.onRefreshSnapshot?.() : interpret.mutate(interpret.variables ?? text)
-            }
+            onClick={() => (stale ? props.onRefreshSnapshot?.() : interpret.mutate(text.trim()))}
           >
             {stale ? "Refresh" : "Retry"}
           </button>
@@ -268,9 +292,13 @@ function PlainLanguageHelper(props: {
           selectedProc={props.selectedProc}
           onApply={(proc, next) => {
             props.onApply(proc, next);
+            suggestRef.current?.focus();
             interpret.reset();
           }}
-          onDismiss={() => interpret.reset()}
+          onDismiss={() => {
+            interpret.reset();
+            suggestRef.current?.focus();
+          }}
         />
       )}
     </div>
@@ -295,6 +323,9 @@ export function SearchControls(props: {
   /** Enables the plain-language helper; called only after the patient clicks Apply. */
   onApplyInterpreted?: ApplyInterpreted;
   ai?: AiStatus | null;
+  retryHealth?: () => void;
+  helperVersion?: number;
+  searchInputRef?: React.RefObject<HTMLInputElement | null>;
   onRefreshSnapshot?: () => void;
 }) {
   const { params: p, onChange, selectedProc: proc, catalog } = props;
@@ -346,7 +377,12 @@ export function SearchControls(props: {
     return props.procedures.length > 3 ? `${message} See more in the Procedure menu.` : message;
   }
 
-  const searchRef = useRef<HTMLInputElement>(null);
+  const localSearchRef = useRef<HTMLInputElement>(null);
+  const searchRef = props.searchInputRef ?? localSearchRef;
+  const validBasis = AMOUNT_BASES.includes(p.amount_basis);
+  const bases = withCurrent(proc?.available_amount_bases ?? [], p.amount_basis).filter(
+    (basis): basis is AmountBasis => AMOUNT_BASES.some((value) => value === basis),
+  );
   const procedureRef = useRef<HTMLSelectElement>(null);
   const filtered = !!props.search.trim() || props.cms70Only;
   const measure = catalog.measures.find(
@@ -407,6 +443,7 @@ export function SearchControls(props: {
                   <button
                     key={procKey(match)}
                     type="button"
+                    disabled={!hasSupportedBasis(match)}
                     aria-pressed={match === selectedMatch}
                     className="block w-full rounded-md border border-transparent bg-teal-50 px-3 py-2 text-left font-medium text-teal-900 hover:underline aria-pressed:border-current dark:bg-teal-950 dark:text-teal-100"
                     onClick={() => {
@@ -416,6 +453,7 @@ export function SearchControls(props: {
                   >
                     {match === selectedMatch && <span aria-hidden="true">✓ </span>}
                     {procLabel(match)}
+                    {!hasSupportedBasis(match) && " · Price unavailable"}
                   </button>
                 ))}
             </div>
@@ -435,8 +473,9 @@ export function SearchControls(props: {
               >
                 {procs.length === 0 && <option value="">No procedures available</option>}
                 {procs.map((x) => (
-                  <option key={procKey(x)} value={procKey(x)}>
+                  <option key={procKey(x)} value={procKey(x)} disabled={!hasSupportedBasis(x)}>
                     {procedureOption(x)}
+                    {!hasSupportedBasis(x) && " · Price unavailable"}
                   </option>
                 ))}
               </WrappingSelect>
@@ -475,7 +514,9 @@ export function SearchControls(props: {
               <summary className="filter-toggle">Plain-language search helper</summary>
               <div className="pt-2">
                 <PlainLanguageHelper
+                  key={props.helperVersion}
                   ai={props.ai}
+                  retryHealth={props.retryHealth}
                   snapshotId={catalog.snapshot_id}
                   catalog={catalog}
                   params={p}
@@ -516,27 +557,36 @@ export function SearchControls(props: {
           <div className="grid gap-3 sm:grid-cols-2">
             <Field label="Price type">
               {(id) => (
-                <select
-                  id={id}
-                  className="input"
-                  value={p.amount_basis}
-                  onChange={(e) =>
-                    onChange(
-                      syncParamsForAmountBasis(
-                        p,
-                        e.target.value as AmountBasis,
-                        proc,
-                        catalog.payers,
-                      ),
-                    )
-                  }
-                >
-                  {withCurrent(proc?.available_amount_bases ?? [], p.amount_basis).map((b) => (
-                    <option key={b} value={b}>
-                      {formatAmountBasis(b)}
-                    </option>
-                  ))}
-                </select>
+                <>
+                  <select
+                    id={id}
+                    className="input"
+                    aria-invalid={!validBasis || undefined}
+                    aria-describedby={!validBasis ? `${id}-help` : undefined}
+                    value={validBasis ? p.amount_basis : ""}
+                    onChange={(e) => {
+                      const basis = bases.find((value) => value === e.target.value);
+                      if (basis) onChange(syncParamsForAmountBasis(p, basis, proc, catalog.payers));
+                    }}
+                  >
+                    {!validBasis && (
+                      <option value="" disabled>
+                        Unavailable price type
+                      </option>
+                    )}
+                    {bases.map((b) => (
+                      <option key={b} value={b}>
+                        {formatAmountBasis(b)}
+                      </option>
+                    ))}
+                  </select>
+                  {!validBasis && (
+                    <p id={`${id}-help`} role="alert" className="text-sm">
+                      {formatAmountBasis(p.amount_basis)} is unavailable. Choose another price type
+                      or procedure.
+                    </p>
+                  )}
+                </>
               )}
             </Field>
             <Field label="Care setting">

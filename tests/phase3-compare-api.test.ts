@@ -752,18 +752,27 @@ function comparisonOf(
 ): ComparisonResult {
   computeParetoFrontier(rated);
   const all = [...rated, ...unrated];
+  const prices = [...new Map(all.map((h) => [h.mrf_id, h.mrf_median_usd])).values()].sort(
+    (a, b) => a - b,
+  );
+  const quantile = (p: number) => {
+    const position = (prices.length - 1) * p;
+    const low = prices[Math.floor(position)];
+    const high = prices[Math.ceil(position)];
+    return low === undefined || high === undefined ? null : low + (high - low) * (position % 1);
+  };
   return {
     snapshot_id: SNAP,
     is_synthetic_demo: false,
     policy_version: "v1",
     policy_tier: "strict",
     relaxed_dimensions: [],
-    price_cohort_n: new Set(all.map((h) => h.mrf_id)).size,
+    price_cohort_n: prices.length,
     rated_ccn_count: new Set(rated.map((h) => h.ccn)).size,
     rated_distinct_mrf_count: new Set(rated.map((h) => h.mrf_id)).size,
-    cohort_p25: null,
-    cohort_p50: null,
-    cohort_p75: null,
+    cohort_p25: quantile(0.25),
+    cohort_p50: quantile(0.5),
+    cohort_p75: quantile(0.75),
     quality_distinguishable: rated.every((h) => h.quality_note === null),
     hospitals: rated,
     unrated_hospitals: unrated,
@@ -788,6 +797,60 @@ const multi = () =>
   );
 
 describe("buildBriefClaims", () => {
+  it("uses the populated cohort's null median even without drug hints in the query", () => {
+    const claims = buildBriefClaims(
+      { ...multi(), cohort_p25: null, cohort_p50: null, cohort_p75: null },
+      Q,
+    );
+    expect(claims.some((c) => c.pinned && c.text.includes("No unit conversion"))).toBe(true);
+    expect(claims.some((c) => c.required_comparison_fact)).toBe(false);
+  });
+
+  it.each([
+    ["facility", "Professional fees may be billed separately"],
+    ["professional", "Facility fees may be billed separately"],
+    ["both", "facility and professional"],
+    ["unknown", "unspecified"],
+  ] as const)("discloses %s billing scope", (billing_class, expected) => {
+    const claims = buildBriefClaims(multi(), { ...Q, billing_class });
+    const scope = claims.find((c) => c.id === "claim:caveat:facility_scope");
+    expect(scope?.text).toContain(expected);
+    expect(scope?.pinned).toBe(true);
+    expect(scope?.text).not.toContain("are not included");
+  });
+
+  it("does not assume facility fees for mixed classes or call scripts", async () => {
+    const query: CompareQueryInput = {
+      ...Q,
+      tier: "relaxed",
+      relaxed_dimensions: ["billing_class"],
+    };
+    const r = await compare(query);
+    expect(
+      allHospitals(r).some((h) => h.relaxed_badges.some((b) => b.includes("professional"))),
+    ).toBe(true);
+    const scope = buildBriefClaims(r, query).find((c) => c.id === "claim:caveat:facility_scope");
+    expect(scope?.text).toContain("may vary");
+    expect(JSON.stringify(buildApprovedScriptPrompts(r, "insured"))).not.toContain(
+      "facility rate shown",
+    );
+  });
+
+  it.each([
+    ["percent", "4%"],
+    ["ratio", "4 (ratio)"],
+    ["stars_1_to_5", "4 of 5 stars"],
+    ["linear_mean_0_100", "4 of 100"],
+    ["rate_per_1000", "4 per 1,000"],
+  ] as const)("labels CMS %s values, intervals, scope and period", (score_unit, expected) => {
+    const q = { ...qm("990101", 4, [3, 5]), score_unit, score_raw: "4%" };
+    const claims = buildBriefClaims(comparisonOf([hr("990101", "MA", 1000, q)], []), Q);
+    const text = claims.find((c) => c.kind === "hospital_summary")?.text;
+    for (const part of ["CMS", PERIOD, "hospital-wide", expected, expected.replace("4", "5")])
+      expect(text).toContain(part);
+    expect(text).not.toContain("%%");
+  });
+
   it("zero results: only a pinned zero-results notice", () => {
     const claims = buildBriefClaims(comparisonOf([], [], { price_cohort_n: 0 }), Q);
     expect(ids(claims)).toEqual(["claim:notice:zero_results"]);
