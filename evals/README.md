@@ -16,7 +16,9 @@ Each sentence runs through the app's real `interpretQuery` code and a local hosp
 
 The hand-tuned terms were picked by trying wordings against the catalog, so they aren't what a person would type. They still miss some questions, and a model can beat them.
 
-The main score is **task success**: an accepted billing code is in the top 3, and the insurer, care setting and self-pay flag are right, with nothing made up.
+The main score is **task success**: an accepted billing code is in the top 3, and the insurer, care setting and self-pay flag are right. That is what the patient ends up with, so AI on and AI off can be compared.
+
+It can hide things a model made up along the way, such as a billing code nobody typed. Reports show those rates separately, and call out any above 2% at the top.
 
 ## Case files
 
@@ -72,6 +74,8 @@ pnpm eval:rescore tmp/evals/<run>.json
 
 It proves nothing about a changed prompt or model; those need a live run. It refuses if the case files have changed since the run.
 
+`--max-cost` stops new cases once the budget is spent. A call that times out reports no cost, so the runner counts a cautious estimate for it. Press Ctrl-C once to stop and save the answers so far; if the run dies, they are in `<result>.partial.jsonl`. `--out` never overwrites an existing file.
+
 Costs are estimates until the first live run. Results and a readable report go to `tmp/evals/`, which git ignores.
 
 ## Order of work
@@ -86,6 +90,8 @@ Costs are estimates until the first live run. Results and a readable report go t
 - One region and one snapshot. Labels are not clinically reviewed.
 - 60 cases can show whether AI beats no AI, but can't rank models that score close together.
 - The snapshot is too large for git, so others can check the saved results but not rerun them on the same data.
+- AI off is measured on full sentences. People using a plain search box may type keywords instead, so the gain may not reflect real use.
+- 8 of the 60 test questions share a procedure group with a `dev` question, so they aren't fully new.
 - A right service listed under a hospital's internal code counts as a miss.
 
 The runner is LangSmith's open source `evaluate()` with uploads turned off. It needs no LangSmith account and sends LangSmith nothing.

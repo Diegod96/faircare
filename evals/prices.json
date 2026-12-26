@@ -4,6 +4,7 @@
     "https://platform.claude.com/docs/en/about-claude/pricing",
     "https://developers.openai.com/api/docs/pricing"
   ],
+  "note": "OpenAI charges 1.25 times the input price for tokens it writes to its cache, which can happen on prompts of 1,024 tokens or more. These prices leave that out, so OpenAI input can cost up to 25% more than recorded.",
   "usd_per_million_tokens": {
     "anthropic:claude-haiku-5-5": { "input": 0.1, "output": 0.5 },
     "anthropic:claude-sonnet-5-5": { "input": 2, "output": 10 },

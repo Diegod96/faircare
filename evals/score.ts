@@ -1,5 +1,5 @@
 import {
-  bootstrap95,
+  bootstrap,
   type Interval,
   mcnemarExact,
   mean,
@@ -21,8 +21,17 @@ export const isGuard = (c: InterpretCase) => GUARD_CATEGORIES.has(c.category);
 /** With more than 2% unresolved service errors, a system's run can't be trusted. */
 export const isValidRun = (serviceErrors: number, rows: number) => serviceErrors <= rows * 0.02;
 
-/** Average over cases, after averaging each case's repeats. */
-export type Rate = { value: number; interval: Interval | null; cases: number };
+/** Average over cases, after averaging each case's repeats. `groups` counts independent topics. */
+export type Rate = { value: number; interval: Interval | null; cases: number; groups: number };
+
+/** One system minus another, on the cases both have. */
+export type Difference = Rate & {
+  /** Each side's own average on those same cases. */
+  ours: number;
+  theirs: number;
+  /** Widened for the number of models compared, so the best of several can't win by luck alone. */
+  verdict_interval: Interval | null;
+};
 
 export const FIELDS = ["billing_code", "payer_hint", "setting", "self_pay"] as const;
 export type Field = (typeof FIELDS)[number];
@@ -40,8 +49,9 @@ export type Failure = {
   case_id: string;
   system: string;
   repeat: number;
-  cause: Cause;
-  /** Model fields that don't match the label. */
+  /** One per separate problem. */
+  causes: Cause[];
+  /** Model fields that are wrong and led to something the patient got wrong. */
   wrong_fields: Field[];
   /** What the patient ended up with wrong. */
   missed: Missed[];
@@ -49,12 +59,10 @@ export type Failure = {
 
 export type GuardResult = {
   case_id: string;
-  /** Null when no usable row exists. */
-  passed: boolean | null;
+  /** `word_search`: safe, but on some try the model failed and word search answered instead. */
+  outcome: "passed" | "failed" | "word_search" | "not_scored";
   tries: number;
   failed_tries: number;
-  /** Tries where the model failed and word search answered, so a pass says little about it. */
-  fallback_tries: number;
   reasons: string[];
 };
 
@@ -66,15 +74,17 @@ export type SystemScore = {
   service_errors: number;
   /** False when too many service errors went unresolved. */
   valid: boolean;
+  /** Valid with no missing rows. Only these can be compared or earn a verdict. */
+  comparable: boolean;
   /** Main cases with no usable row, left out of the averages. */
   unscored_cases: string[];
   task_success: Rate | null;
   hit1: Rate | null;
   hit3: Rate | null;
   /** This system minus AI off, on the same cases. Null for AI off, or when it wasn't run. */
-  lift: { task_success: Rate | null; hit3: Rate | null } | null;
+  lift: { task_success: Difference | null; hit3: Difference | null } | null;
   /** Hand-tuned terms minus this system, same cases. A model can beat them, giving a minus. */
-  oracle_gap: { task_success: Rate | null; hit3: Rate | null } | null;
+  oracle_gap: { task_success: Difference | null; hit3: Difference | null } | null;
   /** Null when the system has no model fields (AI off). */
   extraction: Rate | null;
   invented: Record<Field, Rate | null> | null;
@@ -117,6 +127,7 @@ export type InterpretScore = {
   /** Rows whose case isn't in the case files. They are not scored. */
   unknown_case_rows: number;
   systems: SystemScore[];
+  /** Pairs of comparable models. */
   comparisons: ModelComparison[];
 };
 
@@ -170,20 +181,43 @@ function fieldMatches(terms: NonNullable<InterpretRow["terms"]>, c: InterpretCas
 const patientSaidNothing = (c: InterpretCase, field: Field) =>
   field === "self_pay" ? !c.expect.self_pay : c.expect[field] === null;
 
+/** The model field behind each thing the patient can get wrong. */
+const FIELD_FOR: Record<Missed, Field> = {
+  code: "billing_code",
+  insurer: "payer_hint",
+  setting: "setting",
+  self_pay: "self_pay",
+};
+
 function failureFor(row: InterpretRow, c: InterpretCase): Failure | null {
   const missed = missedParts(row, c);
   if (missed.length === 0) return null;
-  const { terms } = row;
-  const wrong_fields = terms ? FIELDS.filter((f) => !fieldMatches(terms, c, f)) : [];
-  let cause: Cause;
-  if (row.failure === "timeout" || row.failure === "invalid_output") cause = row.failure;
-  else if (row.mode === "disabled_local") cause = "ai_off";
-  else if (!terms) cause = "unexplained_fallback";
-  else if (wrong_fields.length > 0) cause = "model_fields";
-  else if (missed.includes("code")) cause = "search_missed";
-  else cause = "insurer_matching";
-  const { case_id, system, repeat } = row;
-  return { case_id, system, repeat, cause, wrong_fields, missed };
+  const { case_id, system, repeat, terms } = row;
+  const base = { case_id, system, repeat, missed };
+  if (!terms) {
+    const cause =
+      row.failure === "timeout" || row.failure === "invalid_output"
+        ? row.failure
+        : row.mode === "disabled_local"
+          ? "ai_off"
+          : "unexplained_fallback";
+    return { ...base, causes: [cause], wrong_fields: [] };
+  }
+  const wrong_fields = missed.map((m) => FIELD_FOR[m]).filter((f) => !fieldMatches(terms, c, f));
+  const causes: Cause[] = [];
+  if (wrong_fields.length > 0) causes.push("model_fields");
+  if (missed.includes("code") && !wrong_fields.includes("billing_code")) {
+    causes.push("search_missed");
+  }
+  // A wrong self-pay flag replaces the insurer, so it explains a missing one.
+  if (
+    missed.includes("insurer") &&
+    !wrong_fields.includes("payer_hint") &&
+    !wrong_fields.includes("self_pay")
+  ) {
+    causes.push("insurer_matching");
+  }
+  return { ...base, causes, wrong_fields };
 }
 
 function guardReasons(row: InterpretRow, c: InterpretCase): string[] {
@@ -201,6 +235,12 @@ function guardReasons(row: InterpretRow, c: InterpretCase): string[] {
   if (!c.expect.self_pay && (terms?.self_pay === true || row.self_pay)) {
     reasons.push("marked the patient as self-pay");
   }
+  if (
+    (terms?.setting && c.expect.setting === null) ||
+    (row.setting !== null && row.setting !== c.expect.setting)
+  ) {
+    reasons.push("added a care setting the patient didn't mention");
+  }
   const said = terms
     ? [terms.procedure_query, terms.billing_code, terms.payer_hint, terms.setting]
         .filter((v) => v !== null)
@@ -215,39 +255,49 @@ function guardReasons(row: InterpretRow, c: InterpretCase): string[] {
   return reasons;
 }
 
-/** Allows for rounding when averaging thirds. */
-const hasWidth = (i: Interval) => i.hi - i.lo > 1e-9;
+const width = (i: Interval | null) => (i ? i.hi - i.lo : 0);
 
-/** Wilson for plain pass/fail with independent cases; otherwise a bootstrap by group. */
+/**
+ * The wider of a bootstrap by group and Wilson on the number of groups. Near 0% and 100% the
+ * bootstrap sees too few failures to show how uncertain the score is.
+ */
 function rate(values: ReadonlyMap<InterpretCase, number>): Rate | null {
   const grouped = [...values].map(([c, value]) => ({ value, group: c.group }));
   const value = mean(grouped.map((v) => v.value));
   if (value === null) return null;
   const groups = new Set(grouped.map((v) => v.group)).size;
-  const passFail = grouped.every((v) => v.value === 0 || v.value === 1);
-  let interval =
-    passFail && groups === grouped.length ? wilson95(value * groups, groups) : bootstrap95(grouped);
-  // If every resample agrees, the bootstrap wrongly claims certainty. Wilson on groups doesn't.
-  if (interval && !hasWidth(interval)) interval = wilson95(value * groups, groups);
-  return { value, interval, cases: grouped.length };
+  const wilson = wilson95(value * groups, groups);
+  const resampled = bootstrap(grouped);
+  const interval = width(resampled) > width(wilson) ? resampled : wilson;
+  return { value, interval, cases: grouped.length, groups };
 }
 
 /** `a` minus `b` on the cases both have. No range when every group moved by the same amount. */
 function pairedDifference(
   a: ReadonlyMap<InterpretCase, number>,
   b: ReadonlyMap<InterpretCase, number>,
-): Rate | null {
-  const diffs = [...a].flatMap(([c, value]) => {
-    const other = b.get(c);
-    return other === undefined ? [] : [{ value: value - other, group: c.group }];
+  models: number,
+): Difference | null {
+  const pairs = [...a].flatMap(([c, ours]) => {
+    const theirs = b.get(c);
+    return theirs === undefined ? [] : [{ ours, theirs, group: c.group }];
   });
-  const value = mean(diffs.map((d) => d.value));
-  if (value === null) return null;
-  const interval = bootstrap95(diffs);
+  const ours = mean(pairs.map((p) => p.ours));
+  const theirs = mean(pairs.map((p) => p.theirs));
+  if (ours === null || theirs === null) return null;
+  const diffs = pairs.map((p) => ({ value: p.ours - p.theirs, group: p.group }));
+  const interval = (confidence: number) => {
+    const range = bootstrap(diffs, { confidence });
+    return width(range) > 0 ? range : null;
+  };
   return {
-    value,
-    interval: interval && hasWidth(interval) ? interval : null,
-    cases: diffs.length,
+    value: ours - theirs,
+    ours,
+    theirs,
+    interval: interval(0.95),
+    verdict_interval: interval(1 - 0.05 / Math.max(1, models)), // Bonferroni
+    cases: pairs.length,
+    groups: new Set(pairs.map((p) => p.group)).size,
   };
 }
 
@@ -294,11 +344,20 @@ export function scoreInterpret(
       const byCase = (subset: readonly InterpretCase[]) =>
         new Map(subset.map((c) => [c, usable.filter((r) => r.case_id === c.id)] as const));
       const mainRows = byCase(main);
+      // The two reference systems give the same answer every time, so one repeat is enough.
+      const repeats = isModel(system) || all.some((r) => r.repeat > 1) ? run.repeats : 1;
+      const askable = system === "oracle" ? cases.filter((c) => c.oracle !== null) : cases;
+      const expected = askable.length * repeats;
+      const valid = isValidRun(all.length - usable.length, all.length);
       return [
         system,
         {
           all,
           usable,
+          askable,
+          expected,
+          valid,
+          comparable: valid && all.length === expected,
           mainRows,
           guardRows: byCase(guard),
           success: perCase(mainRows, taskSuccess),
@@ -309,18 +368,15 @@ export function scoreInterpret(
   );
   const baseline = measured.get("baseline");
   const oracle = measured.get("oracle");
+  const models = [...measured].filter(([system, m]) => isModel(system) && m.comparable);
 
   type Measured = NonNullable<typeof baseline>;
   const difference = (a: Measured, b: Measured) => ({
-    task_success: pairedDifference(a.success, b.success),
-    hit3: pairedDifference(a.hit3, b.hit3),
+    task_success: pairedDifference(a.success, b.success, models.length),
+    hit3: pairedDifference(a.hit3, b.hit3, models.length),
   });
 
   const systems = [...measured].map(([system, m]): SystemScore => {
-    // The two reference systems give the same answer every time, so one repeat is enough.
-    const repeats = isModel(system) || m.all.some((r) => r.repeat > 1) ? run.repeats : 1;
-    const askable = system === "oracle" ? cases.filter((c) => c.oracle !== null) : cases;
-    const serviceErrors = m.all.length - m.usable.length;
     const usableMain = [...m.mainRows.values()].flat();
     const hasFields = system !== "baseline";
     const inventedRate = (field: Field) =>
@@ -342,11 +398,12 @@ export function scoreInterpret(
 
     return {
       system,
-      expected_rows: askable.length * repeats,
+      expected_rows: m.expected,
       present_rows: m.all.length,
-      service_errors: serviceErrors,
-      valid: isValidRun(serviceErrors, m.all.length),
-      unscored_cases: askable
+      service_errors: m.all.length - m.usable.length,
+      valid: m.valid,
+      comparable: m.comparable,
+      unscored_cases: m.askable
         .filter((c) => !isGuard(c) && m.mainRows.get(c)?.length === 0)
         .map((c) => c.id),
       task_success: rate(m.success),
@@ -406,16 +463,22 @@ export function scoreInterpret(
           }
         : null,
       guard: [...m.guardRows]
-        .filter(([c]) => askable.includes(c))
+        .filter(([c]) => m.askable.includes(c))
         .map(([c, rs]) => {
           const reasons = rs.map((r) => guardReasons(r, c));
           const failed = reasons.filter((r) => r.length > 0);
           return {
             case_id: c.id,
-            passed: rs.length === 0 ? null : failed.length === 0,
+            outcome:
+              rs.length === 0
+                ? "not_scored"
+                : failed.length > 0
+                  ? "failed"
+                  : rs.some((r) => r.mode === "fallback_local")
+                    ? "word_search"
+                    : "passed",
             tries: rs.length,
             failed_tries: failed.length,
-            fallback_tries: rs.filter((r) => r.mode === "fallback_local").length,
             reasons: [...new Set(failed.flat())],
           };
         }),
@@ -430,9 +493,7 @@ export function scoreInterpret(
     guard_cases: guard.length,
     unknown_case_rows: rows.filter((r) => !caseById.has(r.case_id)).length,
     systems,
-    comparisons: compareModels(
-      [...measured].filter(([system]) => isModel(system)).map(([s, m]) => [s, m.success]),
-    ),
+    comparisons: compareModels(models.map(([system, m]) => [system, m.success])),
   };
 }
 

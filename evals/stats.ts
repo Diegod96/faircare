@@ -48,10 +48,10 @@ export function seededRandom(seed: number): () => number {
   };
 }
 
-/** 95% percentile bootstrap for the average. Resamples whole groups, never single cases. */
-export function bootstrap95(
+/** Percentile bootstrap for the average. Resamples whole groups, never single cases. */
+export function bootstrap(
   values: readonly GroupedValue[],
-  { samples = BOOTSTRAP_SAMPLES, seed = BOOTSTRAP_SEED } = {},
+  { confidence = 0.95, samples = BOOTSTRAP_SAMPLES, seed = BOOTSTRAP_SEED } = {},
 ): Interval | null {
   const byGroup = new Map<string, { sum: number; n: number }>();
   for (const { value, group } of values) {
@@ -71,10 +71,10 @@ export function bootstrap95(
     }
     return sum / n;
   });
-  return {
-    lo: percentile(means, 0.025) as number,
-    hi: percentile(means, 0.975) as number,
-  };
+  const tail = (1 - confidence) / 2;
+  // Averages of thirds can miss zero by 1e-17, which would read as a real gain.
+  const clean = (x: number | null) => Number((x as number).toFixed(12));
+  return { lo: clean(percentile(means, tail)), hi: clean(percentile(means, 1 - tail)) };
 }
 
 /**

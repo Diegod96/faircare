@@ -8,7 +8,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { runBriefCases } from "../evals/brief.js";
 import { loadBriefCases } from "../evals/cases-io.js";
 import { type EvalContext, REPO_ROOT } from "../evals/context.js";
-import { captureReplies } from "../evals/record.js";
+import { captureReplies, type ModelCall, spendOf } from "../evals/record.js";
 import type { BriefCase } from "../evals/types.js";
 import type { ChatModelFactory } from "../src/server/ai-config.js";
 import { loadShoppableCms70Config } from "../src/server/app.js";
@@ -176,8 +176,8 @@ describe("runBriefCases", () => {
   });
 
   it("keeps Anthropic picks that LangChain rejects", async () => {
-    const costs: number[] = [];
-    const [row] = await run(anthropic(UNKNOWN), { onCost: (usd) => costs.push(usd) });
+    const calls: ModelCall[] = [];
+    const [row] = await run(anthropic(UNKNOWN), { onCall: (call) => calls.push(call) });
     expect(row?.calls[0]).toEqual({
       failure: "invalid_output",
       ...UNKNOWN,
@@ -185,8 +185,8 @@ describe("runBriefCases", () => {
       duplicate_ids: 0,
     });
     expect(row).toMatchObject({ input_tokens: 2000, output_tokens: 200 });
-    expect(costs).toHaveLength(2);
-    expect(costs[0]).toBeCloseTo(0.00015);
+    expect(calls).toHaveLength(2);
+    expect(spendOf(SYSTEM, calls[0] as ModelCall)).toEqual({ usd: 0.00015, estimated: false });
   });
 
   it("reads OpenAI picks from its JSON text", async () => {
@@ -227,15 +227,57 @@ describe("runBriefCases", () => {
     expect(invoke).toHaveBeenCalledOnce();
   });
 
-  it("runs the case again after a service error, and reports only the clean try", async () => {
-    const busy = Object.assign(new Error("busy"), { status: 503 });
-    const { factory, invoke } = scripted(busy, UNKNOWN, VALID);
-    const { rows, retries } = await runAll(factory);
-    const [row] = rows;
+  const busy = Object.assign(new Error("busy"), { status: 503 });
+  const tooSlow = new DOMException("too slow", "TimeoutError");
+
+  it.each([
+    ["a bad answer, then a service error", [UNKNOWN, busy, VALID], "invalid_output"],
+    ["a service error, then a bad answer", [busy, UNKNOWN, VALID], "invalid_output"],
+    ["a timeout, then a service error", [tooSlow, busy, VALID], "timeout"],
+  ])(
+    "still counts the model's failure when it tries again: %s",
+    async (_name, answers, failure) => {
+      const { factory, invoke } = scripted(...answers);
+      const seen: ModelCall[] = [];
+      const { rows, retries } = await runAll(factory, { onCall: (call) => seen.push(call) });
+      // The failed answer is replayed, not asked for or paid for again.
+      expect(invoke).toHaveBeenCalledTimes(3);
+      expect(seen).toHaveLength(3);
+      expect(retries).toBe(1);
+      expect(rows[0]).toMatchObject({ mode: "ai", attempts: 2 });
+      expect(rows[0]?.calls.map((c) => c.failure)).toEqual([failure, null]);
+    },
+  );
+
+  it("falls back after two bad answers with a service error between them", async () => {
+    const { factory, invoke } = scripted(UNKNOWN, busy, UNKNOWN, VALID);
+    const [row] = await run(factory);
     expect(invoke).toHaveBeenCalledTimes(3);
-    expect(retries).toBe(1);
+    expect(row).toMatchObject({ mode: "deterministic_fallback", attempts: 2 });
+    expect(row?.calls.map((c) => c.failure)).toEqual(["invalid_output", "invalid_output"]);
+  });
+
+  it("doesn't count a service error as one of the app's two tries", async () => {
+    const { factory, invoke } = scripted(busy, VALID);
+    const [row] = await run(factory);
+    expect(invoke).toHaveBeenCalledTimes(2);
     expect(row).toMatchObject({ mode: "ai", attempts: 1 });
     expect(row?.calls).toEqual([{ failure: null, ...VALID, unknown_ids: 0, duplicate_ids: 0 }]);
+  });
+
+  it("hands over each row as it finishes, and starts none after an abort", async () => {
+    const stop = new AbortController();
+    const seen: string[] = [];
+    const { rows } = await runAll(scripted(VALID).factory, {
+      repeats: 3,
+      signal: stop.signal,
+      onRow: (row) => {
+        seen.push(`${row.case_id}${row.repeat}`);
+        stop.abort();
+      },
+    });
+    expect(seen).toEqual(["fixture-insured1"]);
+    expect(rows).toHaveLength(1);
   });
 
   it("ends the run on a rejected key, keeping earlier answers", async () => {

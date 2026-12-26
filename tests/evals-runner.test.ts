@@ -1,6 +1,14 @@
 // Offline: the eval runner on the synthetic fixture. Provider replies come from a scripted fetch
 // under the real LangChain adapters, so parsing and token counts are the app's own.
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ChatAnthropic } from "@langchain/anthropic";
@@ -9,7 +17,13 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { loadInterpretCases } from "../evals/cases-io.js";
 import { openContext } from "../evals/context.js";
 import { checkModels, loadEvalEnv } from "../evals/keys.js";
-import { captureReplies, EvalAbortError, priceOf, recordCalls } from "../evals/record.js";
+import {
+  captureReplies,
+  EvalAbortError,
+  priceOf,
+  recordCalls,
+  retryDelay,
+} from "../evals/record.js";
 import { type Deps, type Options, parseOptions, runEvals } from "../evals/run.js";
 import { type InterpretCase, type RunFile, RunFileSchema } from "../evals/types.js";
 import {
@@ -86,7 +100,7 @@ const printed = (method: "log" | "warn" | "error") =>
     .mock.calls.map((args) => args.join(" "))
     .join("\n");
 
-type Reply = { status: number; body: unknown };
+type Reply = { status: number; body: unknown; headers?: Record<string, string> };
 const anthropicReply = (content: unknown[], usage = { input_tokens: 900, output_tokens: 40 }) => ({
   status: 200,
   body: {
@@ -110,10 +124,10 @@ const failure = (status: number, message = "nope"): Reply => ({
 function scripted(...replies: Reply[]) {
   let i = 0;
   const fetch = vi.fn(async (_url: string | URL | Request, _init?: RequestInit) => {
-    const { status, body } = replies[Math.min(i++, replies.length - 1)] as Reply;
+    const { status, body, headers } = replies[Math.min(i++, replies.length - 1)] as Reply;
     return new Response(JSON.stringify(body), {
       status,
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", ...headers },
     });
   });
   const createChatModel = (() =>
@@ -448,6 +462,276 @@ describe("failures", () => {
     const run = await evaluateWith(defaultChatModelFactory);
     expect(fetch).toHaveBeenCalledTimes(2);
     expect(run.interpret[0]).toMatchObject({ mode: "ai", input_tokens: 900, output_tokens: 40 });
+  });
+});
+
+describe("a used-up budget", () => {
+  const LIMIT = "limits. You will regain access on 2027-01-01 at 00:00 UTC.";
+  const openAiError = (code: string, message = "Budget."): Reply => ({
+    status: 429,
+    body: { error: { code, message, type: "insufficient_quota", param: null } },
+  });
+  /** Either provider's real adapter over the same scripted replies. */
+  const provider = (system: string, ...replies: Reply[]) => {
+    const { fetch, createChatModel } = scripted(...replies);
+    if (system === HAIKU) return { fetch, createChatModel };
+    vi.spyOn(globalThis, "fetch").mockImplementation(fetch);
+    return {
+      fetch,
+      createChatModel: (() =>
+        new ChatOpenAI({
+          model: "gpt-6-luna",
+          apiKey: "test-key",
+          maxRetries: 0,
+        })) as unknown as ChatModelFactory,
+    };
+  };
+
+  it.each<[string, string, Reply]>([
+    ["an empty OpenAI balance", LUNA, openAiError("credit_balance_exhausted")],
+    ["an OpenAI organization limit", LUNA, openAiError("organization_spend_limit_exceeded")],
+    ["an OpenAI project limit", LUNA, openAiError("project_spend_limit_exceeded")],
+    ["an OpenAI usage limit", LUNA, openAiError("organization_usage_limit_exceeded")],
+    [
+      "your own Anthropic limit",
+      HAIKU,
+      failure(400, `You have reached your specified API usage ${LIMIT}`),
+    ],
+    [
+      "your own Anthropic workspace limit",
+      HAIKU,
+      failure(400, `You have reached your specified workspace API usage ${LIMIT}`),
+    ],
+    [
+      "Anthropic's monthly cap",
+      HAIKU,
+      {
+        status: 429,
+        body: {
+          type: "error",
+          error: {
+            type: "rate_limit_error",
+            message: `You have reached your API usage ${LIMIT}`,
+            details: { error_code: "enforced_spend_limit_reached" },
+          },
+        },
+      },
+    ],
+  ])("ends the run without trying again: %s", async (_name, system, reply) => {
+    const { fetch, createChatModel } = provider(system, reply);
+    const args = ["--models", system, "--concurrency", "1"];
+    const error = await evaluateWith(createChatModel, args).catch((err: unknown) => err);
+    expect(error).toBeInstanceOf(EvalAbortError);
+    expect((error as Error).message).toContain("credit or spending limit is used up");
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it.each<[string, Reply]>([
+    [
+      HAIKU,
+      failure(429, "This request would exceed your organization's rate limit of 50 per minute."),
+    ],
+    [
+      LUNA,
+      {
+        status: 429,
+        body: {
+          error: {
+            code: "rate_limit_exceeded",
+            message:
+              "Rate limit reached for gpt-6-luna on tokens per min. Limit 200000, Used 199000.",
+            type: "tokens",
+          },
+        },
+      },
+    ],
+  ])("still tries again after an ordinary rate limit: %s", async (system, reply) => {
+    writeCases(makeCase("one"));
+    const { fetch, createChatModel } = provider(system, reply);
+    const run = await evaluateWith(createChatModel, ["--models", system]);
+    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(run.interpret).toMatchObject([{ failure: "service_error" }]);
+  });
+});
+
+describe("retry-after", () => {
+  it("waits as long as the provider asks, up to a minute", () => {
+    const wait = (ms: number | null) => retryDelay(1_000, [{ retry_after_ms: ms }]);
+    expect([null, 200, 7_000, 600_000].map(wait)).toEqual([1_000, 1_000, 7_000, 60_000]);
+  });
+
+  it.each([
+    ["seconds", () => "20"],
+    ["a date", () => new Date(Date.now() + 20_500).toUTCString()],
+  ])("reads %s", async (_name, value) => {
+    const headers = new Headers({ "retry-after": value() });
+    const busy = Object.assign(new Error("busy"), { status: 429, headers });
+    const recorder = recordCalls(throwing(busy));
+    const model = await recorder.createChatModel({ modelSpec: HAIKU } as EnabledAiConfig);
+    await expect(
+      model.withStructuredOutput(QueryTermsSchema).invoke([["human", "x"]]),
+    ).rejects.toThrow("busy");
+    const [call] = recorder.calls;
+    expect(call?.retry_after_ms).toBeGreaterThan(18_000);
+    expect(call?.retry_after_ms).toBeLessThanOrEqual(20_500);
+  });
+
+  it("waits before the next try of a real reply", async () => {
+    writeCases(makeCase("one"));
+    const busy = { ...failure(429), headers: { "retry-after": "1" } };
+    const { fetch, createChatModel } = scripted(busy, answer());
+    const started = performance.now();
+    await evaluateWith(createChatModel);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(performance.now() - started).toBeGreaterThan(950);
+  });
+});
+
+describe("calls that report no cost", () => {
+  it.each([
+    ["timeout", new DOMException("too slow", "TimeoutError")],
+    [
+      "service_error",
+      Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNRESET" } }),
+    ],
+  ])("count toward --max-cost as an estimate, but not in the row: %s", async (failed, error) => {
+    writeCases(makeCase("one"), makeCase("two"), makeCase("three"));
+    const run = await evaluateWith(
+      throwing(error),
+      ["--models", HAIKU, "--concurrency", "1", "--max-cost", "0.0007"],
+      { delaysMs: [] },
+    );
+    // 1,500 output tokens alone cost $0.00075.
+    expect(run.interpret).toMatchObject([{ case_id: "one", failure: failed, cost_usd: null }]);
+    expect(run.meta.stopped).toBe("max_cost");
+    expect(printed("log")).toMatch(/Total cost: \$0\.00\d+, of which \$0\.00\d+ is our estimate/);
+  });
+
+  it("are free when the provider refused the request", async () => {
+    const { createChatModel } = scripted(failure(500));
+    const run = await evaluateWith(createChatModel, [
+      ...["--models", HAIKU, "--concurrency", "1", "--max-cost", "0.0000001"],
+    ]);
+    expect(run.interpret).toHaveLength(2);
+    expect(run.meta.stopped).toBeNull();
+    expect(printed("log")).toContain("Total cost: $0.00000");
+    expect(printed("log")).not.toContain("estimate");
+  });
+});
+
+describe("keeping paid answers", () => {
+  const partial = () => `${out}.partial.jsonl`;
+  const partialIds = () =>
+    readFileSync(partial(), "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line).case_id);
+  const three = () => writeCases(makeCase("one"), makeCase("two"), makeCase("three"));
+  const oneAtATime = ["--models", HAIKU, "--concurrency", "1"];
+
+  /** Answers every call, running `during` while the second one is waiting. */
+  function duringSecondCall(during: () => unknown) {
+    const { fetch, createChatModel } = scripted(answer());
+    const reply = fetch.getMockImplementation() as typeof fetch;
+    fetch.mockImplementation(async (...args) => {
+      if (fetch.mock.calls.length === 2) await during();
+      return reply(...args);
+    });
+    return { fetch, createChatModel };
+  }
+
+  it("writes each answer as it finishes, and tidies up after saving", async () => {
+    let seen: string[] = [];
+    const { createChatModel } = duringSecondCall(() => {
+      seen = partialIds();
+    });
+    await evaluateWith(createChatModel, oneAtATime);
+    expect(seen).toEqual(["one"]);
+    expect(existsSync(partial())).toBe(false);
+  });
+
+  it("keeps the partial file, and says where it is, when saving fails", async () => {
+    const { createChatModel } = duringSecondCall(() => mkdirSync(out));
+    await expect(evaluateWith(createChatModel, oneAtATime)).rejects.toThrow("EISDIR");
+    expect(partialIds()).toEqual(["one", "two"]);
+    expect(printed("error")).toContain(partial());
+  });
+
+  it.each(["SIGINT", "SIGTERM"] as const)("stops and saves after %s", async (name) => {
+    three();
+    const exit = vi.spyOn(process, "exit").mockImplementation((() => {}) as never);
+    const before = process.listenerCount(name);
+    const { fetch, createChatModel } = duringSecondCall(() => {
+      process.emit(name, name);
+      process.emit(name, name); // pnpm and tsx can pass the same Ctrl-C on again.
+    });
+    const run = await evaluateWith(createChatModel, [
+      ...["--models", `${HAIKU},baseline`, "--concurrency", "1"],
+    ]);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(run.interpret.map((r) => [r.system, r.case_id])).toEqual([
+      [HAIKU, "one"],
+      [HAIKU, "two"],
+    ]);
+    expect(run.meta.stopped).toBe("error");
+    expect(printed("error")).toContain(name === "SIGINT" ? "stopped by Ctrl-C" : "by SIGTERM");
+    expect(existsSync(partial())).toBe(false);
+    expect(process.listenerCount(name)).toBe(before);
+    expect(exit).not.toHaveBeenCalled();
+  });
+
+  it("exits at once on a second Ctrl-C, naming the partial file", async () => {
+    three();
+    const exit = vi.spyOn(process, "exit").mockImplementation((() => {}) as never);
+    let said = "";
+    const { createChatModel } = duringSecondCall(async () => {
+      process.emit("SIGINT", "SIGINT");
+      await new Promise((done) => setTimeout(done, 600));
+      expect(exit).not.toHaveBeenCalled();
+      process.emit("SIGINT", "SIGINT");
+      said = printed("error");
+    });
+    await evaluateWith(createChatModel, oneAtATime);
+    expect(exit).toHaveBeenCalledExactlyOnceWith(130);
+    expect(said).toContain(partial());
+  });
+
+  it("doesn't sit out a retry wait after Ctrl-C", async () => {
+    const busy = { ...failure(429), headers: { "retry-after": "30" } };
+    const { createChatModel } = scripted(busy);
+    setTimeout(() => process.emit("SIGINT", "SIGINT"), 300);
+    const run = await evaluateWith(createChatModel, oneAtATime);
+    expect(run.interpret).toMatchObject([{ case_id: "one", failure: "service_error" }]);
+  });
+
+  it("leaves Ctrl-C alone and writes no partial file without a model", async () => {
+    const listen = vi.spyOn(process, "on");
+    await evaluateWith(scripted(answer()).createChatModel, ["--models", "baseline,oracle"]);
+    expect(listen.mock.calls.filter(([name]) => name === "SIGINT")).toEqual([]);
+    expect(existsSync(partial())).toBe(false);
+  });
+
+  it("never overwrites earlier results", async () => {
+    writeFileSync(out, "earlier");
+    const { fetch, createChatModel } = scripted(answer());
+    await expect(evaluateWith(createChatModel)).rejects.toThrow(/run\.json already exists/);
+    expect(fetch).not.toHaveBeenCalled();
+    expect(readFileSync(out, "utf8")).toBe("earlier");
+  });
+
+  it.each<[string, () => void, RegExp]>([
+    ["a directory", () => mkdirSync(out), /run\.json already exists/],
+    ["an earlier partial file", () => writeFileSync(partial(), "{}"), /partial\.jsonl already/],
+    ["a read-only folder", () => chmodSync(casesDir, 0o555), /Can't write to .*EACCES/],
+  ])("refuses to start with %s as --out", async (_name, prepare, message) => {
+    prepare();
+    try {
+      const { fetch, createChatModel } = scripted(answer());
+      await expect(evaluateWith(createChatModel)).rejects.toThrow(message);
+      expect(fetch).not.toHaveBeenCalled();
+    } finally {
+      chmodSync(casesDir, 0o755);
+    }
   });
 });
 

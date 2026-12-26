@@ -5,7 +5,16 @@
  */
 import "../src/server/env-guard.js"; // MUST stay first: disables LangSmith tracing.
 import { execFileSync } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import {
+  accessSync,
+  appendFileSync,
+  constants,
+  existsSync,
+  mkdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { constants as os } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
@@ -26,10 +35,18 @@ import {
 import { closeContext, openContext, REPO_ROOT } from "./context.js";
 import { blockLangSmith, runInterpretCases } from "./interpret.js";
 import { checkModels, loadEvalEnv, modelEnv } from "./keys.js";
-import { captureReplies, PRICES_AS_OF, RETRY_DELAYS_MS, usageOf } from "./record.js";
-import { renderReadthrough, renderReport, unknownCosts } from "./report.js";
 import {
+  captureReplies,
+  type ModelCall,
+  PRICES_AS_OF,
+  RETRY_DELAYS_MS,
+  spendOf,
+} from "./record.js";
+import { renderReadthrough, renderReport } from "./report.js";
+import {
+  type BriefRow,
   type InterpretCase,
+  type InterpretRow,
   isModel,
   type RunFile,
   RunFileSchema,
@@ -43,9 +60,10 @@ const USAGE = `Usage: pnpm eval --models <list> [options]
   --suite        interpret, brief or all (default interpret)
   --repeats      times each model answers each case (default 1)
   --concurrency  cases at once (default 4)
-  --max-cost     stop starting cases once this many US dollars are spent (default 5)
+  --max-cost     stop starting cases once this many US dollars are spent (default 5);
+                 a call that reports no cost counts as its prompt plus 1,500 output tokens
   --limit        only the first n cases of each file
-  --out          result file (default tmp/evals/<time>.json)
+  --out          new result file (default tmp/evals/<time>.json)
   --smoke        one call per model on the first dev case, nothing saved`;
 
 function positive(name: string, value: string, whole = true): number {
@@ -182,24 +200,40 @@ async function smoke(options: Options, deps: Required<Deps>): Promise<boolean> {
   return passed;
 }
 
-/** Runs every system. An error ends the run but keeps the answers already paid for. */
-async function runAll(options: Options, deps: Required<Deps>) {
+type Spend = { usd: number; estimatedUsd: number; estimatedCalls: number };
+
+/** Runs every system. An error or a stop ends the run but keeps the answers already paid for. */
+async function runAll(
+  options: Options,
+  deps: Required<Deps>,
+  stamp: ReturnType<typeof runStamp>,
+  signal: AbortSignal,
+  onRow: (row: InterpretRow | BriefRow) => void,
+) {
   const { systems, splits, suite, repeats, concurrency, maxCost, limit } = options;
   const cases = loadRunCases({ splits, brief: suite !== "interpret", limit }, deps.casesDir);
   const files = splits.map(caseFileName);
   if (suite !== "interpret") files.push(caseFileName("brief"));
   const meta = {
-    ...runStamp(),
+    ...stamp,
     case_files: Object.fromEntries(files.map((f) => [f, caseFileSha256(f, deps.casesDir)])),
   };
-  let spent = 0;
+  const spend: Spend = { usd: 0, estimatedUsd: 0, estimatedCalls: 0 };
   let retries = 0;
   let prompt_sha256: string | null = null;
   let hitCostLimit = false;
   const shouldStop = () => {
-    if (spent < maxCost) return false;
+    if (spend.usd < maxCost) return false;
     hitCostLimit = true;
     return true;
+  };
+  const addSpend = (system: string) => (call: ModelCall) => {
+    const { usd, estimated } = spendOf(system, call);
+    spend.usd += usd;
+    if (estimated) {
+      spend.estimatedUsd += usd;
+      spend.estimatedCalls++;
+    }
   };
 
   const ctx = await openContext(deps.env);
@@ -218,16 +252,17 @@ async function runAll(options: Options, deps: Required<Deps>) {
           repeats: model ? repeats : 1, // The other two give the same answer every time.
           concurrency,
           createChatModel: deps.createChatModel,
-          onCall: (call) => {
-            spent += usageOf(system, [call]).cost_usd ?? 0;
-          },
+          onCall: addSpend(system),
+          onRow: model ? onRow : undefined,
           shouldStop: model ? shouldStop : undefined,
+          signal,
           delaysMs: deps.delaysMs,
         });
         interpret.push(...done.rows);
         retries += done.retries;
         prompt_sha256 ??= done.prompt_sha256;
         if (done.error) throw done.error;
+        signal.throwIfAborted();
       }
       if (cases.brief.length > 0 && model) {
         const done = await runBriefCases({
@@ -238,15 +273,16 @@ async function runAll(options: Options, deps: Required<Deps>) {
           concurrency,
           createChatModel: deps.createChatModel,
           env: modelEnv(system),
-          onCost: (cost) => {
-            spent += cost;
-          },
+          onCall: addSpend(system),
+          onRow,
           shouldStop,
+          signal,
           delaysMs: deps.delaysMs,
         });
         brief.push(...done.rows);
         retries += done.retries;
         if (done.error) throw done.error;
+        signal.throwIfAborted();
       }
     }
   } catch (err) {
@@ -278,10 +314,10 @@ async function runAll(options: Options, deps: Required<Deps>) {
     interpret,
     brief,
   } satisfies RunFile);
-  return { run, cases, spent, error };
+  return { run, cases, spend, error };
 }
 
-function summary(run: RunFile, spent: number): string {
+function summary(run: RunFile, spend: Spend): string {
   const lines = run.meta.systems.map((system) => {
     const rows = [...run.interpret, ...run.brief].filter((r) => r.system === system);
     const fellBack = rows.filter(
@@ -293,15 +329,22 @@ function summary(run: RunFile, spent: number): string {
     }`;
   });
   if (run.meta.retries > 0) lines.push(`Extra tries after service errors: ${run.meta.retries}`);
-  const unknown = unknownCosts(run);
+  const { estimatedUsd, estimatedCalls } = spend;
   lines.push(
-    `Total recorded cost: ${usd(spent)}${unknown.calls > 0 ? `, plus ${unknown.calls} calls whose cost is unknown` : ""}`,
+    `Total cost: ${usd(spend.usd)}${
+      estimatedUsd > 0
+        ? `, of which ${usd(estimatedUsd)} is our estimate for calls that reported no cost (${estimatedCalls}, each counted as its prompt plus 1,500 output tokens)`
+        : ""
+    }`,
   );
   if (run.meta.stopped === "max_cost") {
     lines.push("STOPPED at --max-cost. This run is incomplete.");
   }
   return lines.join("\n");
 }
+
+const outPath = (created_at: string, file: string | undefined) =>
+  resolve(file ?? join(REPO_ROOT, "tmp/evals", `${created_at.replaceAll(/[:.]/g, "-")}.json`));
 
 /** Writes the results file, then its readable reports next to it. */
 export function saveRun(
@@ -310,8 +353,7 @@ export function saveRun(
   file: string | undefined,
   extraWarnings: readonly string[] = [],
 ): void {
-  const stamp = run.meta.created_at.replaceAll(/[:.]/g, "-");
-  const out = resolve(file ?? join(REPO_ROOT, "tmp/evals", `${stamp}.json`));
+  const out = outPath(run.meta.created_at, file);
   mkdirSync(dirname(out), { recursive: true });
   // Saved before the reports, so a report problem can't lose answers that were paid for.
   writeFileSync(out, `${JSON.stringify(run, null, 2)}\n`);
@@ -328,6 +370,48 @@ export function saveRun(
   }
 }
 
+/** Fails before any call is paid for when the results could not be saved. */
+function checkOutput(out: string, partial: string): void {
+  const taken = [out, partial].find((path) => existsSync(path));
+  if (taken) {
+    throw new Error(
+      `${taken} already exists. Move it or choose another --out. No model was called.`,
+    );
+  }
+  try {
+    mkdirSync(dirname(out), { recursive: true });
+    accessSync(dirname(out), constants.W_OK);
+  } catch (err) {
+    const { code } = err as NodeJS.ErrnoException;
+    throw new Error(`Can't write to ${dirname(out)} (${code}). No model was called.`);
+  }
+}
+
+const STOP_SIGNALS = ["SIGINT", "SIGTERM"] as const;
+/** One Ctrl-C can arrive several times: from the terminal, and passed on by pnpm and tsx. */
+const SAME_PRESS_MS = 500;
+
+/** The first signal aborts `stop`, so the run ends and saves. A later one exits at once. */
+function stopOnSignal(stop: AbortController, beforeExit: () => void): () => void {
+  let first: number | undefined;
+  const handler = (name: NodeJS.Signals) => {
+    if (first === undefined) {
+      first = performance.now();
+      console.error(
+        "\nStopping. Calls already made will finish and be saved. Press Ctrl-C again to exit now.",
+      );
+      stop.abort(new Error(`Run stopped by ${name === "SIGINT" ? "Ctrl-C" : name}.`));
+    } else if (performance.now() - first > SAME_PRESS_MS) {
+      beforeExit();
+      process.exit(128 + os.signals[name]);
+    }
+  };
+  for (const name of STOP_SIGNALS) process.on(name, handler);
+  return () => {
+    for (const name of STOP_SIGNALS) process.off(name, handler);
+  };
+}
+
 /** Runs the evals and saves the results. Returns false when anything failed. */
 export async function runEvals(options: Options, given: Deps = {}): Promise<boolean> {
   const deps: Required<Deps> = {
@@ -340,13 +424,40 @@ export async function runEvals(options: Options, given: Deps = {}): Promise<bool
   checkModels(options.systems.filter(isModel), deps.env);
   if (options.smoke) return captureReplies(() => smoke(options, deps));
 
-  const { run, cases, spent, error } = await captureReplies(() => runAll(options, deps));
-  console.log(`\n${summary(run, spent)}\n`);
-  saveRun(run, cases, options.out);
-  if (!error) return true;
-  const why = error instanceof Error ? error.message : String(error);
-  console.error(`\n[ERROR] ${why}\nThe answers above were saved, but this run is incomplete.`);
-  return false;
+  const stamp = runStamp();
+  const out = outPath(stamp.created_at, options.out);
+  // Every model answer is kept here until the results file is saved, in case the run can't finish.
+  const partial = `${out}.partial.jsonl`;
+  checkOutput(out, partial);
+  const keepRow = (row: InterpretRow | BriefRow) =>
+    appendFileSync(partial, `${JSON.stringify(row)}\n`);
+  const reportPartial = () => {
+    if (existsSync(partial)) console.error(`The answers so far are in ${partial}`);
+    else console.error("No model answer was finished, so nothing was saved.");
+  };
+
+  const stop = new AbortController();
+  // Without a model there is nothing paid for to save, so Ctrl-C just ends the run.
+  const stopListening = options.systems.some(isModel)
+    ? stopOnSignal(stop, reportPartial)
+    : () => {};
+  try {
+    const { run, cases, spend, error } = await captureReplies(() =>
+      runAll(options, deps, stamp, stop.signal, keepRow),
+    );
+    console.log(`\n${summary(run, spend)}\n`);
+    saveRun(run, cases, out);
+    rmSync(partial, { force: true });
+    if (!error) return true;
+    const why = error instanceof Error ? error.message : String(error);
+    console.error(`\n[ERROR] ${why}\nThe answers above were saved, but this run is incomplete.`);
+    return false;
+  } catch (err) {
+    if (existsSync(partial)) reportPartial();
+    throw err;
+  } finally {
+    stopListening();
+  }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

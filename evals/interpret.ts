@@ -81,8 +81,12 @@ export async function runInterpretCases(opts: {
   concurrency: number;
   createChatModel: ChatModelFactory;
   onCall?: (call: ModelCall) => void;
+  /** Gets each row as soon as it is finished. */
+  onRow?: (row: InterpretRow) => void;
   /** Asked before each case; true skips it. */
   shouldStop?: () => boolean;
+  /** Once aborted, no case is started or tried again. */
+  signal?: AbortSignal;
   delaysMs?: readonly number[];
 }): Promise<SuiteResult<InterpretRow> & { prompt_sha256: string | null }> {
   const { ctx, system } = opts;
@@ -97,8 +101,8 @@ export async function runInterpretCases(opts: {
     interpretQuery({ ...ctx, query: c.query, env, createChatModel });
 
   // Rows are checked as they are made, so a bad one ends the run before more calls are paid for.
-  const runCase = async (c: RunnableCase): Promise<InterpretRow> => {
-    const base = { case_id: c.id, system, repeat: 1 };
+  const runCase = async (c: RunnableCase, repeat: number): Promise<InterpretRow> => {
+    const base = { case_id: c.id, system, repeat };
     if (system === "baseline") return toRow(base, await interpret(c, {}), []);
     if (c.oracle && !model) {
       return toRow(base, await interpret(c, ORACLE_ENV, oracleModel(c.oracle)), []);
@@ -115,6 +119,7 @@ export async function runInterpretCases(opts: {
           retries++;
         },
         delaysMs: opts.delaysMs,
+        signal: opts.signal,
       },
     );
     return toRow(base, recorded.result, recorded.calls);
@@ -123,17 +128,21 @@ export async function runInterpretCases(opts: {
   // `evaluate` logs a target's error and carries on, so keep the first one and stop here.
   let error: Error | undefined;
   const target = async (index: number): Promise<{ row?: InterpretRow }> => {
-    if (error || opts.shouldStop?.()) return {};
+    if (error || opts.signal?.aborted || opts.shouldStop?.()) return {};
+    let row: InterpretRow | undefined;
     try {
-      return { row: await runCase(cases[index] as RunnableCase) };
+      const repeat = Math.floor(index / cases.length) + 1;
+      row = await runCase(cases[index % cases.length] as RunnableCase, repeat);
+      opts.onRow?.(row);
     } catch (err) {
       error ??= err instanceof Error ? err : new Error(String(err));
-      return {};
     }
+    return { row };
   };
 
   const created_at = new Date().toISOString();
-  const data: Example[] = cases.map((_, index) => ({
+  // All cases, then all cases again for each repeat.
+  const data: Example[] = Array.from({ length: cases.length * opts.repeats }, (_, index) => ({
     id: randomUUID(),
     dataset_id: randomUUID(),
     created_at,
@@ -153,16 +162,14 @@ export async function runInterpretCases(opts: {
         data,
         uploadRuns: false,
         experimentPrefix: "faircare-interpret",
-        numRepetitions: opts.repeats,
         maxConcurrency: opts.concurrency,
       },
     ),
   );
 
-  // Results come back in example order: all cases, then all cases again for each repeat.
-  const rows = results.results.flatMap(({ run }, i) => {
-    const { row } = (run.outputs ?? {}) as { row?: InterpretRow };
-    return row ? [{ ...row, repeat: Math.floor(i / cases.length) + 1 }] : [];
-  });
+  // Results come back in the order of `data`.
+  const rows = results.results.flatMap(
+    ({ run }) => ((run.outputs ?? {}) as { row?: InterpretRow }).row ?? [],
+  );
   return { rows, retries, prompt_sha256, error };
 }

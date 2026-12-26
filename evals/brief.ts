@@ -20,7 +20,7 @@ import {
 import { CompareQuerySchema } from "../src/shared/schemas.js";
 import { type EvalContext, REPO_ROOT } from "./context.js";
 import { blockLangSmith, type SuiteResult, withoutOnEndNoise } from "./interpret.js";
-import { runRecorded, usageOf } from "./record.js";
+import { type ModelCall, runRecorded, usageOf } from "./record.js";
 import { type BriefCase, type BriefRow, BriefRowSchema } from "./types.js";
 
 /** The listed strings, whatever else is wrong with the reply. */
@@ -38,8 +38,12 @@ export async function runBriefCases(opts: {
   concurrency: number;
   createChatModel: ChatModelFactory;
   env: NodeJS.ProcessEnv;
-  onCost?: (usd: number) => void;
+  onCall?: (call: ModelCall) => void;
+  /** Gets each row as soon as it is finished. */
+  onRow?: (row: BriefRow) => void;
   shouldStop?: () => boolean;
+  /** Once aborted, no case is started or tried again. */
+  signal?: AbortSignal;
   delaysMs?: readonly number[];
 }): Promise<SuiteResult<BriefRow>> {
   blockLangSmith();
@@ -90,11 +94,12 @@ export async function runBriefCases(opts: {
           createChatModel,
         }),
       {
-        onCall: (call) => opts.onCost?.(usageOf(system, [call]).cost_usd ?? 0),
+        onCall: opts.onCall,
         onRetry: () => {
           retries++;
         },
         delaysMs: opts.delaysMs,
+        signal: opts.signal,
       },
     );
     return BriefRowSchema.parse({
@@ -135,10 +140,13 @@ export async function runBriefCases(opts: {
   // `evaluate` logs a target's error and carries on, so keep the first one and stop here.
   let error: Error | undefined;
   const target = async (index: number) => {
-    if (error || opts.shouldStop?.()) return {};
+    if (error || opts.signal?.aborted || opts.shouldStop?.()) return {};
     try {
       const row = await jobs[index]?.();
-      if (row) rows.push(row);
+      if (row) {
+        rows.push(row);
+        opts.onRow?.(row);
+      }
     } catch (err) {
       error ??= err instanceof Error ? err : new Error(String(err));
     }
