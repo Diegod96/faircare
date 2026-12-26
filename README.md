@@ -54,6 +54,10 @@ pnpm ingest:charity-care --data-dir data/raw/phl-scratch
 
 Use `.env.example` as a reference and set the variables in the process environment. Leave `FAIRCARE_AI_MODEL` unset for zero LLM calls. Only optional policy OCR with `--parse-pdfs` or `--force-reparse` needs `LLAMA_CLOUD_API_KEY` on cache misses.
 
+## AI evals
+
+[`evals/`](evals/README.md) measures whether the optional AI search beats the same search with AI turned off, using labelled patient sentences and plain-code scoring. No AI model has been scored yet. `pnpm test` stays offline and never runs the live evals.
+
 ## Verified Free Public Data Sources (Dec 2026)
 - **CMS Hospital General Information (`xubh-q36u`):** `https://data.cms.gov/provider-data/api/1/datastore/query/xubh-q36u/0`
 - **CMS Complications & Deaths (`ynj2-r877`):** `https://data.cms.gov/provider-data/api/1/datastore/query/ynj2-r877/0`

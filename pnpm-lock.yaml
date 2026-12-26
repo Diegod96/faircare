@@ -90,6 +90,9 @@ importers:
       '@vitejs/plugin-react':
         specifier: ^6.3.1
         version: 6.3.1(vite@8.4.1(@types/node@26.6.11)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15))
+      langsmith:
+        specifier: 0.14.4
+        version: 0.14.4(@opentelemetry/api@1.10.0)(openai@7.69.0(undici@7.30.5)(zod@4.6.7))
       tailwindcss:
         specifier: ^4.3.5
         version: 4.3.5
