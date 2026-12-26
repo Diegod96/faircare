@@ -1,0 +1,13 @@
+{
+  "as_of": "2026-12-25",
+  "sources": [
+    "https://platform.claude.com/docs/en/about-claude/pricing",
+    "https://developers.openai.com/api/docs/pricing"
+  ],
+  "usd_per_million_tokens": {
+    "anthropic:claude-haiku-5-5": { "input": 0.1, "output": 0.5 },
+    "anthropic:claude-sonnet-5-5": { "input": 2, "output": 10 },
+    "openai:gpt-6-luna": { "input": 0.1, "output": 0.5 },
+    "openai:gpt-6.1-terra": { "input": 1, "output": 5 }
+  }
+}
