@@ -8,7 +8,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { runBriefCases } from "../evals/brief.js";
 import { loadBriefCases } from "../evals/cases-io.js";
 import { type EvalContext, REPO_ROOT } from "../evals/context.js";
-import { captureReplies, type ModelCall, spendOf } from "../evals/record.js";
+import { captureReplies, type ModelCall, priceOf, spendOf } from "../evals/record.js";
 import type { BriefCase } from "../evals/types.js";
 import type { ChatModelFactory } from "../src/server/ai-config.js";
 import { loadShoppableCms70Config } from "../src/server/app.js";
@@ -187,6 +187,13 @@ describe("runBriefCases", () => {
     expect(row).toMatchObject({ input_tokens: 2000, output_tokens: 200 });
     expect(calls).toHaveLength(2);
     expect(spendOf(SYSTEM, calls[0] as ModelCall)).toEqual({ usd: 0.00015, estimated: false });
+    // With no tokens reported, the prompt estimate and 1,500 output tokens both count.
+    const silent = { ...(calls[0] as ModelCall), input_tokens: null, output_tokens: null };
+    expect(spendOf(SYSTEM, { ...silent, estimated_input_tokens: 1_000 }).usd).toBeCloseTo(
+      spendOf(SYSTEM, { ...silent, estimated_input_tokens: 0 }).usd +
+        (1_000 * (priceOf(SYSTEM)?.input ?? 0)) / 1_000_000,
+      10,
+    );
   });
 
   it("reads OpenAI picks from its JSON text", async () => {

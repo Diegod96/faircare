@@ -346,7 +346,13 @@ function summary(run: RunFile, spend: Spend): string {
 const outPath = (created_at: string, file: string | undefined) =>
   resolve(file ?? join(REPO_ROOT, "tmp/evals", `${created_at.replaceAll(/[:.]/g, "-")}.json`));
 
-/** Writes the results file, then its readable reports next to it. */
+const partialPath = (out: string) => `${out}.partial.jsonl`;
+const reportPaths = (out: string) => {
+  const base = out.replace(/\.json$/, "");
+  return { report: `${base}.md`, readthrough: `${base}.readthrough.md` };
+};
+
+/** Writes the results file, then its readable reports next to it. Never replaces a file. */
 export function saveRun(
   run: RunFile,
   cases: RunCases,
@@ -355,24 +361,25 @@ export function saveRun(
 ): void {
   const out = outPath(run.meta.created_at, file);
   mkdirSync(dirname(out), { recursive: true });
+  const { report, readthrough } = reportPaths(out);
   // Saved before the reports, so a report problem can't lose answers that were paid for.
-  writeFileSync(out, `${JSON.stringify(run, null, 2)}\n`);
+  writeFileSync(out, `${JSON.stringify(run, null, 2)}\n`, { flag: "wx" });
   console.log(`Results: ${out}`);
 
-  const base = out.replace(/\.json$/, "");
   if (Object.keys(cases.interpret).length > 0 || cases.brief.length > 0) {
-    writeFileSync(`${base}.md`, renderReport(run, cases, extraWarnings));
-    console.log(`Report: ${base}.md`);
+    writeFileSync(report, renderReport(run, cases, extraWarnings), { flag: "wx" });
+    console.log(`Report: ${report}`);
   }
   if (cases.readthrough.length > 0) {
-    writeFileSync(`${base}.readthrough.md`, renderReadthrough(run, cases.readthrough));
-    console.log(`Read-through: ${base}.readthrough.md`);
+    writeFileSync(readthrough, renderReadthrough(run, cases.readthrough), { flag: "wx" });
+    console.log(`Read-through: ${readthrough}`);
   }
 }
 
-/** Fails before any call is paid for when the results could not be saved. */
-function checkOutput(out: string, partial: string): void {
-  const taken = [out, partial].find((path) => existsSync(path));
+/** Fails before any work, or any call is paid for, when the results could not be saved. */
+export function checkOutput(out: string): void {
+  const { report, readthrough } = reportPaths(out);
+  const taken = [out, partialPath(out), report, readthrough].find((path) => existsSync(path));
   if (taken) {
     throw new Error(
       `${taken} already exists. Move it or choose another --out. No model was called.`,
@@ -427,8 +434,8 @@ export async function runEvals(options: Options, given: Deps = {}): Promise<bool
   const stamp = runStamp();
   const out = outPath(stamp.created_at, options.out);
   // Every model answer is kept here until the results file is saved, in case the run can't finish.
-  const partial = `${out}.partial.jsonl`;
-  checkOutput(out, partial);
+  const partial = partialPath(out);
+  checkOutput(out);
   const keepRow = (row: InterpretRow | BriefRow) =>
     appendFileSync(partial, `${JSON.stringify(row)}\n`);
   const reportPartial = () => {
@@ -448,7 +455,7 @@ export async function runEvals(options: Options, given: Deps = {}): Promise<bool
     console.log(`\n${summary(run, spend)}\n`);
     saveRun(run, cases, out);
     rmSync(partial, { force: true });
-    if (!error) return true;
+    if (!error) return run.meta.stopped === null;
     const why = error instanceof Error ? error.message : String(error);
     console.error(`\n[ERROR] ${why}\nThe answers above were saved, but this run is incomplete.`);
     return false;

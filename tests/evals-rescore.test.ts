@@ -190,7 +190,7 @@ describe("rescore", () => {
     await expect(replay()).rejects.toThrow(/don't have these cases from the run: gone/);
 
     save(before);
-    await expect(rescore(file, { out: file })).rejects.toThrow("would overwrite");
+    await expect(rescore(file, { out: file })).rejects.toThrow("already exists");
 
     writeCases([...CASES, makeCase("three", "new")]);
     await expect(replay()).rejects.toThrow(/interpret\.dev\.jsonl changed since this run/);

@@ -204,9 +204,7 @@ function warnings(
     out.push("The run stopped early because it reached its cost limit. Don't publish it.");
   }
   if (meta.stopped === "error") {
-    out.push(
-      "The run stopped early because of an error, so answers are missing. Don't publish it.",
-    );
+    out.push("The run stopped before it finished, so answers are missing. Don't publish it.");
   }
   if (meta.limit !== null) {
     out.push(
@@ -652,7 +650,7 @@ export function renderReadthrough(run: RunFile, cases: ReadthroughCase[]): strin
     ...(run.meta.rescored_from === null ? [] : [`**${rescoreNote(run.meta.rescored_from)}**`]),
     ...(run.meta.stopped
       ? [
-          `**The run stopped early ${run.meta.stopped === "error" ? "because of an error" : "at its cost limit"}, so some answers are missing.**`,
+          `**The run stopped ${run.meta.stopped === "error" ? "before it finished" : "at its cost limit"}, so some answers are missing.**`,
         ]
       : []),
     ...blocks,
@@ -683,7 +681,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     }
     if (splits.includes("readthrough")) parts.push(renderReadthrough(run, cases.readthrough));
     const markdown = parts.join("\n");
-    if (values.out) await writeFile(values.out, markdown);
+    if (values.out) await writeFile(values.out, markdown, { flag: "wx" });
     else process.stdout.write(markdown);
   } catch (err) {
     console.error(err instanceof Error ? err.message : err);

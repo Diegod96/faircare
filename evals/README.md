@@ -44,7 +44,7 @@ OPENAI_API_KEY=
 FAIRCARE_DATA_DIR=data/raw/phl
 ```
 
-The snapshot needs catalog lists (`pnpm catalog:lists`). Set a low spending limit on both keys.
+The snapshot needs catalog lists (`pnpm catalog:lists`). The labels were checked against snapshot `refresh-20261212T005802824Z`; scores on other data aren't comparable. Set a low spending limit on both keys.
 
 ## Run
 
@@ -72,9 +72,11 @@ After changing catalog search or insurer matching, replay the answers you alread
 pnpm eval:rescore tmp/evals/<run>.json
 ```
 
+To build a report again, for example after checking labels, run `pnpm eval:report tmp/evals/<run>.json --out <new file>.md`.
+
 It proves nothing about a changed prompt or model; those need a live run. It refuses if the case files have changed since the run.
 
-`--max-cost` stops new cases once the budget is spent. A call that times out reports no cost, so the runner counts a cautious estimate for it. Press Ctrl-C once to stop and save the answers so far; if the run dies, they are in `<result>.partial.jsonl`. `--out` never overwrites an existing file.
+`--max-cost` stops new cases once the budget is spent. A call that times out reports no cost, so the runner counts a cautious estimate for it. Press Ctrl-C once to stop and save the answers so far; if the run dies, they are in `<result>.partial.jsonl`, one answer per line, for reading by hand. No command overwrites an existing file.
 
 Costs are estimates until the first live run. Results and a readable report go to `tmp/evals/`, which git ignores.
 

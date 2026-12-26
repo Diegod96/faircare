@@ -378,7 +378,7 @@ describe("failures", () => {
       [HAIKU, "one"],
     ]);
     expect(printed("error")).toContain("the API key was rejected (HTTP 401)");
-    expect(readFileSync(join(casesDir, "run.md"), "utf8")).toContain("because of an error");
+    expect(readFileSync(join(casesDir, "run.md"), "utf8")).toContain("stopped before it finished");
   });
 
   /** OpenAI's real adapter over a scripted global fetch, as in a live run. */
@@ -469,7 +469,7 @@ describe("a used-up budget", () => {
   const LIMIT = "limits. You will regain access on 2027-01-01 at 00:00 UTC.";
   const openAiError = (code: string, message = "Budget."): Reply => ({
     status: 429,
-    body: { error: { code, message, type: "insufficient_quota", param: null } },
+    body: { error: { code, message, type: "billing_error", param: null } },
   });
   /** Either provider's real adapter over the same scripted replies. */
   const provider = (system: string, ...replies: Reply[]) => {
@@ -652,7 +652,7 @@ describe("keeping paid answers", () => {
 
   it("keeps the partial file, and says where it is, when saving fails", async () => {
     const { createChatModel } = duringSecondCall(() => mkdirSync(out));
-    await expect(evaluateWith(createChatModel, oneAtATime)).rejects.toThrow("EISDIR");
+    await expect(evaluateWith(createChatModel, oneAtATime)).rejects.toThrow("EEXIST");
     expect(partialIds()).toEqual(["one", "two"]);
     expect(printed("error")).toContain(partial());
   });
@@ -698,10 +698,11 @@ describe("keeping paid answers", () => {
 
   it("doesn't sit out a retry wait after Ctrl-C", async () => {
     const busy = { ...failure(429), headers: { "retry-after": "30" } };
-    const { createChatModel } = scripted(busy);
+    const { fetch, createChatModel } = scripted(busy);
     setTimeout(() => process.emit("SIGINT", "SIGINT"), 300);
     const run = await evaluateWith(createChatModel, oneAtATime);
     expect(run.interpret).toMatchObject([{ case_id: "one", failure: "service_error" }]);
+    expect(fetch).toHaveBeenCalledTimes(1);
   });
 
   it("leaves Ctrl-C alone and writes no partial file without a model", async () => {
@@ -717,6 +718,15 @@ describe("keeping paid answers", () => {
     await expect(evaluateWith(createChatModel)).rejects.toThrow(/run\.json already exists/);
     expect(fetch).not.toHaveBeenCalled();
     expect(readFileSync(out, "utf8")).toBe("earlier");
+  });
+
+  it("never overwrites an earlier report", async () => {
+    const report = out.replace(/\.json$/, ".md");
+    writeFileSync(report, "earlier");
+    const { fetch, createChatModel } = scripted(answer());
+    await expect(evaluateWith(createChatModel)).rejects.toThrow(/run\.md already exists/);
+    expect(fetch).not.toHaveBeenCalled();
+    expect(readFileSync(report, "utf8")).toBe("earlier");
   });
 
   it.each<[string, () => void, RegExp]>([

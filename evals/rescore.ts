@@ -20,7 +20,7 @@ import {
 import { closeContext, type EvalContext, openContext } from "./context.js";
 import { runInterpretCases } from "./interpret.js";
 import { loadEvalEnv } from "./keys.js";
-import { runStamp, saveRun } from "./run.js";
+import { checkOutput, runStamp, saveRun } from "./run.js";
 import { type InterpretRow, type RunFile, RunFileSchema } from "./types.js";
 
 /** Loads the cases a run used, or explains why its answers can't be scored against them. */
@@ -106,9 +106,7 @@ export async function rescore(
   file: string,
   opts: { out?: string; env?: NodeJS.ProcessEnv; casesDir?: string } = {},
 ): Promise<RunFile> {
-  if (opts.out && resolve(opts.out) === resolve(file)) {
-    throw new Error("--out would overwrite the recorded run. Choose another path.");
-  }
+  if (opts.out) checkOutput(resolve(opts.out));
   const recorded = RunFileSchema.parse(JSON.parse(readFileSync(file, "utf8")));
   const cases = matchingCases(recorded, opts.casesDir ?? CASES_DIR);
   const stamp = runStamp();

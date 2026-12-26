@@ -1146,9 +1146,9 @@ describe("reports", () => {
     }));
     const run = makeRun({ stopped: "error" }, [...baseline, ...model], [makeBrief("b1")]);
     const report = renderReport(run, cases, { brief: planned });
-    expect(report).toContain("stopped early because of an error");
+    expect(report).toContain("stopped before it finished");
     expect(report).toContain("No model reached these call-question checks: b2.");
-    expect(renderReadthrough(run, [])).toContain("because of an error");
+    expect(renderReadthrough(run, [])).toContain("stopped before it finished");
   });
 
   it("counts the calls whose cost is unknown, even inside a brief with a known cost", () => {
