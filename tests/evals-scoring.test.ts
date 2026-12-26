@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { scoreBrief } from "../evals/brief-score.js";
 import { loadInterpretCases, type RunCases } from "../evals/cases-io.js";
 import { renderReport as render, renderReadthrough, unknownCosts } from "../evals/report.js";
@@ -22,6 +22,9 @@ import {
   type RunFile,
   RunFileSchema,
 } from "../evals/types.js";
+
+// Some reports are rendered many times over, which is slow on CI.
+vi.setConfig({ testTimeout: 20_000 });
 
 const MODEL = "test:model-a";
 const OTHER = "test:model-b";

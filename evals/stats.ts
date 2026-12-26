@@ -61,20 +61,26 @@ export function bootstrap(
   const groups = [...byGroup.values()];
   if (groups.length === 0) return null;
   const random = seededRandom(seed);
-  const means = Array.from({ length: samples }, () => {
+  // Typed arrays: a report runs this dozens of times, and sorting plain arrays was the slow part.
+  const sums = Float64Array.from(groups, (g) => g.sum);
+  const sizes = Float64Array.from(groups, (g) => g.n);
+  const means = new Float64Array(samples);
+  for (let s = 0; s < samples; s++) {
     let sum = 0;
     let n = 0;
     for (let i = 0; i < groups.length; i++) {
-      const g = groups[Math.floor(random() * groups.length)] as { sum: number; n: number };
-      sum += g.sum;
-      n += g.n;
+      const pick = Math.floor(random() * groups.length);
+      sum += sums[pick] as number;
+      n += sizes[pick] as number;
     }
-    return sum / n;
-  });
+    means[s] = sum / n;
+  }
+  means.sort();
+  const at = (p: number) => means[Math.max(0, Math.ceil(p * samples) - 1)] as number;
   const tail = (1 - confidence) / 2;
   // Averages of thirds can miss zero by 1e-17, which would read as a real gain.
-  const clean = (x: number | null) => Number((x as number).toFixed(12));
-  return { lo: clean(percentile(means, tail)), hi: clean(percentile(means, 1 - tail)) };
+  const clean = (x: number) => Number(x.toFixed(12));
+  return { lo: clean(at(tail)), hi: clean(at(1 - tail)) };
 }
 
 /**
