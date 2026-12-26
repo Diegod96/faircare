@@ -76,7 +76,13 @@ export function bootstrap(
     means[s] = sum / n;
   }
   means.sort();
-  const at = (p: number) => means[Math.max(0, Math.ceil(p * samples) - 1)] as number;
+  const at = (p: number) => {
+    // Subtracting confidence can put an integer rank just above it (250.00000000000023).
+    const rank = p * samples;
+    const nearest = Math.round(rank);
+    const stable = Math.abs(rank - nearest) <= Number.EPSILON * samples ? nearest : rank;
+    return means[Math.max(0, Math.ceil(stable) - 1)] as number;
+  };
   const tail = (1 - confidence) / 2;
   // Averages of thirds can miss zero by 1e-17, which would read as a real gain.
   const clean = (x: number) => Number(x.toFixed(12));
