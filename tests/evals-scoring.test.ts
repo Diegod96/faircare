@@ -10,6 +10,7 @@ import {
   mcnemarExact,
   median,
   percentile,
+  seededRandom,
   wilson95,
 } from "../evals/stats.js";
 import {
@@ -138,6 +139,35 @@ describe("statistics", () => {
     // The same 20 passes in 4 groups carry far less information.
     expect(wide).toEqual({ lo: 0, hi: 1 });
     expect(bootstrap([])).toBeNull();
+  });
+
+  it.each([
+    // Models, then the one-based nearest ranks for the two adjusted tails.
+    [1, 250, 9750],
+    [2, 125, 9875],
+    [3, 84, 9917],
+    [4, 63, 9938],
+    [5, 50, 9950],
+    [8, 32, 9969],
+  ])("uses the nearest ranks for %i model(s)", (models, lo, hi) => {
+    // Distinct means around the cutoffs make a one-rank error observable.
+    const values = Array.from({ length: 16 }, (_, i) => ({
+      group: String(i),
+      value: (i / 16) ** 4,
+    }));
+    const random = seededRandom(42);
+    const means = Array.from({ length: 10_000 }, () => {
+      let sum = 0;
+      for (let i = 0; i < values.length; i++) {
+        sum += (Math.floor(random() * values.length) / values.length) ** 4;
+      }
+      return sum / values.length;
+    }).sort((a, b) => a - b);
+    const at = (rank: number) => Number(means[rank - 1]?.toFixed(12));
+    expect(bootstrap(values, { confidence: 1 - 0.05 / models, seed: 42 })).toEqual({
+      lo: at(lo),
+      hi: at(hi),
+    });
   });
 
   it("doesn't let rounding turn a zero into a gain", () => {
@@ -892,7 +922,7 @@ describe("reports", () => {
       "| AI off | 25% (10% to 49%) | 15% (5% to 39%) | 30% (6% to 52%) | n/a | n/a | +65 (+45 to +84) | +65 (+43 to +88) |",
       "| Hand-tuned terms | 90% (67% to 98%) | 85% (61% to 95%) | 95% (73% to 99%) | +65 (+45 to +84) | +65 (+43 to +88) | n/a | n/a |",
       "| test:model-b | 50% (22% to 74%) | 40% (12% to 67%) | 55% (28% to 78%) | +25 (+10 to +41) | +25 (+9 to +44) | +40 (+14 to +71) | +40 (+14 to +71) |",
-      "| test:model-a | 80% (56% to 93%) | 70% (44% to 90%) | 85% (61% to 95%) | +55 (+35 to +75) | +55 (+35 to +78) | +10 (0 to +26) | +10 (0 to +26) |",
+      "| test:model-a | 80% (56% to 93%) | 70% (44% to 90%) | 85% (61% to 95%) | +55 (+35 to +75) | +55 (+33 to +78) | +10 (0 to +26) | +10 (0 to +26) |",
     ]);
     expect(tableAt("| First model").slice(0, 3)).toEqual([
       "| First model | Second model | Only first right | Only second right | Chance of luck |",
@@ -925,6 +955,17 @@ describe("reports", () => {
     expect(single).not.toContain("top scorer");
   });
 
+  it("reports no clear difference when exactly 250 of 10,000 gains are nonpositive", () => {
+    const many = Array.from({ length: 28 }, (_, i) => makeCase(`m${i}`));
+    const rows = many.flatMap((c, i) => [
+      baselineRow(c.id, { codes: i >= 12 && i < 16 ? [RIGHT] : WRONG }),
+      makeRow(c.id, { codes: i < 12 ? [RIGHT] : WRONG }),
+    ]);
+    expect(renderReport(makeRun({}, rows), many)).toContain(
+      "**No clear difference.** test:model-a got the whole search right on 43% of 28 held-back questions, versus 14% with AI off on the same questions: +29 (0 to +54) points.",
+    );
+  });
+
   it("needs the widened range, not just any gain, to clear zero", () => {
     const many = Array.from({ length: 24 }, (_, i) => makeCase(`m${i}`));
     const run = (gained: number, lost: number, systems: string[]) =>
@@ -955,8 +996,9 @@ describe("reports", () => {
     expect(headline(fourRun())).toContain("**Yes.** test:model-a, the top scorer of 2 models");
     // The better model lost an answer, so the other one is judged, alone.
     const short = fourSystems.filter((r) => r.system !== MODEL || r.case_id !== "q19");
-    expect(headline(fourRun({}, short))).toMatch(/\*\* test:model-b got/);
-    expect(headline(fourRun({}, short))).not.toContain("top scorer");
+    const shortHeadline = headline(fourRun({}, short));
+    expect(shortHeadline).toMatch(/\*\* test:model-b got/);
+    expect(shortHeadline).not.toContain("top scorer");
     const broken = fourSystems.map((r) =>
       r.system === MODEL && r.case_id === "q19" ? failedRow("q19", "service_error") : r,
     );
@@ -968,8 +1010,9 @@ describe("reports", () => {
       fourRun({ stopped: "error" }),
       fourRun({ limit: 20 }),
     ]) {
-      expect(headline(run)).toContain("**Can't say.**");
-      expect(headline(run)).not.toMatch(/top scorer|\*\*Yes|got the whole search right/);
+      const result = headline(run);
+      expect(result).toContain("**Can't say.**");
+      expect(result).not.toMatch(/top scorer|\*\*Yes|got the whole search right/);
     }
   });
 
