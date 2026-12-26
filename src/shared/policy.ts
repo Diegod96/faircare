@@ -1,5 +1,14 @@
 // Imported at runtime by the browser app: keep this module free of dependencies (especially zod).
 
+export function isDrugHcpcs(code: { code_type: string; billing_code: string }) {
+  return code.code_type === "HCPCS" && /^[JQC]\d{4}$/.test(code.billing_code);
+}
+
+/** A populated cohort without a median retains file evidence only. */
+export function unrankedPrices(c: { price_cohort_n: number; cohort_p50: number | null }) {
+  return c.price_cohort_n > 0 && c.cohort_p50 === null;
+}
+
 export const AMOUNT_BASES = [
   "negotiated_dollar",
   "v3_allowed_median",
@@ -49,3 +58,18 @@ export const COMPARABILITY_POLICY_V1 = {
     "code_set_signature",
   ],
 } as const;
+
+export function billingScopeNote(billingClass: (typeof BILLING_CLASSES)[number], relaxed: boolean) {
+  if (relaxed)
+    return "Billing classes may vary. Ask which facility and professional fees are included and which are billed separately.";
+  switch (billingClass) {
+    case "facility":
+      return "These are facility rates. Professional fees may be billed separately.";
+    case "professional":
+      return "These are professional rates. Facility fees may be billed separately.";
+    case "both":
+      return "These rates cover facility and professional services. Confirm which clinicians may still bill separately.";
+    case "unknown":
+      return "The billing class is unspecified. Ask which facility and professional fees are included and which are billed separately.";
+  }
+}

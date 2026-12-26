@@ -1,6 +1,12 @@
 import type { AmountBasis } from "../shared/ingest-schemas.js";
 import { AMOUNT_BASES, BILLING_CLASSES, SETTINGS } from "../shared/policy.js";
-import type { CatalogResult, QualityMeasure, RelaxableField } from "../shared/schemas.js";
+import type {
+  CatalogResult,
+  ComparisonResult,
+  HospitalResult,
+  QualityMeasure,
+  RelaxableField,
+} from "../shared/schemas.js";
 import type { CompareParams } from "./api.js";
 
 export type Procedure = CatalogResult["procedures"][number];
@@ -130,21 +136,40 @@ export function formatRelaxedBadge(badge: string): string {
   return `${formatRelaxableField(dim)}: ${show(value)} (you asked for ${show(requested)})`;
 }
 
+export const qualityUnits = {
+  stars_1_to_5: "of 5 stars",
+  percent: "%",
+  rate_per_1000: "per 1,000",
+  linear_mean_0_100: "of 100",
+  ratio: "(ratio)",
+} as const;
+
+export function formatQualityValue(value: string, unit: QualityMeasure["score_unit"]) {
+  return value + (unit === "percent" ? "" : " ") + qualityUnits[unit];
+}
+
 export function formatQualityScore(q: QualityMeasure | null): string {
-  if (!q || q.score_numeric === null) return "Not rated";
-  const s = q.score_raw ?? String(q.score_numeric);
-  switch (q.score_unit) {
-    case "stars_1_to_5":
-      return `${s} of 5 stars`;
-    case "percent":
-      return `${s}%`;
-    case "rate_per_1000":
-      return `${s} per 1,000`;
-    case "linear_mean_0_100":
-      return `${s} of 100`;
-    default:
-      return `${s} (ratio)`;
-  }
+  if (!q || q.score_numeric === null) return "No rating for this measure";
+  const raw = q.score_raw?.trim();
+  const value = raw && Number(raw) === q.score_numeric ? raw : String(q.score_numeric);
+  return formatQualityValue(value, q.score_unit);
+}
+
+export function qualityContext(q: QualityMeasure) {
+  return `CMS · ${q.measure_label} · ${q.scope === "hospital_wide" ? "Hospital-wide" : "Procedure-specific"} · ${formatReportingPeriod(q.reporting_period)}`;
+}
+
+export function unrankedPrices(c: ComparisonResult) {
+  return c.price_cohort_n > 0 && c.cohort_p50 === null;
+}
+
+export function publishedAmount(h: HospitalResult, unranked: boolean) {
+  if (!unranked) return `Median published rate: ${formatUsd(h.mrf_median_usd)}`;
+  const range =
+    h.mrf_min_usd === h.mrf_max_usd
+      ? formatUsd(h.mrf_min_usd)
+      : `${formatUsd(h.mrf_min_usd)}–${formatUsd(h.mrf_max_usd)}`;
+  return `Published amounts: ${range}. Drug units differ or are missing. No unit conversion.`;
 }
 
 export const formatDirection = (q: Pick<QualityMeasure, "direction">) =>
@@ -176,7 +201,9 @@ export function compareContextLabel(p: CompareParams, includeCoverage = true): s
       ? [formatPayer(p.payer_canonical, p.line_of_business), formatAmountBasis(p.amount_basis)]
       : []),
     formatSetting(p.setting),
-    formatBillingClass(p.billing_class),
+    p.relaxed_dimensions.includes("billing_class")
+      ? "Billing classes may vary"
+      : formatBillingClass(p.billing_class),
     ...(p.modifiers !== null && !p.relaxed_dimensions.includes("modifiers")
       ? [`Billing modifiers: ${p.modifiers}`]
       : []),
@@ -318,10 +345,14 @@ function pickMeasure(catalog: CatalogResult) {
 const asEnum = <T extends string>(values: readonly string[], allowed: readonly T[]) =>
   values.filter((v): v is T => (allowed as readonly string[]).includes(v));
 
+export const hasSupportedBasis = (proc: Procedure) =>
+  proc.available_amount_bases.some((basis) => AMOUNT_BASES.some((value) => value === basis));
+
 /** First CMS-70 procedure with the most price files, else the catalog's first procedure. */
 export function pickInitialProcedure(catalog: CatalogResult): Procedure | undefined {
-  const cms70 = catalog.procedures.filter((p) => p.is_cms70);
-  if (cms70.length === 0) return catalog.procedures[0];
+  const supported = catalog.procedures.filter(hasSupportedBasis);
+  const cms70 = supported.filter((p) => p.is_cms70);
+  if (cms70.length === 0) return supported[0];
   return cms70.reduce((best, p) => (p.available_mrf_count > best.available_mrf_count ? p : best));
 }
 
@@ -391,7 +422,8 @@ export function syncParamsForProcedure(
   catalog: Pick<CatalogResult, "payers" | "measures">,
 ): SearchParams {
   const context = contextForProcedure(proc, catalog, prev);
-  return context ? syncParamsForDrugBilling(context, proc) : prev;
+  if (!context) throw new Error("Comparison unavailable for this procedure.");
+  return syncParamsForDrugBilling(context, proc);
 }
 
 export function revalidateSearchParams(
@@ -414,6 +446,8 @@ export function revalidateSearchParams(
   // A sole option may have been selected explicitly on an earlier snapshot.
   // Carry that intent only within the same billing context.
   const sameContext =
+    prev.code_type === next.code_type &&
+    prev.billing_code === next.billing_code &&
     prev.payer_canonical === next.payer_canonical &&
     prev.line_of_business === next.line_of_business &&
     prev.amount_basis === next.amount_basis &&

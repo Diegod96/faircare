@@ -1,6 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import { compareContextLabel } from "../format.js";
-import { parseSaved, readSaved, SAVED_KEY, type SavedEntry, writeSaved } from "../saved.js";
+import {
+  describeChoices,
+  parseSaved,
+  readSaved,
+  SAVED_KEY,
+  type SavedEntry,
+  writeSaved,
+} from "../saved.js";
 
 export type SaveResult = "saved" | "already" | "failed";
 
@@ -42,6 +49,7 @@ export function SavedComparisons(props: {
   onOpen: (link: string) => void;
   onRemove: (item: string) => boolean;
 }) {
+  const entries = props.items.map(parseSaved);
   const summaryRef = useRef<HTMLElement>(null);
   const [failed, setFailed] = useState(false);
   return (
@@ -66,8 +74,20 @@ export function SavedComparisons(props: {
           >
             {props.items.map((item, i) => {
               const earlierCopies = props.items.slice(0, i).filter((x) => x === item).length;
-              const entry = parseSaved(item);
+              const entry = entries[i];
+              const repeatedName =
+                entry && entries.some((other, index) => index !== i && other?.name === entry.name);
               const context = entry && compareContextLabel(entry.comparison.params);
+              const choices = entry ? describeChoices(entry.comparison) : [];
+              const details = choices
+                .filter(([label]) =>
+                  ["Quality measure", "Rate methodology", "Comparability"].includes(label),
+                )
+                .map(([label, value]) => `${label}: ${value}`)
+                .join(" · ");
+              const label =
+                entry &&
+                `${entry.name}, ${context}, ${details}, snapshot ${entry.comparison.snapshot_id}, item ${i + 1}`;
               return (
                 <li
                   key={`${earlierCopies}:${item}`}
@@ -79,6 +99,7 @@ export function SavedComparisons(props: {
                         <a
                           className="link"
                           href={entry.link}
+                          aria-label={repeatedName && label ? label : undefined}
                           onClick={(e) => {
                             // Following the link already in the address bar fires no hashchange.
                             if (e.currentTarget.hash === window.location.hash)
@@ -88,6 +109,18 @@ export function SavedComparisons(props: {
                           {entry.name}
                         </a>
                         <p className="text-slate-600 dark:text-slate-300">{context}</p>
+                        <p>{details}</p>
+                        <details>
+                          <summary className="filter-toggle">All saved choices</summary>
+                          <dl>
+                            {choices.map(([field, value]) => (
+                              <div key={field}>
+                                <dt className="inline font-medium">{field}: </dt>
+                                <dd className="inline">{value}</dd>
+                              </div>
+                            ))}
+                          </dl>
+                        </details>
                         <p className="text-xs text-slate-600 dark:text-slate-300">
                           Saved{" "}
                           {new Date(entry.saved_at).toLocaleDateString("en-US", {
@@ -108,9 +141,7 @@ export function SavedComparisons(props: {
                   <button
                     type="button"
                     className="btn-secondary"
-                    aria-label={
-                      entry ? `Delete ${entry.name}, ${context}` : "Delete unreadable comparison"
-                    }
+                    aria-label={entry ? `Delete ${label}` : `Delete unreadable comparison ${i + 1}`}
                     onClick={() => {
                       setFailed(!props.onRemove(item));
                       summaryRef.current?.focus();

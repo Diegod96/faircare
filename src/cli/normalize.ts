@@ -17,6 +17,7 @@ import {
   type RateRow,
   type Setting,
 } from "../shared/ingest-schemas.js";
+import { isDrugHcpcs } from "../shared/policy.js";
 
 // ---------------------------------------------------------------------------
 // Schema version
@@ -294,8 +295,6 @@ const NON_CLINICAL_CODE_TYPES: ReadonlySet<string> = new Set(["CDM", "LOCAL", "R
 function isFdaNdc(billingCode: string): boolean {
   return /^\d{10,11}$/.test(billingCode.replace(/-/g, ""));
 }
-
-const DRUG_HCPCS = /^[JQC]\d{4}$/;
 
 function normalizeCodeType(raw: string): string {
   return raw
@@ -778,9 +777,7 @@ export class MrfRowEmitter {
       (drugUnit === "1" || drugUnit === "1.0") &&
       drugType?.toUpperCase() === "EA" &&
       !codes.codes.some(
-        (c) =>
-          (c.code_type === "NDC" && isFdaNdc(c.billing_code)) ||
-          (c.code_type === "HCPCS" && DRUG_HCPCS.test(c.billing_code)),
+        (c) => (c.code_type === "NDC" && isFdaNdc(c.billing_code)) || isDrugHcpcs(c),
       )
     ) {
       drugUnit = null;

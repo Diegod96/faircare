@@ -277,11 +277,11 @@ describe("HospitalMap", () => {
     expect(t).not.toMatch(/best|winner/i);
   });
 
-  it("shows an unrated badge for unrated specialty hospitals", () => {
+  it("reports a missing measure without inferring a hospital specialty", () => {
     const c = cohort(false);
     const t = text(map(c, hospitalKey(c.unrated_hospitals[0] as HospitalResult)));
-    expect(t).toContain("No CMS acute-care rating");
-    expect(t).toContain("Unrated specialty");
+    expect(t).toContain("No rating for this measure");
+    expect(t).not.toContain("Unrated specialty");
     expect(t).toContain("Median published rate: $900.00");
   });
 

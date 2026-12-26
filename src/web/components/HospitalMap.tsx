@@ -7,7 +7,14 @@ import {
 } from "@vis.gl/react-maplibre";
 import { Component, type ReactNode, useEffect, useRef, useState } from "react";
 import type { ComparisonResult, HospitalResult } from "../../shared/schemas.js";
-import { formatDirection, formatQualityScore, formatUsd } from "../format.js";
+import {
+  formatDirection,
+  formatQualityScore,
+  publishedAmount,
+  qualityContext,
+  unrankedPrices,
+} from "../format.js";
+import { useHospitalNavigation } from "./hospitalNavigation.js";
 import { hospitalKey } from "./ParetoChart.js";
 
 export type MapStatus = "ready" | "offline";
@@ -101,23 +108,28 @@ export class MapErrorBoundary extends Component<
 
 function qualityText({ quality }: HospitalResult) {
   return quality && quality.score_numeric !== null
-    ? `Quality: ${formatQualityScore(quality)} (${formatDirection(quality)})`
+    ? `Quality: ${formatQualityScore(quality)} (${formatDirection(quality)}) · ${qualityContext(quality)}`
     : null;
 }
 
-function HospitalSummary({ h, distinguishable }: { h: HospitalResult; distinguishable: boolean }) {
-  const frontier = frontierStatus(h, distinguishable);
+function HospitalSummary({
+  h,
+  distinguishable,
+  unranked,
+}: {
+  h: HospitalResult;
+  distinguishable: boolean;
+  unranked: boolean;
+}) {
+  const frontier = !unranked && frontierStatus(h, distinguishable);
   return (
     <div className="space-y-1 rounded-lg border border-teal-600 bg-teal-50 p-3 text-sm dark:bg-teal-950">
       <p className="font-semibold">
         {h.hospital_name}
         {h.health_system ? ` · ${h.health_system}` : ""}
       </p>
-      <p>Median published rate: {formatUsd(h.mrf_median_usd)}</p>
-      <p>
-        {qualityText(h) ?? "No CMS acute-care rating"}
-        {h.quality?.score_numeric == null && <span className="chip ml-2">Unrated specialty</span>}
-      </p>
+      <p>{publishedAmount(h, unranked)}</p>
+      <p>{qualityText(h) ?? "No rating for this measure"}</p>
       {frontier && <p>{frontier}</p>}
     </div>
   );
@@ -139,8 +151,10 @@ export function HospitalMap({
   const [attempt, setAttempt] = useState(0);
   const [canMount, setCanMount] = useState(false);
   const mapRef = useRef<MapRef>(null);
-  const distinguishable = comparison.quality_distinguishable;
+  const unranked = unrankedPrices(comparison);
+  const distinguishable = !unranked && comparison.quality_distinguishable;
   const all = [...comparison.hospitals, ...comparison.unrated_hospitals];
+  const navigate = useHospitalNavigation(all.map(hospitalKey), selectedKey);
   const plottable = getPlottableHospitals(comparison);
   const bounds = computeMapBounds(plottable);
   const unlocated = all.length - plottable.length;
@@ -168,11 +182,18 @@ export function HospitalMap({
     prevSelectedRef.current = selectedKey;
     const map = mapRef.current;
     if (!map) return;
+    const motion = window.matchMedia("(prefers-reduced-motion: reduce)").matches
+      ? { duration: 0 }
+      : {};
     if (boundsChanged) {
-      if (bounds) map.fitBounds(bounds, FIT_OPTIONS);
-      else map.easeTo({ center: [PHILADELPHIA_CENTER.longitude, PHILADELPHIA_CENTER.latitude] });
+      if (bounds) map.fitBounds(bounds, { ...FIT_OPTIONS, ...motion });
+      else
+        map.easeTo({
+          ...motion,
+          center: [PHILADELPHIA_CENTER.longitude, PHILADELPHIA_CENTER.latitude],
+        });
     } else if (selectedChanged && selectedPoint) {
-      map.easeTo({ center: [selectedPoint.longitude, selectedPoint.latitude] });
+      map.easeTo({ ...motion, center: [selectedPoint.longitude, selectedPoint.latitude] });
     }
   }, [boundsKey, selectedKey, selectedPoint, bounds]);
 
@@ -234,9 +255,10 @@ export function HospitalMap({
                       <button
                         type="button"
                         aria-pressed={isSelected}
-                        aria-label={`${h.hospital_name}, ${formatUsd(h.mrf_median_usd)}`}
+                        tabIndex={-1}
+                        aria-label={`${h.hospital_name}, ${publishedAmount(h, unranked)}`}
                         onClick={() => onSelect(key)}
-                        className={`block size-4 rounded-full border-2 border-white shadow focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 ${KIND_DOT[markerKind(h, distinguishable)]} ${
+                        className={`block size-6 rounded-full border-2 border-white shadow focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 ${KIND_DOT[markerKind(h, distinguishable)]} ${
                           isSelected ? "ring-4 ring-teal-500" : ""
                         }`}
                       />
@@ -257,11 +279,11 @@ export function HospitalMap({
                       {selectedPoint.hospital_name}
                     </p>
                     <p className="text-xs text-slate-700">
-                      Median published rate: {formatUsd(selectedPoint.mrf_median_usd)}
+                      {publishedAmount(selectedPoint, unranked)}
                     </p>
                     <p className="text-xs text-slate-700">
-                      {qualityText(selectedPoint) ?? "Unrated specialty"}
-                      {frontierStatus(selectedPoint, distinguishable)
+                      {qualityText(selectedPoint) ?? "No rating for this measure"}
+                      {!unranked && frontierStatus(selectedPoint, distinguishable)
                         ? ` · ${frontierStatus(selectedPoint, distinguishable)}`
                         : ""}
                     </p>
@@ -273,7 +295,7 @@ export function HospitalMap({
         )
       )}
       <ul className="flex flex-wrap gap-x-3 gap-y-1 text-xs text-slate-600 dark:text-slate-300">
-        {distinguishable && (
+        {distinguishable && all.some((h) => h.pareto_nondominated === true) && (
           <li className="flex items-center gap-1">
             <span aria-hidden="true" className={`size-2.5 rounded-full ${KIND_DOT.frontier}`} />
             On frontier
@@ -285,17 +307,26 @@ export function HospitalMap({
         </li>
         <li className="flex items-center gap-1">
           <span aria-hidden="true" className={`size-2.5 rounded-full ${KIND_DOT.unrated}`} />
-          Unrated specialty
+          No rating for this measure
         </li>
       </ul>
-      {selected && <HospitalSummary h={selected} distinguishable={distinguishable} />}
       {unlocated > 0 && (
         <p className="text-xs text-slate-500 dark:text-slate-400">
           {unlocated} hospital{unlocated === 1 ? "" : "s"} without map coordinates{" "}
           {unlocated === 1 ? "is" : "are"} still listed below.
         </p>
       )}
-      <ul aria-label="Hospitals on the map" className="flex flex-wrap gap-2 text-sm">
+      {all.length > 6 && (
+        <p className="text-sm">Use arrow keys to move between hospitals. Press Enter to select.</p>
+      )}
+      <ul
+        aria-label={
+          status === "offline" || unlocated > 0
+            ? "Hospitals in this comparison"
+            : "Hospitals on the map"
+        }
+        className="flex flex-wrap gap-2 text-sm"
+      >
         {all.map((h) => {
           const key = hospitalKey(h);
           const isSelected = key === selectedKey;
@@ -304,10 +335,11 @@ export function HospitalMap({
               <button
                 type="button"
                 aria-pressed={isSelected}
+                {...navigate(key)}
                 onClick={() => onSelect(key)}
-                className={`flex max-w-full items-center gap-1.5 rounded-full border px-2.5 py-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 ${
+                className={`flex min-h-11 max-w-full items-center font-medium gap-1.5 rounded-full border px-2.5 py-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 ${
                   isSelected
-                    ? "border-teal-600 bg-teal-50 font-medium dark:bg-teal-950"
+                    ? "border-teal-600 bg-teal-50 dark:bg-teal-950"
                     : "border-slate-300 dark:border-slate-700"
                 }`}
               >
@@ -322,6 +354,11 @@ export function HospitalMap({
         })}
         {all.length === 0 && <li>No hospitals to place on the map for this search.</li>}
       </ul>
+      <div aria-live="polite">
+        {selected && (
+          <HospitalSummary h={selected} distinguishable={distinguishable} unranked={unranked} />
+        )}
+      </div>
     </section>
   );
 }

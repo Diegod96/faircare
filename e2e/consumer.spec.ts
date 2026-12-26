@@ -34,7 +34,7 @@ test("searches by description and billing code and compares the selected procedu
   await expect(summary).toContainText("5 price files");
   await expect(summary).toContainText("5 rated hospitals");
   await expect(summary).toContainText("Median $1,100.00");
-  await expect(page.getByRole("radiogroup", { name: "Unrated specialty hospitals" })).toContainText(
+  await expect(page.getByRole("radiogroup", { name: "No rating for this measure" })).toContainText(
     "Synthetic Orthopedic Specialty Hospital",
   );
   const { scrollWidth, clientWidth } = await page.evaluate(() => ({
@@ -121,8 +121,9 @@ test("switches insurance to cash and restores the negotiated comparison via pric
   await expect(summary).toContainText("Median N/A (single source)");
   await expect(rated.getByRole("radio", { name: new RegExp(riverside) })).toBeVisible();
   await expect(rated.getByText("$700.00", { exact: true })).toBeVisible();
-  await expect(chart.getByText(/chart N\/A: only one hospital price file matched/)).toBeVisible();
-  await expect(chart.getByRole("list", { name: "Hospitals in chart" })).toHaveCount(0);
+  await expect(summary).toContainText(`$700.00 · ${riverside}`);
+  await expect(summary).not.toContainText(/lowest price|ranked first/i);
+  await expect(chart).toHaveCount(0);
   await expect(
     scripts.getByRole("button", { name: "Self-Pay / Uninsured", pressed: true }),
   ).toBeVisible();
@@ -201,6 +202,9 @@ test("compares each NDC billing unit strictly and resets it when insurance or pr
     await expect(rated.getByRole("radio")).toHaveCount(1);
     const row = rated.getByRole("radio", { name: new RegExp(hospital) }).locator("..");
     await expect(row.getByText(price, { exact: true })).toBeVisible();
+    const map = page.getByRole("region", { name: /Hospital Map/ });
+    await expect(map).toBeVisible();
+    await expect(map.getByText("On frontier", { exact: true })).toHaveCount(0);
   }
 
   await insurance.selectOption({ label: "Self-Pay / Uninsured" });
@@ -339,7 +343,7 @@ test("tabs through keyboard selection and source disclosure with the map offline
   page,
 }) => {
   const map = page.getByRole("region", { name: /Hospital Map/ });
-  const mapHospitals = map.getByRole("list", { name: "Hospitals on the map" });
+  const mapHospitals = map.getByRole("list", { name: "Hospitals in this comparison" });
   const chart = page.getByRole("region", { name: "Price vs. quality" });
   const rated = page.getByRole("radiogroup", { name: "Rated hospitals", exact: true });
   const riversideRadio = rated.getByRole("radio", { name: new RegExp(riverside) });
@@ -543,7 +547,7 @@ test("jumps between filters and results and sorts within each group without losi
   await sort.selectOption("name");
   await expect(radios.first()).toContainText(harbor);
   await expect(
-    page.getByRole("radiogroup", { name: "Unrated specialty hospitals" }).getByRole("radio"),
+    page.getByRole("radiogroup", { name: "No rating for this measure" }).getByRole("radio"),
   ).toHaveCount(1);
   await sort.selectOption("lowest");
   await expect(radios.first()).toContainText("Synthetic Valley General Hospital");
@@ -622,6 +626,48 @@ test("hides previous matches while offline and resumes the current search on rec
   await expect(procedure).toHaveValue("CPT|00100");
   await expect(oldMatch).toHaveCount(0);
   await expect(summary).toContainText("Median $1,100.00");
+});
+
+test("lets users choose either hospital at overlapping chart points", async ({
+  page,
+  isMobile,
+}) => {
+  await page.setViewportSize({ width: isMobile ? 320 : 390, height: 800 });
+  const chart = page.getByRole("region", { name: "Price vs. quality" });
+  const choices = chart.getByRole("group", { name: "Points overlap. Choose a hospital" });
+  const mapList = page.getByRole("list", { name: /Hospitals (in this comparison|on the map)/ });
+  for (const scale of ["Linear", "Log"]) {
+    await chart.getByRole("button", { name: scale, exact: true }).click();
+    for (const name of ["Valley General", "Valley Community"]) {
+      const marker = chart.getByRole("button", { name: new RegExp(`${name} Hospital: median`) });
+      const target = marker.locator("circle").first();
+      await target.scrollIntoViewIfNeeded();
+      const box = await target.boundingBox();
+      if (!box) throw new Error("Missing chart point");
+      const x = box.x + box.width / 2;
+      const y = box.y + box.height / 2;
+      if (isMobile) await page.touchscreen.tap(x, y);
+      else await page.mouse.click(x, y);
+      await expect(choices).toBeVisible();
+      await expect(choices.getByRole("button", { name: /Valley/ })).toHaveCount(2);
+      if (name === "Valley Community") {
+        await choices.getByRole("button", { name: new RegExp(name) }).press("Escape");
+        await expect(choices).toHaveCount(0);
+        await expect(page.getByRole("radio", { name: /Valley General/ })).toBeChecked();
+        await target.scrollIntoViewIfNeeded();
+        const next = await target.boundingBox();
+        if (!next) throw new Error("Missing chart point after dismissing choices");
+        await page.mouse.click(next.x + next.width / 2, next.y + next.height / 2);
+      }
+      await choices.getByRole("button", { name: new RegExp(name) }).click();
+      await expect(choices).toHaveCount(0);
+      await expect(marker).toHaveAttribute("aria-pressed", "true");
+      await expect(page.getByRole("radio", { name: new RegExp(name) })).toBeChecked();
+      await expect(
+        mapList.getByRole("button", { name: new RegExp(name), pressed: true }),
+      ).toBeVisible();
+    }
+  }
 });
 
 test("keeps overlapping Valley points identifiable through the legend", async ({

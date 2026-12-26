@@ -41,7 +41,7 @@ import {
 } from "../shared/schemas.js";
 import { ensureCatalogLists } from "./catalog-lists.js";
 import { detectAntiBotChallenge, FAIRCARE_USER_AGENT } from "./http.js";
-import { selectHospitals } from "./ingest.js";
+import { parseCcnSelection, selectHospitals } from "./ingest.js";
 import {
   LlamaCloudPolicyParser,
   MissingLlamaCloudApiKeyError,
@@ -161,6 +161,10 @@ export async function fetchAllowedPolicyDocument(
     if (res.status < 200 || res.status > 299) {
       await res.body?.cancel().catch(() => {});
       throw new PolicyFetchError("http_error", url, `HTTP ${res.status}`);
+    }
+    if (res.status === 206 || res.headers.has("content-range")) {
+      await res.body?.cancel().catch(() => {});
+      throw new PolicyFetchError("http_error", url, `Partial policy response (HTTP ${res.status})`);
     }
     return readPolicyBody(res, url, maxBytes);
   }
@@ -716,7 +720,7 @@ export function parseCharityCareArgs(argv: readonly string[]): CharityCareOption
       config: { type: "string" },
       verified: { type: "string" },
       "data-dir": { type: "string" },
-      ccns: { type: "string" },
+      ccns: { type: "string", multiple: true },
       "snapshot-id": { type: "string" },
       "parse-pdfs": { type: "boolean" },
       "force-reparse": { type: "boolean" },
@@ -728,10 +732,7 @@ export function parseCharityCareArgs(argv: readonly string[]): CharityCareOption
     configPath: values.config,
     verifiedPath: values.verified,
     dataDir: values["data-dir"],
-    ccns: values.ccns
-      ?.split(",")
-      .map((c) => c.trim())
-      .filter((c) => c !== ""),
+    ccns: parseCcnSelection(values.ccns),
     snapshotId: values["snapshot-id"],
     parsePdfs: values["parse-pdfs"],
     forceReparse: values["force-reparse"],

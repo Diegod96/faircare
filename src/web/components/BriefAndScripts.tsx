@@ -128,6 +128,10 @@ export function BriefAndScripts({
         <h2 id="brief-heading" className="text-lg font-semibold">
           What the numbers say
         </h2>
+        <p className="text-sm text-slate-600 dark:text-slate-300">
+          Prices come from hospital price files. Quality ratings come from CMS ({query.measure_id},{" "}
+          {formatReportingPeriod(query.reporting_period)}).
+        </p>
         {brief.isFetching && (
           <p role="status" className="text-xs text-slate-500 dark:text-slate-400">
             Updating this summary…
@@ -154,7 +158,7 @@ export function BriefAndScripts({
         {server?.disclosure && (
           <p className="text-xs text-slate-600 dark:text-slate-300">
             {server.mode === "ai"
-              ? "AI picked which verified facts to show; every number comes from the price files."
+              ? "AI picked which verified facts to show."
               : "The AI helper couldn't help with this summary, so all verified facts are shown."}{" "}
             {server.disclosure}
           </p>

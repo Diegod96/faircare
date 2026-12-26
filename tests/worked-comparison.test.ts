@@ -15,6 +15,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { runComparison } from "../src/server/compare.js";
 import { createDb, sqlString, withConnection } from "../src/server/db.js";
 import { loadManifest, type Snapshot } from "../src/server/manifest.js";
+import { buildBriefClaims } from "../src/shared/brief-claims.js";
 import {
   type CompareQuery,
   type ComparisonResult,
@@ -170,6 +171,144 @@ describe("worked comparison (hand-verified)", () => {
       ["990004", 50, null],
     ]);
     expect(drug.excluded_counts).toEqual([{ reason: "drug_unit_mismatch", count: 1 }]);
+  });
+
+  it.each([
+    ["HCPCS", "J0171", null, null, false],
+    ["HCPCS", "J0171", null, "ML", false],
+    ["HCPCS", "J0171", "1", null, false],
+    ["HCPCS", "J0171", "1", "ML", true],
+    ["HCPCS", "Q1234", null, null, false],
+    ["HCPCS", "C1234", null, null, false],
+    ["HCPCS", "G0202", null, null, true],
+    ["CPT", "45378", null, null, true],
+    ["NDC", "00002-0800-01", null, null, false],
+  ] as const)(
+    "strict %s %s quantity %s type %s",
+    async (code_type, billing_code, drug_unit, drug_type, ranked) => {
+      const query = { ...CPT_00100_QUERY, code_type, billing_code, drug_unit, drug_type };
+      const items = {
+        ...TABLES.items,
+        rows: TABLES.items.rows.map((row) =>
+          row[0] === "I8" || row[0] === "I9"
+            ? [...row.slice(0, 5), `${code_type}:${billing_code}`, drug_unit, drug_type]
+            : row,
+        ),
+      };
+      const item_codes = {
+        ...TABLES.item_codes,
+        rows: TABLES.item_codes.rows.map((row) =>
+          row[0] === "I8" || row[0] === "I9" ? [row[0], code_type, billing_code] : row,
+        ),
+      };
+      const path = await buildWorkedFixture(mkdtempSync(join(dir, "strict-")), {
+        tableOverrides: { items, item_codes },
+      });
+      const r = await runComparison(db, loadManifest(path), query, [], []);
+      expect(r.price_cohort_n).toBe(2);
+      expect(r.hospitals.map((h) => h.mrf_median_usd).sort()).toEqual([45, 50]);
+      expect([r.cohort_p25, r.cohort_p50, r.cohort_p75]).toEqual(
+        ranked ? [46.25, 47.5, 48.75] : [null, null, null],
+      );
+      expect(r.hospitals.map((h) => h.price_percentile_rank)).toEqual(
+        ranked ? [0, 1] : [null, null],
+      );
+      if (!ranked) expect(r.hospitals.every((h) => h.pareto_nondominated === null)).toBe(true);
+      const claims = buildBriefClaims(r, query);
+      expect(claims.some((c) => c.kind === "price_low" || c.kind === "price_high")).toBe(ranked);
+      expect(claims.some((c) => c.pinned && c.text.includes("No unit conversion"))).toBe(!ranked);
+    },
+  );
+
+  it.each([
+    ["different quantities", "10", "ML", "M4", false],
+    ["different types", "1", "GR", "M4", false],
+    ["missing type", "1", null, "M4", false],
+    ["strict missing type", "1", null, "M4", false],
+    ["mixed file", "10", "ML", "M3", false],
+    ["same pair", "1", "ML", "M4", true],
+  ] as const)("drug billing evidence: %s", async (name, unit, type, file, comparable) => {
+    const items = {
+      columns: TABLES.items.columns,
+      rows: TABLES.items.rows.map((row) => {
+        if (name === "strict missing type" && row[0] === "I8") return [...row.slice(0, 7), null];
+        return row[0] === "I9" ? ["I9", file, ...row.slice(2, 6), unit, type] : row;
+      }),
+    };
+    const path = await buildWorkedFixture(join(dir, name), { tableOverrides: { items } });
+    const query: CompareQuery = {
+      ...CPT_00100_QUERY,
+      code_type: "NDC",
+      billing_code: "00002-0800-01",
+      tier: "relaxed",
+      relaxed_dimensions: ["drug_unit", "drug_type"],
+    };
+    if (name === "strict missing type") {
+      query.drug_unit = "1";
+      query.tier = "strict";
+      query.relaxed_dimensions = [];
+    }
+    if (name === "different quantities") {
+      query.drug_type = "ML";
+      query.relaxed_dimensions = ["drug_unit"];
+    }
+    if (name === "different types") {
+      query.drug_unit = "1";
+      query.relaxed_dimensions = ["drug_type"];
+    }
+    const r = await runComparison(db, loadManifest(path), query, [], []);
+    const claims = buildBriefClaims(r, query);
+    expect(r.price_cohort_n).toBe(file === "M3" ? 1 : 2);
+    expect(r.hospitals.reduce((n, h) => n + h.eligible_row_count, 0)).toBe(2);
+    if (comparable) {
+      const strict = await runComparison(
+        db,
+        loadManifest(path),
+        {
+          ...query,
+          tier: "strict",
+          relaxed_dimensions: [],
+          drug_unit: "1",
+          drug_type: "ML",
+        },
+        [],
+        [],
+      );
+      expect(strict.cohort_p50).toBe(47.5);
+      expect(strict.hospitals.map((h) => h.price_percentile_rank)).toEqual([0, 1]);
+      expect(r.cohort_p50).toBe(47.5);
+      expect(r.hospitals.map((h) => h.price_percentile_rank)).toEqual([0, 1]);
+      expect(claims.some((c) => c.kind === "price_low")).toBe(true);
+      return;
+    }
+    expect([r.cohort_p25, r.cohort_p50, r.cohort_p75]).toEqual([null, null, null]);
+    for (const h of r.hospitals) {
+      expect(h.price_percentile_rank).toBeNull();
+      expect(h.pareto_nondominated).toBeNull();
+    }
+    expect(claims.some((c) => c.pinned && c.text.includes("No unit conversion"))).toBe(true);
+    expect(claims.map((c) => c.text).join(" ")).not.toMatch(
+      /lowest|highest|spread|frontier|percentile|comparable price|best |weakest /i,
+    );
+    expect(claims.flatMap((c) => c.requires).every((id) => claims.some((c) => c.id === id))).toBe(
+      true,
+    );
+    if (file === "M3") {
+      expect(claims.find((c) => c.kind === "hospital_summary")?.text).not.toContain("$47.50");
+    }
+  });
+
+  it("keeps both general and specialty prices when the selected period has no scores", async () => {
+    const query = { ...CPT_00100_QUERY, reporting_period: "missing" };
+    const r = await compare(query);
+    expect(r.price_cohort_n).toBe(5);
+    expect(r.hospitals).toEqual([]);
+    const claims = buildBriefClaims(r, query);
+    for (const ccn of ["990001", "993301"]) {
+      const text = claims.find((c) => c.id === `claim:hospital:${ccn}`)?.text;
+      expect(text).toContain("missing");
+      expect(text).toContain("PSI_90");
+    }
   });
 
   it("9. professional-only, 999999999 sentinel and '1 through 10' allowed-amount rows are excluded; NULL low_volume contract rates kept", async () => {
@@ -505,6 +644,17 @@ describe("worked comparison (hand-verified)", () => {
           { ...CPT_00100_QUERY, measure_id: "STARS", reporting_period: "2026-Q3" },
           config.entries,
           config.allowed_policy_hosts,
+        );
+        const claims = buildBriefClaims(r, {
+          ...CPT_00100_QUERY,
+          measure_id: "STARS",
+          reporting_period: "2026-Q3",
+        });
+        expect(claims.find((c) => c.kind === "quality_indistinguishable")?.text).toContain(
+          "4 of 5 stars",
+        );
+        expect(claims.find((c) => c.id === "claim:hospital:990004")?.text).toContain(
+          "lower price for the same rating",
         );
         expect(r.hospitals.map((h) => [h.ccn, h.mrf_median_usd, h.pareto_nondominated])).toEqual([
           ["990001", 1100, true],

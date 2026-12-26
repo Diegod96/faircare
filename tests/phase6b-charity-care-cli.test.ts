@@ -2,7 +2,7 @@
 // atomic snapshot publication, and the human-verification gate. 100% offline: every hospital host
 // and the LlamaCloud API are mock `fetch` transports; all hospitals and PDFs are synthetic.
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -17,6 +17,7 @@ import {
   parseCharityCareArgs,
   runCharityCareIngest,
 } from "../src/cli/charity-care.js";
+import { parseCliArgs, selectHospitals } from "../src/cli/ingest.js";
 import {
   extractDraftFplFields,
   LLAMA_CLOUD_PARSE_TIER,
@@ -343,6 +344,24 @@ describe("fetchAllowedPolicyDocument: manual redirects", () => {
       "http_error",
     );
   });
+
+  it.each([206, 200])(
+    "rejects partial policy responses (HTTP %i) before reading",
+    async (status) => {
+      const response = new Response(status === 206 ? "%PDF-fragment" : "middle of a file", {
+        status,
+        headers: status === 200 ? { "Content-Range": "bytes 10-25/50" } : {},
+      });
+      if (!response.body) throw new Error("Missing fixture body");
+      const cancel = vi.spyOn(response.body, "cancel");
+      const site = mockSite({ [`${BASE}/policy`]: () => response });
+      await expectFetchError(
+        fetchAllowedPolicyDocument(`${BASE}/policy`, [HOST], { fetchImpl: site.fetchImpl }),
+        "http_error",
+      );
+      expect(cancel).toHaveBeenCalledOnce();
+    },
+  );
 
   it("fails loudly on an anti-bot challenge page instead of recording it as a link", async () => {
     const site = mockSite({
@@ -725,10 +744,9 @@ describe("end-to-end atomic snapshot publication and verification gate", () => {
       verifiedEntry("990002", sha(VALLEY_V1), 1, 200),
     ],
   };
-  let valleyBytes = VALLEY_V1;
   const site = mockSite({
     [`${BASE}/riverside-aid.pdf`]: body(RIVERSIDE, "application/pdf"),
-    [`${BASE}/valley-aid.pdf`]: () => body(valleyBytes, "application/pdf")(),
+    [`${BASE}/valley-aid.pdf`]: body(VALLEY_V1, "application/pdf"),
     [`${BASE}/summit-aid.pdf`]: body(SUMMIT, "application/octet-stream"),
     [`${BASE}/harbor/financial-assistance`]: redirectTo("/harbor/fap.html", 301),
     [`${BASE}/harbor/fap.html`]: body(HTML, "text/html; charset=utf-8"),
@@ -772,8 +790,8 @@ describe("end-to-end atomic snapshot publication and verification gate", () => {
   });
   afterAll(() => db?.closeSync());
 
-  const exposures = async () => {
-    const snapshot = loadManifest(dir);
+  const exposures = async (dataDir = dir) => {
+    const snapshot = loadManifest(dataDir);
     const comparison = await runComparison(
       db,
       snapshot,
@@ -882,14 +900,18 @@ describe("end-to-end atomic snapshot publication and verification gate", () => {
   });
 
   it("reverts to link-only when the PDF at the same URL is replaced, preserving other CCNs", async () => {
-    valleyBytes = VALLEY_V2;
+    const replacementDir = join(root, "replacement");
+    cpSync(dir, replacementDir, { recursive: true });
+    const replacementSite = mockSite({
+      [`${BASE}/valley-aid.pdf`]: body(VALLEY_V2, "application/pdf"),
+    });
     const second = await runCharityCareIngest({
-      dataDir: dir,
+      dataDir: replacementDir,
       configPath,
       verifiedPath,
-      parser,
+      parser: new FakeParser(),
       ccns: ["990002"],
-      fetchImpl: site.fetchImpl,
+      fetchImpl: replacementSite.fetchImpl,
       now: () => new Date("2026-12-07T12:05:00Z"),
       log: noLog,
     });
@@ -902,12 +924,12 @@ describe("end-to-end atomic snapshot publication and verification gate", () => {
         verified_match: false,
       }),
     ]);
-    expect(existsSync(join(dir, "snapshots", firstRun.snapshot_id))).toBe(true);
-    expect((await exposures())["990002"]).toEqual({
+    expect(existsSync(join(replacementDir, "snapshots", firstRun.snapshot_id))).toBe(true);
+    const after = await exposures(replacementDir);
+    expect(after["990002"]).toEqual({
       status: "unverified_draft",
       policy_url: `${BASE}/valley-aid.pdf`,
     });
-    const after = await exposures();
     expect(after["990001"]).toEqual(
       verifiedExposure("990001", `${BASE}/riverside-aid.pdf`, 2, 250),
     );
@@ -1004,10 +1026,14 @@ describe("end-to-end atomic snapshot publication and verification gate", () => {
     ).rejects.toThrow(/LLAMA_CLOUD_API_KEY is not set/);
     expect(loadManifest(failDir).snapshot_id).toBe("fm-initial");
 
-    // S1b: HTTP 503 and an empty response preserve evidence from the last verified PDF.
-    for (const status of [503, 204]) {
+    // S1b: failed, empty and partial responses preserve the last verified PDF.
+    for (const status of [503, 204, 206, 200]) {
       const outageSite = mockSite({
-        [`${BASE}/riverside-aid.pdf`]: () => new Response(null, { status }),
+        [`${BASE}/riverside-aid.pdf`]: () =>
+          new Response(status === 206 || status === 200 ? "middle of a file" : null, {
+            status,
+            headers: status === 200 ? { "Content-Range": "bytes 10-25/50" } : {},
+          }),
       });
       const outage = await runCharityCareIngest({
         dataDir: failDir,
@@ -1523,6 +1549,45 @@ it("gates shared links across refresh and retries", { timeout: 30_000 }, async (
 // 9. CLI arguments
 // ---------------------------------------------------------------------------
 
+describe("hospital selection at both CLI boundaries", () => {
+  const first = hospital("990001", null);
+  const { hospitals } = HospitalsConfigSchema.parse({
+    region: "synthetic",
+    verified_on: "2026-12-01",
+    hospitals: [first, { ...hospital("990002", null), health_system: first.health_system }],
+  });
+
+  it("rejects an explicitly empty programmatic selection", () => {
+    expect(() => selectHospitals(hospitals, { ccns: [] })).toThrow(/No hospitals selected/);
+  });
+
+  for (const [name, parse, flags] of [
+    ["ingest", parseCliArgs, []],
+    ["primary", parseCliArgs, ["--primary-per-system"]],
+    ["charity", parseCharityCareArgs, []],
+  ] as const) {
+    const select = (...args: string[]) => {
+      const options = parse([...flags, ...args]);
+      if (!options) throw new Error("Unexpected help");
+      return selectHospitals(hospitals, options).map((h) => h.ccn);
+    };
+    it(`${name} keeps omitted and explicit scopes distinct`, () => {
+      expect(select()).toEqual(name === "primary" ? ["990001"] : ["990001", "990002"]);
+      expect(select("--ccns", " 990002 ")).toEqual(["990002"]);
+      expect(select("--ccns=990001, 990002")).toEqual(select());
+      expect(() => select("--ccns")).toThrow();
+      expect(() => select("--ccns", "990001,999999")).toThrow(/not in the hospitals config/);
+      expect(() => select("--ccns=", "--ccns", "990002")).toThrow(/--ccns/);
+    });
+    it.each(["", "  ", ", ,", ",990001", "990001,", "990001, ,990002", "bad"])(
+      `${name} rejects malformed --ccns %j`,
+      (value) => {
+        expect(() => select("--ccns", value)).toThrow(/--ccns/);
+      },
+    );
+  }
+});
+
 describe("parseCharityCareArgs", () => {
   it("parses flags, returns null for --help, and rejects unknown flags", () => {
     expect(
@@ -1531,7 +1596,7 @@ describe("parseCharityCareArgs", () => {
         "--data-dir",
         "data/raw/demo",
         "--ccns",
-        "390111, 390223,,",
+        "390111, 390223",
         "--snapshot-id",
         "charity-test",
         "--parse-pdfs",

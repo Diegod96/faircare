@@ -1,5 +1,6 @@
 import { type KeyboardEvent, type Ref, useState } from "react";
 import type { BillingClass } from "../../shared/ingest-schemas.js";
+import { billingScopeNote } from "../../shared/policy.js";
 import type {
   ComparisonResult,
   FinancialAidExposure,
@@ -9,23 +10,17 @@ import {
   formatDirection,
   formatPercentileRank,
   formatQualityScore,
+  formatQualityValue,
   formatRelaxedBadge,
   formatUsd,
+  publishedAmount,
+  qualityContext,
+  unrankedPrices,
 } from "../format.js";
 import { hospitalKey } from "./ParetoChart.js";
 
 export const FACILITY_RATE_CAVEAT =
-  "Prices are hospital-published facility rates. Separate professional fees, such as radiologist reading, anesthesiologist, pathologist, or surgeon fees, may be billed separately and are not included.";
-
-function billingClassCaveat(billingClass: BillingClass | undefined): string {
-  if (billingClass === "professional") {
-    return "Prices are hospital-published professional fees. Hospital facility charges and other clinicians' fees may be billed separately and are not included.";
-  }
-  if (billingClass === "both") {
-    return "Prices are hospital-published combined facility and professional rates. Confirm whether outside clinicians (such as radiology or anesthesia) still bill separately.";
-  }
-  return FACILITY_RATE_CAVEAT;
-}
+  "Prices are hospital-published facility rates. Separate professional fees, such as radiologist reading, anesthesiologist, pathologist, or surgeon fees, may be billed separately. Confirm which fees are included.";
 
 /** Charity-care render gate: drafts get the official link only; verified entries add the excerpt. */
 export function FinancialAidGate({ aid }: { aid: FinancialAidExposure | null }) {
@@ -75,11 +70,15 @@ const TONE: Record<string, string> = {
 
 /** Roving focus: ArrowUp/ArrowDown move and select within one radiogroup. */
 function onArrow(e: KeyboardEvent<HTMLElement>, onSelect: (key: string) => void) {
-  if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+  if (!["ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight"].includes(e.key)) return;
   const radios = [...e.currentTarget.querySelectorAll<HTMLElement>("[role=radio]")];
   const i = radios.indexOf(document.activeElement as HTMLElement);
   if (i === -1) return;
-  const next = radios[(i + (e.key === "ArrowDown" ? 1 : -1) + radios.length) % radios.length];
+  const next =
+    radios[
+      (i + (e.key === "ArrowDown" || e.key === "ArrowRight" ? 1 : -1) + radios.length) %
+        radios.length
+    ];
   if (!next) return;
   e.preventDefault();
   next.focus();
@@ -111,7 +110,7 @@ function HospitalRows(props: {
         const key = hospitalKey(h);
         const checked = key === selectedKey;
         const sourceExpanded = key === props.sourceKey;
-        const badge = paretoBadge(h, c.quality_distinguishable);
+        const badge = !unrankedPrices(c) && paretoBadge(h, c.quality_distinguishable);
         return (
           <div
             key={key}
@@ -123,6 +122,7 @@ function HospitalRows(props: {
               role="radio"
               aria-checked={checked}
               data-key={key}
+              aria-describedby={`price-${key} quality-${key}`}
               tabIndex={checked || (!anySelected && i === 0) ? 0 : -1}
               onClick={() => onSelect(key)}
               className="group col-span-2 flex min-w-0 items-start gap-2 rounded-md text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 lg:col-span-3 print:col-span-3"
@@ -150,22 +150,31 @@ function HospitalRows(props: {
                 )}
               </span>
             </button>
-            <div className="space-y-1 text-sm lg:col-span-3 print:col-span-3">
-              <p className="whitespace-nowrap text-xl font-semibold tabular-nums text-teal-800 dark:text-teal-200">
-                {formatUsd(h.mrf_median_usd)}
-              </p>
-              <p className="font-medium">Median published rate</p>
-              <p className="wrap-normal text-xs text-slate-600 dark:text-slate-300">
-                Range {formatUsd(h.mrf_min_usd)}–
-                <wbr />
-                {formatUsd(h.mrf_max_usd)} ({h.eligible_row_count} rate
-                {h.eligible_row_count === 1 ? "" : "s"})
-              </p>
-              <p className="text-xs text-slate-600 dark:text-slate-300">
-                Price rank: {formatPercentileRank(h.price_percentile_rank, c.price_cohort_n)}
-              </p>
+            <div id={`price-${key}`} className="space-y-1 text-sm lg:col-span-3 print:col-span-3">
+              {unrankedPrices(c) ? (
+                <p className="font-medium tabular-nums">
+                  {publishedAmount(h, true)} ({h.eligible_row_count}{" "}
+                  {h.eligible_row_count === 1 ? "rate" : "rates"})
+                </p>
+              ) : (
+                <>
+                  <p className="whitespace-nowrap text-xl font-semibold tabular-nums text-teal-800 dark:text-teal-200">
+                    {formatUsd(h.mrf_median_usd)}
+                  </p>
+                  <p className="font-medium">Median published rate</p>
+                  <p className="wrap-normal text-xs text-slate-600 dark:text-slate-300">
+                    Range {formatUsd(h.mrf_min_usd)}–
+                    <wbr />
+                    {formatUsd(h.mrf_max_usd)} ({h.eligible_row_count} rate
+                    {h.eligible_row_count === 1 ? "" : "s"})
+                  </p>
+                  <p className="text-xs text-slate-600 dark:text-slate-300">
+                    Price rank: {formatPercentileRank(h.price_percentile_rank, c.price_cohort_n)}
+                  </p>
+                </>
+              )}
             </div>
-            <div className="space-y-1 text-sm lg:col-span-3 print:col-span-3">
+            <div id={`quality-${key}`} className="space-y-1 text-sm lg:col-span-3 print:col-span-3">
               {props.rated && h.quality ? (
                 <>
                   <p className="text-xl font-semibold tabular-nums">
@@ -174,10 +183,14 @@ function HospitalRows(props: {
                   <p className="font-semibold text-slate-700 dark:text-slate-200">
                     {formatDirection(h.quality)}
                   </p>
-                  <p className="font-medium">{h.quality.measure_label}</p>
+                  <p className="font-medium">{qualityContext(h.quality)}</p>
                   {h.quality.lower_estimate !== null && h.quality.higher_estimate !== null && (
                     <p className="text-xs text-slate-600 dark:text-slate-300">
-                      Interval {h.quality.lower_estimate}–{h.quality.higher_estimate}
+                      Interval{" "}
+                      {formatQualityValue(
+                        `${h.quality.lower_estimate}–${h.quality.higher_estimate}`,
+                        h.quality.score_unit,
+                      )}
                     </p>
                   )}
                   {h.quality_note && (
@@ -186,7 +199,7 @@ function HospitalRows(props: {
                   {badge && <span className={`${TONE[badge.tone]} mt-1`}>{badge.text}</span>}
                 </>
               ) : (
-                <p className="text-slate-600 dark:text-slate-300">No CMS acute-care rating</p>
+                <p className="text-slate-600 dark:text-slate-300">No rating for this measure</p>
               )}
             </div>
             <div className="col-span-2 flex flex-col items-start gap-3 text-sm lg:col-span-3 print:col-span-3">
@@ -236,7 +249,8 @@ export function HospitalList(props: {
   const [order, setOrder] = useState("lowest");
   function ordered(rows: HospitalResult[]) {
     return [...rows].sort((a, b) => {
-      if (order === "name") return a.hospital_name.localeCompare(b.hospital_name);
+      if (unrankedPrices(c) || order === "name")
+        return a.hospital_name.localeCompare(b.hospital_name);
       const difference = a.mrf_median_usd - b.mrf_median_usd;
       return order === "lowest" ? difference : -difference;
     });
@@ -257,9 +271,14 @@ export function HospitalList(props: {
           role="note"
           className="rounded-lg border border-sky-200 bg-sky-50 p-3 text-sm text-sky-900 dark:border-sky-800 dark:bg-sky-950 dark:text-sky-100"
         >
-          {billingClassCaveat(props.billingClass)}
+          {props.billingClass === "facility" && !c.relaxed_dimensions.includes("billing_class")
+            ? FACILITY_RATE_CAVEAT
+            : billingScopeNote(
+                props.billingClass ?? "unknown",
+                c.relaxed_dimensions.includes("billing_class"),
+              )}
         </p>
-        {(c.hospitals.length > 1 || c.unrated_hospitals.length > 1) && (
+        {!unrankedPrices(c) && (c.hospitals.length > 1 || c.unrated_hospitals.length > 1) && (
           <label className="flex shrink-0 flex-col gap-1 text-sm font-medium">
             Sort each hospital group by
             <select className="input" value={order} onChange={(e) => setOrder(e.target.value)}>
@@ -288,16 +307,15 @@ export function HospitalList(props: {
         <section aria-labelledby="unrated-heading" className="card p-0" data-lane="unrated">
           <div className="break-inside-avoid break-after-avoid space-y-1 px-4 pt-4">
             <h3 id="unrated-heading" className="text-base font-semibold">
-              Specialty &amp; pediatric hospitals without a rating ({c.unrated_hospitals.length})
+              No rating for this measure ({c.unrated_hospitals.length})
             </h3>
             <p className="text-sm text-slate-600 dark:text-slate-300">
-              These specialty or pediatric hospitals (such as children's or specialty centers) are
-              counted in the price comparison ({c.price_cohort_n} price files) and price
-              percentiles, but do not have a CMS acute-care rating for this quality measure.
+              These hospitals are included in the published prices ({c.price_cohort_n} price files).
+              CMS has no numeric score for this measure and period.
             </p>
           </div>
           <HospitalRows
-            label="Unrated specialty hospitals"
+            label="No rating for this measure"
             rows={ordered(c.unrated_hospitals)}
             rated={false}
             {...shared}

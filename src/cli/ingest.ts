@@ -397,12 +397,20 @@ class RssTracker {
 // Hospital selection
 // ---------------------------------------------------------------------------
 
+export function parseCcnSelection(values: readonly string[] | undefined): string[] | undefined {
+  if (values === undefined) return undefined;
+  if (values.length !== 1) throw new Error("Supply --ccns once with a comma-separated list");
+  const ccns = values[0]?.split(",").map((ccn) => ccn.trim());
+  if (!ccns || ccns.includes("")) throw new Error("--ccns requires a nonempty CCN in every field");
+  return ccns;
+}
+
 export function selectHospitals(
   hospitals: readonly HospitalEntryConfig[],
   opts: { ccns?: readonly string[]; primaryPerSystem?: boolean } = {},
 ): HospitalEntryConfig[] {
   let selected = [...hospitals];
-  if (opts.ccns && opts.ccns.length > 0) {
+  if (opts.ccns !== undefined) {
     const known = new Set(hospitals.map((h) => h.ccn));
     const unknown = opts.ccns.filter((c) => !known.has(c));
     if (unknown.length > 0) {
@@ -1337,7 +1345,7 @@ export function parseCliArgs(argv: readonly string[]): (IngestOptions & { json?:
       config: { type: "string" },
       aliases: { type: "string" },
       "data-dir": { type: "string" },
-      ccns: { type: "string" },
+      ccns: { type: "string", multiple: true },
       "primary-per-system": { type: "boolean" },
       "snapshot-id": { type: "string" },
       "skip-cms": { type: "boolean" },
@@ -1351,10 +1359,7 @@ export function parseCliArgs(argv: readonly string[]): (IngestOptions & { json?:
     },
   });
   if (values.help) return null;
-  const ccns = values.ccns
-    ?.split(",")
-    .map((c) => c.trim())
-    .filter((c) => c !== "");
+  const ccns = parseCcnSelection(values.ccns);
   const count = values["min-successful-hospitals"];
   if (count !== undefined && !/^\d+$/.test(count)) {
     throw new Error("--min-successful-hospitals must be a positive integer");

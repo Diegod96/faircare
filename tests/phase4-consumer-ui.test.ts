@@ -33,13 +33,20 @@ import {
 } from "../src/web/api.js";
 import { DiagnosticsDrawer } from "../src/web/components/DiagnosticsDrawer.js";
 import { FinancialAidGate, HospitalList } from "../src/web/components/HospitalList.js";
-import { logTicks, ParetoChart, shortHospitalLabels } from "../src/web/components/ParetoChart.js";
+import { HospitalMap } from "../src/web/components/HospitalMap.js";
+import {
+  chartHits,
+  logTicks,
+  ParetoChart,
+  shortHospitalLabels,
+} from "../src/web/components/ParetoChart.js";
 import { SearchControls } from "../src/web/components/SearchControls.js";
 import {
   deriveInitialParams,
   drugBillingOptions,
   formatPayer,
   formatPercentileRank,
+  formatQualityScore,
   formatReportingPeriod,
   isReadyToCompare,
   type SearchParams,
@@ -735,9 +742,99 @@ describe("frozen consumer states", () => {
 // Pareto chart, unrated lane, charity-care gate, tiers, and patient-clean output
 // ---------------------------------------------------------------------------------------------
 
+describe("Hospital evidence", () => {
+  const list = (
+    comparison: ComparisonResult,
+    billingClass: CompareParams["billing_class"] = "facility",
+  ) =>
+    text(
+      html(
+        createElement(HospitalList, {
+          comparison,
+          billingClass,
+          selectedKey: null,
+          onSelect: noop,
+          onViewSource: noop,
+        }),
+      ),
+    );
+
+  it("does not assume a facility fee for unknown or relaxed billing", () => {
+    expect(list(ratedComparison(false), "unknown")).toContain("billing class is unspecified");
+    expect(list(ratedComparison(false, { relaxed_dimensions: ["billing_class"] }))).toContain(
+      "Billing classes may vary",
+    );
+    expect(list(ratedComparison(false), "both")).toContain("facility and professional services");
+  });
+
+  it("withholds price comparisons across unverified quantities while retaining published evidence", () => {
+    const c = ratedComparison(false, { relaxed_dimensions: ["drug_unit"], cohort_p50: null });
+    const rows = list(c);
+    expect(rows).toContain("$900.00–$1,100.00");
+    expect(rows).not.toContain("$1,000.00");
+    expect(rows).not.toMatch(/Price rank|On frontier|Higher cost|low to high/);
+    expect(
+      html(createElement(ParetoChart, { comparison: c, selectedKey: null, onSelect: noop })),
+    ).not.toContain("<svg");
+  });
+
+  it("keeps missing units unranked on the map and preserves a valid relaxed control", () => {
+    const renderMap = (comparison: ComparisonResult) =>
+      text(
+        html(
+          createElement(HospitalMap, {
+            comparison,
+            selectedKey: "M990101:990101",
+            initialStatus: "offline",
+            onSelect: noop,
+          }),
+        ),
+      );
+    const incomplete = renderMap(ratedComparison(false, { cohort_p50: null }));
+    expect(incomplete).toContain("$900.00–$1,100.00");
+    expect(incomplete).not.toMatch(/Median published rate|On frontier|specialty/i);
+    expect(incomplete).toContain("CMS · Synthetic patient safety composite");
+    const control = ratedComparison(false, { relaxed_dimensions: ["drug_type"] });
+    expect(renderMap(control)).toContain("Median published rate: $1,000.00");
+    expect(list(control)).toContain("Price rank: 0th percentile (lowest)");
+  });
+
+  it("shows quality units once, plus scope and period in printable rows", () => {
+    const q = quality(4, 3, 5);
+    for (const [score_unit, expected] of [
+      ["percent", "4%"],
+      ["ratio", "4 (ratio)"],
+      ["rate_per_1000", "4 per 1,000"],
+      ["linear_mean_0_100", "4 of 100"],
+      ["stars_1_to_5", "4 of 5 stars"],
+    ] as const) {
+      expect(formatQualityScore({ ...q, score_unit, score_raw: expected })).toBe(expected);
+    }
+    const rows = list(
+      ratedComparison(false, {
+        hospitals: [hospital("990001", 500, { quality: { ...q, score_unit: "rate_per_1000" } })],
+      }),
+    );
+    expect(rows).toContain("Interval 3–5 per 1,000");
+    expect(rows).toContain("Hospital-wide");
+    expect(rows).toContain(formatReportingPeriod(PERIOD));
+  });
+});
+
 describe("ParetoChart", () => {
   const chart = (c: ComparisonResult, selectedKey: string | null = null) =>
     html(createElement(ParetoChart, { comparison: c, selectedKey, onSelect: noop }));
+
+  it("offers both named targets at either overlapping center and keeps single hits direct", () => {
+    const points = [
+      { cx: 106, cy: 452, name: "General" },
+      { cx: 106, cy: 448, name: "Community" },
+      { cx: 219, cy: 448, name: "Riverside" },
+    ];
+    for (const y of [452, 448])
+      expect(chartHits(points, 106, y).map((p) => p.name)).toEqual(["General", "Community"]);
+    expect(chartHits(points, 219, 448)).toEqual([points[2]]);
+  });
 
   it("draws price whiskers, CI whiskers, discrete frontier points, and a dashed diagonal frontier line", () => {
     const c = ratedComparison(false);
@@ -896,6 +993,7 @@ describe("ParetoChart", () => {
     const c = comparison({
       hospitals,
       price_cohort_n: 14,
+      cohort_p50: 0,
       rated_ccn_count: 14,
       rated_distinct_mrf_count: 14,
       quality_distinguishable: false,
@@ -908,9 +1006,10 @@ describe("ParetoChart", () => {
     expect(labelKeys(selected)).toEqual(["M990213:990213", "M990214:990214"]);
 
     for (const out of [initial, selected]) {
-      expect(count(out, 'role="button" tabindex="0"')).toBe(14);
+      expect(count(out, 'role="button" tabindex="0"')).toBe(1);
       const legend = out.split('aria-label="Hospitals in chart"')[1] ?? "";
       expect(count(legend, "<button")).toBe(14);
+      expect(count(legend, 'tabindex="0"')).toBe(1);
       for (const { hospital_name: name } of hospitals) {
         expect(out).toContain(`aria-label="${name}: median`);
         expect(text(legend)).toContain(` ${name} `);
@@ -1051,7 +1150,7 @@ describe("HospitalList", () => {
     expect(collapsed).not.toContain('aria-label="Price source"');
   });
 
-  it("renders the unrated specialty lane separately with its cohort explanation", () => {
+  it("renders the missing-rating lane separately with its cohort explanation", () => {
     const c = ratedComparison(false, {
       price_cohort_n: 4,
       unrated_hospitals: [hospital("993301", 800, { price_percentile_rank: 0 })],
@@ -1065,9 +1164,9 @@ describe("HospitalList", () => {
       }),
     );
     expect(out).toContain('data-lane="unrated"');
-    expect(text(out)).toContain(
-      "counted in the price comparison (4 price files) and price percentiles, but do not have a CMS acute-care rating",
-    );
+    expect(text(out)).toContain("No rating for this measure");
+    expect(text(out)).toContain("4 price files");
+    expect(out).not.toMatch(/specialty|pediatric/i);
     expect(count(out, 'role="radiogroup"')).toBe(2);
     expect(count(out, 'role="radio"')).toBe(4);
     expect(count(text(out), "View source")).toBe(4);
@@ -1236,7 +1335,7 @@ describe("patient-clean output", () => {
         }),
       ),
     );
-    expect(prof).toContain("hospital-published professional fees");
+    expect(prof).toContain("Facility fees may be billed separately");
 
     // S7: SyntaxError from non-JSON response never leaks parser internals.
     const syntax = friendlyError(

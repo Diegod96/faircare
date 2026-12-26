@@ -1,7 +1,23 @@
-import { type ReactNode, useCallback, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { COMPARABILITY_POLICY_V1 } from "../../shared/policy.js";
 import type { ComparisonResult, HospitalResult, QualityMeasure } from "../../shared/schemas.js";
-import { formatDirection, formatQualityScore, formatUsd, formatUsdCompact } from "../format.js";
+import {
+  formatDirection,
+  formatQualityScore,
+  formatUsd,
+  formatUsdCompact,
+  qualityContext,
+  qualityUnits,
+  unrankedPrices,
+} from "../format.js";
+
+import { useHospitalNavigation } from "./hospitalNavigation.js";
+
+const HIT_RADIUS = 13;
+
+export function chartHits<T extends { cx: number; cy: number }>(points: T[], x: number, y: number) {
+  return points.filter((p) => Math.hypot(p.cx - x, p.cy - y) <= HIT_RADIUS);
+}
 
 export const hospitalKey = (h: Pick<HospitalResult, "mrf_id" | "ccn">) => `${h.mrf_id}:${h.ccn}`;
 
@@ -246,6 +262,15 @@ export function ParetoChart(props: {
   const [scaleChoice, setScaleChoice] = useState<Scale>("linear");
   const [focusedKey, setFocusedKey] = useState<string | null>(null);
   const [hoveredKey, setHoveredKey] = useState<string | null>(null);
+  const [choice, setChoice] = useState<{
+    origin: SVGGElement;
+    keys: string[];
+    comparison: ComparisonResult;
+  } | null>(null);
+  const firstChoice = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (choice) firstChoice.current?.focus();
+  }, [choice]);
   // Tab can scroll a new target under a stationary pointer. Preview only on mouse movement.
   function focusHospital(key: string) {
     setHoveredKey(null);
@@ -253,10 +278,21 @@ export function ParetoChart(props: {
   }
   function selectHospital(key: string) {
     setHoveredKey(null);
+    setChoice(null);
     onSelect(key);
   }
   const rated = c.hospitals.filter((h): h is Rated => h.quality?.score_numeric != null);
 
+  const keys = rated.map(hospitalKey);
+  const markerNav = useHospitalNavigation(keys, selectedKey);
+  const legendNav = useHospitalNavigation(keys, selectedKey);
+  if (unrankedPrices(c))
+    return (
+      <Notice>
+        Drug quantities or unit types differ or are missing. See published amounts below. No price
+        ranking or conversion is available.
+      </Notice>
+    );
   if (c.price_cohort_n === 0) {
     return <Notice>No comparable prices matched, so there is nothing to chart.</Notice>;
   }
@@ -333,7 +369,6 @@ export function ParetoChart(props: {
     })
     .join("");
 
-  const keys = rated.map(hospitalKey);
   const shortNames = shortHospitalLabels(rated.map((h) => h.hospital_name));
   const pointerKey = hoveredKey ?? focusedKey;
   const activeKey = [pointerKey, selectedKey].find((k) => k !== null && keys.includes(k)) ?? null;
@@ -379,6 +414,19 @@ export function ParetoChart(props: {
   const staticOrdered = [...points].sort(
     (a, b) => Number(a.onFrontier) - Number(b.onFrontier) || a.index - b.index,
   );
+  const candidates =
+    choice?.comparison === c ? points.filter((p) => choice.keys.includes(p.key)) : [];
+  function closeChoice(key?: string) {
+    const origin = choice?.origin;
+    setChoice(null);
+    if (key) {
+      const target = Array.from(
+        origin?.ownerSVGElement?.querySelectorAll<SVGGElement>("g[data-hospital-option]") ?? [],
+      ).find((el) => el.dataset.hospitalOption === key);
+      target?.focus();
+      selectHospital(key);
+    } else origin?.focus();
+  }
   const activePoint = points.find((p) => p.active) ?? null;
 
   // Direct labels: active first, then frontier by price, then the rest; first free candidate wins.
@@ -485,7 +533,10 @@ export function ParetoChart(props: {
               title={
                 s === "log" && !logAllowed ? "Log scale needs every price above $0" : undefined
               }
-              onClick={() => setScaleChoice(s)}
+              onClick={() => {
+                setChoice(null);
+                setScaleChoice(s);
+              }}
               className={`px-3 py-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-teal-600 disabled:cursor-not-allowed disabled:opacity-40 ${
                 scale === s
                   ? "bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900"
@@ -498,8 +549,12 @@ export function ParetoChart(props: {
         </div>
       </div>
       <p className="text-xs text-slate-600 dark:text-slate-300">
-        <strong>↑ Better · {q0.measure_label}</strong> ({formatDirection(q0)})
+        <strong>↑ Better · {qualityContext(q0)}</strong> (
+        {q0.score_unit === "ratio" ? "ratio" : qualityUnits[q0.score_unit]}, {formatDirection(q0)})
       </p>
+      {keys.length > 6 && (
+        <p className="text-sm">Use arrow keys to preview hospitals and Enter to select.</p>
+      )}
       <svg viewBox={`0 0 ${W} ${H}`} className="h-auto w-full text-slate-600 dark:text-slate-300">
         <title>{`Price versus ${q0.measure_label} for ${rated.length} rated hospitals`}</title>
         {yAxisTicks(y0, y1, q0.score_unit).map((t) => (
@@ -592,8 +647,9 @@ export function ParetoChart(props: {
             // biome-ignore lint/a11y/useSemanticElements: SVG markers cannot be <button> elements.
             <g
               key={key}
+              data-hospital-option={key}
               role="button"
-              tabIndex={0}
+              tabIndex={markerNav(key).tabIndex ?? 0}
               aria-pressed={selected}
               aria-label={`${h.hospital_name}: median ${formatUsd(h.mrf_median_usd)}, quality ${formatQualityScore(h.quality)}, ${formatDirection(h.quality)}`}
               data-frontier={
@@ -604,12 +660,30 @@ export function ParetoChart(props: {
                   : "false"
               }
               className="cursor-pointer outline-none [&:focus-visible>circle:first-child]:stroke-teal-500"
-              onClick={() => selectHospital(key)}
+              onClick={(e) => {
+                const matrix = e.currentTarget.getScreenCTM();
+                if (e.detail && matrix) {
+                  const local = new DOMPoint(e.clientX, e.clientY).matrixTransform(
+                    matrix.inverse(),
+                  );
+                  const hits = chartHits(points, local.x, local.y);
+                  if (hits.length > 1) {
+                    setChoice({
+                      origin: e.currentTarget,
+                      keys: hits.map((p) => p.key),
+                      comparison: c,
+                    });
+                    return;
+                  }
+                }
+                selectHospital(key);
+              }}
               onFocus={() => focusHospital(key)}
               onBlur={() => setFocusedKey((prev) => (prev === key ? null : prev))}
               onMouseMove={() => setHoveredKey(key)}
               onMouseLeave={() => setHoveredKey((prev) => (prev === key ? null : prev))}
               onKeyDown={(e) => {
+                markerNav(key).onKeyDown(e);
                 if (e.key === "Enter" || e.key === " ") {
                   e.preventDefault();
                   selectHospital(key);
@@ -619,7 +693,7 @@ export function ParetoChart(props: {
               <circle
                 cx={cx}
                 cy={cy}
-                r={13}
+                r={HIT_RADIUS}
                 fill="transparent"
                 strokeWidth={2.5}
                 className={selected ? "stroke-teal-600 dark:stroke-teal-400" : "stroke-transparent"}
@@ -684,6 +758,33 @@ export function ParetoChart(props: {
       <p className="text-center text-xs text-slate-600 dark:text-slate-300">
         {`← Lower price is better · Published price (USD${scale === "log" ? ", log scale" : ""})`}
       </p>
+      {candidates.length > 1 && (
+        <fieldset
+          className="min-w-0 space-y-2"
+          onKeyDown={(e) => {
+            if (e.key === "Escape") {
+              e.preventDefault();
+              closeChoice();
+            }
+          }}
+        >
+          <legend className="text-sm font-semibold">Points overlap. Choose a hospital</legend>
+          {candidates.map(({ key, h }, index) => (
+            <button
+              key={key}
+              type="button"
+              ref={index === 0 ? firstChoice : undefined}
+              className="btn-secondary w-full text-left"
+              onClick={() => closeChoice(key)}
+            >
+              {h.hospital_name} · {formatUsd(h.mrf_median_usd)} · {formatQualityScore(h.quality)}
+            </button>
+          ))}
+          <button type="button" className="btn-secondary" onClick={() => closeChoice()}>
+            Cancel
+          </button>
+        </fieldset>
+      )}
       {/* Size one row to the longest wrapped detail so hovering never moves the legend. */}
       <div className="grid text-sm text-slate-700 dark:text-slate-200">
         {rated.map((h) => (
@@ -698,7 +799,7 @@ export function ParetoChart(props: {
         <p aria-live="polite" className="col-start-1 row-start-1">
           {summary
             ? details(summary)
-            : "Tap a point or hospital name to see details. With a keyboard, use Tab and Enter."}
+            : "Tap a point or hospital name to see details. Use arrow keys to preview and Enter to select."}
         </p>
       </div>
       <ul className="flex flex-wrap gap-2" aria-label="Hospitals in chart">
@@ -710,12 +811,13 @@ export function ParetoChart(props: {
               <button
                 type="button"
                 aria-pressed={selected}
+                {...legendNav(p.key)}
                 onClick={() => selectHospital(p.key)}
                 onMouseMove={() => setHoveredKey(p.key)}
                 onMouseLeave={() => setHoveredKey((prev) => (prev === p.key ? null : prev))}
                 onFocus={() => focusHospital(p.key)}
                 onBlur={() => setFocusedKey((prev) => (prev === p.key ? null : prev))}
-                className={`${PILL} max-w-full text-left ${
+                className={`${PILL} min-h-11 max-w-full text-left ${
                   selected
                     ? PILL_ON
                     : muted

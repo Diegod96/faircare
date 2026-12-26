@@ -1,6 +1,7 @@
 import type { DuckDBConnection, DuckDBInstance } from "@duckdb/node-api";
 import { PARQUET_TABLE_COLUMNS } from "../shared/ingest-schemas.js";
 import { computeParetoFrontier } from "../shared/pareto.js";
+import { isDrugHcpcs } from "../shared/policy.js";
 import {
   type CompareQueryInput,
   CompareQuerySchema,
@@ -141,12 +142,13 @@ ORDER BY ranked.mrf_median_usd, ccns.ccn, ranked.mrf_id`;
 const EXCLUDED_SQL = `
 SELECT reason, n AS count FROM candidates WHERE reason IS NOT NULL ORDER BY reason`;
 
-// Every distinct value an eligible row carries for a relaxed dimension that differs from the request.
+// For relaxed drug fields keep matching values too. Mismatch badges alone cannot distinguish
+// a homogeneous alternative from a file that also contains the requested quantity.
 const badgesSql = (dims: readonly string[]) =>
   dims
     .map(
       (d) =>
-        `SELECT DISTINCT mrf_id, '${d}' AS dim, ${d}::VARCHAR AS value FROM candidates WHERE reason IS NULL AND ${d} IS DISTINCT FROM $${d}`,
+        `SELECT DISTINCT mrf_id, '${d}' AS dim, ${d}::VARCHAR AS value FROM candidates WHERE reason IS NULL${d === "drug_unit" || d === "drug_type" ? "" : ` AND ${d} IS DISTINCT FROM $${d}`}`,
     )
     .join("\nUNION ALL\n");
 
@@ -240,9 +242,22 @@ export async function runComparison(
     ] as const;
   });
 
+  const values = (field: "drug_unit" | "drug_type") =>
+    relaxedDims.includes(field)
+      ? new Set(badges.filter((b) => b.dim === field).map((b) => b.value))
+      : new Set([query[field]]);
+  const units = values("drug_unit");
+  const types = values("drug_type");
+  const comparable =
+    units.size === 1 &&
+    types.size === 1 &&
+    ((!units.has(null) && !types.has(null)) ||
+      (query.code_type !== "NDC" && !isDrugHcpcs(query) && units.has(null) && types.has(null)));
+
   const badgesByMrf = new Map<string, string[]>();
   for (const b of badges) {
     const requested = params[b.dim as keyof typeof params];
+    if (requested === b.value) continue;
     const list = badgesByMrf.get(b.mrf_id) ?? [];
     list.push(`${b.dim}: ${b.value ?? "null"} (requested ${requested ?? "null"})`);
     badgesByMrf.set(b.mrf_id, list);
@@ -274,7 +289,9 @@ export async function runComparison(
             mrf_max_usd: p.mrf_max_usd,
             eligible_row_count: toSafeNumber(p.eligible_row_count),
             price_percentile_rank:
-              cohortN >= POLICY.min_cohort_for_percentile ? p.price_percentile_rank : null,
+              comparable && cohortN >= POLICY.min_cohort_for_percentile
+                ? p.price_percentile_rank
+                : null,
             quality: qualityByCcn.get(p.ccn) ?? null,
             pareto_nondominated: null,
             quality_note: null,
@@ -284,8 +301,16 @@ export async function runComparison(
           },
         ],
   );
+  if (!comparable)
+    all.sort(
+      (a, b) => a.hospital_name.localeCompare(b.hospital_name) || a.ccn.localeCompare(b.ccn),
+    );
   const rated = all.filter((h) => h.quality?.score_numeric != null);
+  // Retain quality overlap notes independently of price eligibility.
   computeParetoFrontier(rated);
+  if (!comparable) {
+    for (const h of rated) h.pareto_nondominated = null;
+  }
 
   return ComparisonResultSchema.parse({
     snapshot_id: snapshot.snapshot_id,
@@ -296,9 +321,9 @@ export async function runComparison(
     price_cohort_n: cohortN,
     rated_ccn_count: new Set(rated.map((h) => h.ccn)).size,
     rated_distinct_mrf_count: new Set(rated.map((h) => h.mrf_id)).size,
-    cohort_p25: prices[0]?.cohort_p25 ?? null,
-    cohort_p50: prices[0]?.cohort_p50 ?? null,
-    cohort_p75: prices[0]?.cohort_p75 ?? null,
+    cohort_p25: comparable ? (prices[0]?.cohort_p25 ?? null) : null,
+    cohort_p50: comparable ? (prices[0]?.cohort_p50 ?? null) : null,
+    cohort_p75: comparable ? (prices[0]?.cohort_p75 ?? null) : null,
     quality_distinguishable: rated.every((h) => h.quality_note === null),
     hospitals: rated,
     unrated_hospitals: all.filter((h) => !rated.includes(h)),
