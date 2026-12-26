@@ -189,7 +189,7 @@ export async function runCatalogQuery(
   const lists = catalogListsPath(snapshot);
   const shared = await sharedCatalog(db, snapshot);
   const { procedures, payers, measures } = await withConnection(db, async (conn) => {
-    await createSnapshotViews(conn, snapshot);
+    if (!shared) await createSnapshotViews(conn, snapshot);
     await conn.run(
       `CREATE OR REPLACE TEMP VIEW catalog_lists AS SELECT * FROM read_parquet(${sqlString(lists)})`,
     );

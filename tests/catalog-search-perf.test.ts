@@ -248,6 +248,33 @@ describe("catalog search ranking", () => {
     },
   );
 
+  it("creates source views only for the shared build and alternate snapshots", async () => {
+    const fresh = await createDb();
+    try {
+      const connect = fresh.connect.bind(fresh);
+      const sources = Object.keys(snapshot.files).map(
+        (name) => `CREATE OR REPLACE TEMP VIEW ${name} `,
+      );
+      const counts: (() => number)[] = [];
+      vi.spyOn(fresh, "connect").mockImplementation(async () => {
+        const conn = await connect();
+        const { calls } = vi.spyOn(conn, "run").mock;
+        counts.push(
+          () => calls.filter(([sql]) => sources.some((prefix) => sql.startsWith(prefix))).length,
+        );
+        return conn;
+      });
+
+      const searchOn = (from: Snapshot) => runCatalogQuery(fresh, from, { q: "70450" }, CMS70);
+      const first = await searchOn(snapshot);
+      expect(await searchOn(snapshot)).toEqual(first);
+      expect(await searchOn({ ...snapshot })).toEqual(first);
+      expect(counts.map((count) => count())).toEqual([sources.length, 0, 0, sources.length]);
+    } finally {
+      fresh.closeSync();
+    }
+  });
+
   it("rebuilds after the word index fails partway through a cold start", async () => {
     const fresh = await createDb();
     try {
