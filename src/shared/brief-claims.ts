@@ -340,7 +340,9 @@ function describeHospital(
   );
   if (h.pareto_nondominated === true) parts.push("on the price–quality frontier");
   if (h.pareto_nondominated === false) {
-    parts.push("another hospital is no more expensive and rated better");
+    parts.push(
+      "another hospital has a lower price for the same rating or a better rating at no higher price",
+    );
   }
   if (h.quality_note) parts.push(h.quality_note);
   if (siblings.length > 0) parts.push(`shares one price file with ${joinNames(siblings)}`);
