@@ -11,8 +11,8 @@ export const RELEASE_FORMAT_VERSION = 1;
 
 /**
  * Release data is missing, stale, damaged or unreachable: the request answers 503 and never a
- * partial or older result. A code verified absent is an empty result instead. The response omits
- * the message, so it may name the fault.
+ * partial or older result. A code verified absent is an empty result instead. It is
+ * neither logged nor sent, and its message is fixed text: no path, SQL, value or cause.
  */
 export class ReleaseUnavailableError extends Error {}
 
@@ -211,8 +211,8 @@ export function parseReleaseManifest(text: string, digest: string): ReleaseManif
   }
   try {
     return ReleaseManifestSchema.parse(JSON.parse(text));
-  } catch (cause) {
-    throw new ReleaseUnavailableError("Unsupported release manifest", { cause });
+  } catch {
+    throw new ReleaseUnavailableError("Unsupported release manifest");
   }
 }
 

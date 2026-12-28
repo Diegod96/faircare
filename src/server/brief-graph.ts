@@ -242,7 +242,7 @@ export async function generateBrief(opts: {
   const sourceDates = await release.sourceDates();
   for (const { mrf_id } of [...comparison.hospitals, ...comparison.unrated_hospitals]) {
     if (!sourceDates.has(mrf_id)) {
-      throw new ReleaseUnavailableError(`No source record for price file ${mrf_id}`);
+      throw new ReleaseUnavailableError("A price file has no source record");
     }
   }
   const allClaims = buildBriefClaims(comparison, query, sourceDates);

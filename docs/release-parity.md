@@ -38,9 +38,15 @@ Add new requests in a lane's own test file and compare the readers live. Don't e
 
 Compare, provenance and brief send `Cache-Control: no-store`, and `X-FairCare-Policy-Revision` on success only. Review configuration never comes from a release. The brief takes its prices and source dates from one `Release`. Interpretation makes all its catalog lookups on one `Release`.
 
-Every 503 for price data logs its cause.
+An expected 503 logs nothing, and its body is only the text above. `ReleaseUnavailableError` carries a fixed message, never a path, SQL, value or `cause`.
 
-**DuckDB failures.** `duckDbRelease` turns a missing, truncated or undecodable file into a 503. DuckDB reports these only as text, so the match is on its message prefixes, recorded from damaged copies of the fixture. SQL mistakes, a closed database and running out of memory stay 500. Files are hashed in full at startup, not per request, so later damage that still decodes is not detected.
+**DuckDB failures.** `duckDbRelease` turns a missing, truncated or undecodable file into a 503. DuckDB reports these only as text, so the match is on its message prefixes, recorded from damaged copies of the fixture. SQL mistakes, a closed database and running out of memory stay 500. Damage that still decodes can go unnoticed, because no file is rehashed per request and startup checks vary:
+
+| File | At startup |
+|---|---|
+| `items`, `item_codes`, `rates` | Full hash against the catalog lists receipt. On Vercel, size and footer hash only; the build did the full hash. |
+| `catalog-lists.parquet` | Full hash |
+| The other Parquet tables | One row is read. No hash. |
 
 **Absence.** A missing `codes` row proves nothing by itself. A code is absent only when the complete catalog has been checked and doesn't list it.
 

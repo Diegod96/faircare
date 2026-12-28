@@ -50,7 +50,7 @@ export function loadPolicyLookupFailures(snapshot: {
   }
   try {
     return new Map(Object.entries(LookupFailuresSchema.parse(JSON.parse(json))));
-  } catch (cause) {
-    throw new ReleaseUnavailableError(`Damaged ${path}`, { cause });
+  } catch {
+    throw new ReleaseUnavailableError(`Damaged ${POLICY_LOOKUPS_FILENAME}`);
   }
 }

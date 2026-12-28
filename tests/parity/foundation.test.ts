@@ -9,8 +9,9 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
+import { inspect } from "node:util";
 import type { DuckDBInstance } from "@duckdb/node-api";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { createDb } from "../../src/server/db.js";
 import { loadManifest, type Snapshot } from "../../src/server/manifest.js";
 import {
@@ -60,8 +61,18 @@ afterAll(() => {
   rmSync(scratch, { recursive: true, force: true });
 });
 afterEach(() => vi.restoreAllMocks());
-/** Unavailable releases and bugs are logged; keep expected ones out of the test output. */
+/** Hono logs a bug's 500; keep the expected ones out of the test output. */
 const quiet = () => vi.spyOn(console, "error").mockImplementation(() => {});
+/** Captures everything the server prints from here to the end of the test. */
+function captureOutput() {
+  const spies = [
+    ...(["debug", "error", "info", "log", "trace", "warn"] as const).map((method) =>
+      vi.spyOn(console, method).mockImplementation(() => {}),
+    ),
+    ...[process.stdout, process.stderr].map((s) => vi.spyOn(s, "write").mockReturnValue(true)),
+  ];
+  return () => spies.flatMap((spy) => spy.mock.calls as unknown[][]);
+}
 
 const caseNamed = (name: string) => {
   const found = PARITY_CASES.find((c) => c.name === name);
@@ -89,7 +100,6 @@ describe("DuckDB reference", () => {
 const UNAVAILABLE = { status: 503, body: { error: "Price data is unavailable." } };
 
 describe("release reader contract", () => {
-  beforeEach(() => void quiet());
   const ROUTES = [
     "health",
     "catalog: blank",
@@ -157,7 +167,36 @@ describe("release reader contract", () => {
     expect(headers).not.toHaveProperty("x-faircare-policy-revision");
   });
 
+  it("keeps an unavailable release's message and cause out of logs and responses", async () => {
+    const canary = new ReleaseUnavailableError("canary /private/path", {
+      cause: new Error("canary SELECT secret"),
+    });
+    const output = captureOutput();
+    const answers = [
+      ...(await Promise.all(
+        ROUTES.map((route) => answerCase({ reader: () => Promise.reject(canary) }, route)),
+      )),
+      ...(await Promise.all(
+        (
+          [
+            ["catalog", "catalog: blank"],
+            ["comparison", "compare: worked example"],
+            ["provenance", "provenance: whole snapshot"],
+            ["catalog", "interpret: cash and setting"],
+            ["sourceDates", "brief: insured"],
+          ] as const
+        ).map(([read, name]) =>
+          answerCase({ reader: trackedReader(read, canary).reader }, caseNamed(name)),
+        ),
+      )),
+    ];
+    for (const answer of answers) expect(answer).toMatchObject(UNAVAILABLE);
+    expect(JSON.stringify(answers)).not.toContain("canary");
+    expect(output()).toEqual([]);
+  });
+
   it("keeps unexpected errors as 500", async () => {
+    quiet();
     const { reader } = trackedReader("comparison", new Error("synthetic bug"));
     const { status } = await answerCase({ reader }, caseNamed("compare: worked example"));
     expect(status).toBe(500);
@@ -229,8 +268,6 @@ describe("release reader contract", () => {
 });
 
 describe("DuckDB file failures", () => {
-  beforeEach(() => void quiet());
-
   const FAULTS = {
     missing: (file: string) => rmSync(file),
     empty: (file: string) => truncateSync(file, 0),
@@ -257,10 +294,33 @@ describe("DuckDB file failures", () => {
     cpSync(SNAPSHOT_DIR, dir, { recursive: true });
     const damaged = loadManifest(dir);
     FAULTS[fault as keyof typeof FAULTS](damaged.files[table]);
+    const output = captureOutput();
     const { status, body } = await answerCase({ db, snapshot: damaged }, caseNamed(name));
     expect({ status, body }).toEqual(UNAVAILABLE);
-    // The cause stays in the server log.
-    expect(console.error).toHaveBeenCalledWith(expect.any(ReleaseUnavailableError));
+    expect(output()).toEqual([]);
+  });
+
+  it("carries no path, SQL or cause in the error itself", async () => {
+    const dir = mkdtempSync(join(scratch, "canary-"));
+    cpSync(SNAPSHOT_DIR, dir, { recursive: true });
+    const damaged = loadManifest(dir);
+    rmSync(damaged.files.rates);
+    writeFileSync(join(dirname(damaged.files.rates), "financial-aid-lookups.json"), '{"canary":1}');
+    const release = duckDbRelease(db, damaged);
+    const intactRates = duckDbRelease(db, {
+      ...damaged,
+      files: { ...damaged.files, rates: snapshot.files.rates },
+    });
+    for (const read of [
+      release.catalog({ cms70_only: false, limit: 20 }),
+      release.comparison(CPT_00200),
+      intactRates.comparison(CPT_00200),
+    ]) {
+      const error = await read.catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(ReleaseUnavailableError);
+      expect(error).not.toHaveProperty("cause");
+      expect(inspect(error)).not.toMatch(/canary-|"canary"|SELECT|IO Error/);
+    }
   });
 
   it("answers 503 for damaged lookup failures", async () => {
@@ -276,6 +336,7 @@ describe("DuckDB file failures", () => {
   });
 
   it("leaves programming errors alone", async () => {
+    quiet();
     const release = duckDbRelease(db, snapshot);
     const unbound = release.comparison({ ...CPT_00200, code_type: undefined } as never);
     await expect(unbound).rejects.not.toBeInstanceOf(ReleaseUnavailableError);
@@ -437,7 +498,6 @@ describe("frozen release fixture", () => {
   });
 
   it("answers only from a catalog proven complete by the manifest", async () => {
-    quiet();
     // As a driver returns them: any order, BIGINT as text, and the digest column.
     const stored = {
       blocks: blocks

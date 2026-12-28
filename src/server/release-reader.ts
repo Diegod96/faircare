@@ -51,7 +51,7 @@ export { ReleaseUnavailableError };
 const FILE_ERROR =
   /^(IO Error|Data Corruption Error|Invalid Error|Not a Parquet file|Invalid Input Error: (File '|Failed to read file|No magic bytes|Invalid unicode))/;
 
-const isFileFailure = (error: unknown): error is Error =>
+const isFileFailure = (error: unknown) =>
   error instanceof Error &&
   (error instanceof CatalogListsError || "syscall" in error || FILE_ERROR.test(error.message));
 
@@ -60,9 +60,10 @@ export function duckDbRelease(db: DuckDBInstance, snapshot: Snapshot): Release {
   const guard = async <T>(work: Promise<T>) => {
     try {
       return await work;
-    } catch (cause) {
-      if (isFileFailure(cause)) throw new ReleaseUnavailableError(cause.message, { cause });
-      throw cause;
+    } catch (error) {
+      // No message or cause: DuckDB's text can hold paths, SQL and values.
+      if (isFileFailure(error)) throw new ReleaseUnavailableError("Cannot read a snapshot file");
+      throw error;
     }
   };
   const read = <T>(fn: Parameters<typeof withConnection<T>>[1]) =>
