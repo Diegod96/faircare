@@ -124,6 +124,9 @@ export async function packOracle(snapshot: Snapshot, root: string, limits: Limit
               return typeof value === "bigint" ? Number(value) : value;
             }),
           )}\n`;
+          if (Buffer.byteLength(line) > limits.block_bytes) {
+            throw new Error(`One ${kind} row exceeds ${limits.block_bytes} bytes`);
+          }
           const payer = kind === "prices" ? (record.payer_canonical as string | null) : null;
           const business = kind === "prices" ? (record.line_of_business as string | null) : null;
           if (

@@ -8,7 +8,12 @@ import {
   type ShoppableCms70Config,
 } from "../shared/schemas.js";
 import { catalogListsPath } from "./catalog-lists.js";
-import { createSnapshotViews, rows, type SnapshotIdentity } from "./compare.js";
+import {
+  createSnapshotViews,
+  rejectOtherSnapshot,
+  rows,
+  type SnapshotIdentity,
+} from "./compare.js";
 import { sqlString, withConnection } from "./db.js";
 import type { Snapshot } from "./manifest.js";
 
@@ -232,12 +237,17 @@ export async function readCatalogRows(
 }
 
 /** Turns one release's rows into the response. Every reader shares this step. */
-export const renderCatalog = (snapshot: SnapshotIdentity, read: CatalogRows): CatalogResult =>
-  CatalogResultSchema.parse({
+export function renderCatalog(snapshot: SnapshotIdentity, read: CatalogRows): CatalogResult {
+  rejectOtherSnapshot(snapshot, read);
+  const { procedures, payers, measures } = read;
+  return CatalogResultSchema.parse({
     snapshot_id: snapshot.snapshot_id,
     is_synthetic_demo: snapshot.is_synthetic_demo,
-    ...read,
+    procedures,
+    payers,
+    measures,
   });
+}
 
 /** Procedure/payer/measure pickers for the compare form, scored deterministically in DuckDB. */
 export async function runCatalogQuery(

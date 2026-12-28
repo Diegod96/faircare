@@ -1,4 +1,5 @@
 import type { DuckDBConnection, DuckDBInstance } from "@duckdb/node-api";
+import { compareText } from "../shared/compare-text.js";
 import {
   type ProvenanceQuery,
   type ProvenanceResult,
@@ -12,6 +13,7 @@ import {
   type FinancialAidInputs,
   loadFinancialAidInputs,
   type PolicyFiles,
+  rejectOtherSnapshot,
   rows,
   type SnapshotIdentity,
 } from "./compare.js";
@@ -130,11 +132,13 @@ export async function runProvenanceQuery(
 export function renderProvenance(
   snapshot: SnapshotIdentity,
   query: ProvenanceQuery,
-  { sources, mappings, codes, aidInputs }: ProvenanceRows,
+  read: ProvenanceRows,
   verifiedFinancialAid: readonly VerifiedFinancialAidEntry[],
   allowedPolicyHosts: readonly string[],
   allowedHostsByCcn?: ReadonlyMap<string, readonly string[]>,
 ): ProvenanceResult {
+  rejectOtherSnapshot(snapshot, read);
+  const { sources, mappings, codes, aidInputs } = read;
   const resolveAid = createFinancialAidResolver(
     aidInputs,
     verifiedFinancialAid,
@@ -177,7 +181,7 @@ export function renderProvenance(
     })),
     code_provenance: codes,
     financial_aid: [...mrfsByCcn]
-      .sort(([a], [b]) => a.localeCompare(b))
+      .sort(([a], [b]) => compareText(a, b))
       .map(([ccn, mrfIds]) => ({ ccn, exposure: resolveAid(ccn, mrfIds) })),
   });
 }

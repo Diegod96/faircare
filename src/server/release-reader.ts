@@ -6,6 +6,7 @@ import type {
   ShoppableCms70Config,
 } from "../shared/schemas.js";
 import { type CatalogRows, readCatalogRows } from "./catalog.js";
+import { CatalogListsError } from "./catalog-lists.js";
 import {
   type ComparisonRows,
   createSnapshotViews,
@@ -16,6 +17,7 @@ import {
 import { withConnection } from "./db.js";
 import type { Snapshot } from "./manifest.js";
 import { type ProvenanceRows, readProvenanceRows } from "./provenance.js";
+import { ReleaseUnavailableError } from "./release-format.js";
 
 /**
  * One immutable generation. A request resolves it once and makes every read through it, so an
@@ -39,24 +41,41 @@ export type Release = {
 /** Resolves the active generation. Called once per valid request. */
 export type ReleaseReader = () => Promise<Release>;
 
+export { ReleaseUnavailableError };
+
 /**
- * Release data is missing, stale, damaged or unreachable: the request answers 503 and never a
- * partial or older result. A code verified absent is an empty result instead. The response omits
- * the message, so it may name the fault.
+ * What a missing or damaged file produces. DuckDB's errors carry only text, and its Parquet
+ * decoder's are untyped ("Invalid Error"). SQL mistakes read "Binder Error", "Parser Error",
+ * "Conversion Error" or another "Invalid Input Error", and stay bugs.
  */
-export class ReleaseUnavailableError extends Error {}
+const FILE_ERROR =
+  /^(IO Error|Data Corruption Error|Invalid Error|Not a Parquet file|Invalid Input Error: (File '|Failed to read file|No magic bytes|Invalid unicode))/;
+
+const isFileFailure = (error: unknown): error is Error =>
+  error instanceof Error &&
+  (error instanceof CatalogListsError || "syscall" in error || FILE_ERROR.test(error.message));
 
 /** The authoritative default: the snapshot's Parquet files through DuckDB. */
 export function duckDbRelease(db: DuckDBInstance, snapshot: Snapshot): Release {
+  const guard = async <T>(work: Promise<T>) => {
+    try {
+      return await work;
+    } catch (cause) {
+      if (isFileFailure(cause)) throw new ReleaseUnavailableError(cause.message, { cause });
+      throw cause;
+    }
+  };
   const read = <T>(fn: Parameters<typeof withConnection<T>>[1]) =>
-    withConnection(db, async (conn) => {
-      await createSnapshotViews(conn, snapshot);
-      return fn(conn);
-    });
+    guard(
+      withConnection(db, async (conn) => {
+        await createSnapshotViews(conn, snapshot);
+        return fn(conn);
+      }),
+    );
   return {
     snapshot,
     digest: null,
-    catalog: (query, cms70) => readCatalogRows(db, snapshot, query, cms70),
+    catalog: (query, cms70) => guard(readCatalogRows(db, snapshot, query, cms70)),
     comparison: (query) => read((conn) => readComparisonRows(conn, snapshot, query)),
     provenance: (query) => read((conn) => readProvenanceRows(conn, snapshot, query)),
     sourceDates: () =>

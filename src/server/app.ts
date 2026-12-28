@@ -170,6 +170,7 @@ export function createApp(
       return c.json(await fn(release));
     } catch (err) {
       if (err instanceof ReleaseUnavailableError) {
+        console.error(err);
         return c.json({ error: "Price data is unavailable." }, 503);
       }
       if (err instanceof SnapshotExpiredError) return c.json({ error: err.message }, 409);

@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { z } from "zod";
 import type { Snapshot } from "./manifest.js";
+import { ReleaseUnavailableError } from "./release-format.js";
 
 export const POLICY_LOOKUPS_FILENAME = "financial-aid-lookups.json";
 
@@ -47,5 +48,9 @@ export function loadPolicyLookupFailures(snapshot: {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     json = "{}";
   }
-  return new Map(Object.entries(LookupFailuresSchema.parse(JSON.parse(json))));
+  try {
+    return new Map(Object.entries(LookupFailuresSchema.parse(JSON.parse(json))));
+  } catch (cause) {
+    throw new ReleaseUnavailableError(`Damaged ${path}`, { cause });
+  }
 }

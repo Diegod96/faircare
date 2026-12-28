@@ -4,9 +4,17 @@
  */
 import { createHash } from "node:crypto";
 import { z } from "zod";
+import { compareText } from "../shared/compare-text.js";
 import { COMPARABILITY_POLICY_V1 } from "../shared/policy.js";
 
 export const RELEASE_FORMAT_VERSION = 1;
+
+/**
+ * Release data is missing, stale, damaged or unreachable: the request answers 503 and never a
+ * partial or older result. A code verified absent is an empty result instead. The response omits
+ * the message, so it may name the fault.
+ */
+export class ReleaseUnavailableError extends Error {}
 
 /** Copied byte for byte from the snapshot, so existing queries read them unchanged. */
 export const RELEASE_COPIES = [
@@ -91,28 +99,34 @@ export const BLOCK_COLUMNS = {
 export type BlockKind = keyof typeof BLOCK_COLUMNS;
 export const BLOCK_KINDS = Object.keys(BLOCK_COLUMNS) as BlockKind[];
 
-/** One line of blocks.ndjson. Payer fields are null unless `kind` is "prices". */
-export type BlockRow = {
-  block_id: number;
-  kind: BlockKind;
-  byte_offset: number;
-  byte_length: number;
-  sha256: string;
-  row_count: number;
-  payer_canonical: string | null;
-  line_of_business: string | null;
-};
+const count = z.number().int().nonnegative();
+/** `pg` returns BIGINT as text. */
+const rowCount = z.union([count, z.string().regex(/^\d+$/).transform(Number).pipe(count)]);
 
-/** One line of codes.ndjson. Block IDs ascend. A code missing here is absent from the release. */
-export type CodeRow = {
-  code_type: string;
-  billing_code: string;
+/** One line of blocks.ndjson. Payer fields are null unless `kind` is "prices". */
+export const BlockRowSchema = z.object({
+  block_id: rowCount,
+  kind: z.enum(BLOCK_KINDS),
+  byte_offset: rowCount,
+  byte_length: rowCount,
+  sha256: z.string(),
+  row_count: rowCount,
+  payer_canonical: z.string().nullable(),
+  line_of_business: z.string().nullable(),
+});
+export type BlockRow = z.infer<typeof BlockRowSchema>;
+
+/** One line of codes.ndjson. Block IDs ascend. */
+export const CodeRowSchema = z.object({
+  code_type: z.string(),
+  billing_code: z.string(),
   /** Rates joined to the code, before any policy rule. */
-  rate_count: number;
-  price_blocks: number[];
-  eligibility_blocks: number[];
-  rights_blocks: number[];
-};
+  rate_count: rowCount,
+  price_blocks: z.array(count),
+  eligibility_blocks: z.array(count),
+  rights_blocks: z.array(count),
+});
+export type CodeRow = z.infer<typeof CodeRowSchema>;
 
 /** Disposable local catalog. Every row belongs to one release digest. */
 export const RELEASE_CATALOG_DDL = `
@@ -149,7 +163,6 @@ CREATE TABLE codes (
   PRIMARY KEY (digest, code_type, billing_code)
 );`;
 
-const count = z.number().int().nonnegative();
 const FileSchema = z.strictObject({ bytes: count, sha256: z.string().regex(/^[0-9a-f]{64}$/) });
 const RowsSchema = FileSchema.extend({ rows: count });
 
@@ -191,8 +204,51 @@ export const sha256Hex = (data: string | Uint8Array) =>
 export const manifestText = (manifest: ReleaseManifest) =>
   `${JSON.stringify(ReleaseManifestSchema.parse(manifest), null, 2)}\n`;
 
-/** Rejects any manifest whose bytes do not match the digest that names it. */
+/** Rejects a manifest whose bytes do not match the digest that names it, or of another format. */
 export function parseReleaseManifest(text: string, digest: string): ReleaseManifest {
-  if (sha256Hex(text) !== digest) throw new Error("Release manifest does not match its digest");
-  return ReleaseManifestSchema.parse(JSON.parse(text));
+  if (sha256Hex(text) !== digest) {
+    throw new ReleaseUnavailableError("Release manifest does not match its digest");
+  }
+  try {
+    return ReleaseManifestSchema.parse(JSON.parse(text));
+  } catch (cause) {
+    throw new ReleaseUnavailableError("Unsupported release manifest", { cause });
+  }
+}
+
+/**
+ * Checks one release's catalog rows, as read from Postgres in any order, against its manifest.
+ * Only rows returned here may answer a request: with the complete set proven, a code that is not
+ * among them is verified absent, and a deleted or edited row can never pass for one.
+ * ponytail: hashes the whole catalog per call. Per-bucket digests need a new format version.
+ */
+export function verifyCatalogRows(
+  manifest: ReleaseManifest,
+  rows: { blocks: unknown[]; codes: unknown[] },
+): { blocks: BlockRow[]; codes: CodeRow[] } {
+  const check = <T>(
+    name: "blocks" | "codes",
+    schema: z.ZodType<T>,
+    order: (a: T, b: T) => number,
+  ) => {
+    const parsed = z.array(schema).safeParse(rows[name]);
+    const sorted = parsed.data?.sort(order) ?? [];
+    const text = sorted.map((row) => `${JSON.stringify(row)}\n`).join("");
+    const expected = manifest.catalog[name];
+    if (!parsed.success || sorted.length !== expected.rows || sha256Hex(text) !== expected.sha256) {
+      throw new ReleaseUnavailableError(`Catalog ${name} do not match the release manifest`);
+    }
+    return sorted;
+  };
+  const blocks = check("blocks", BlockRowSchema, (a, b) => a.block_id - b.block_id);
+  const { block_rows, block_bytes } = manifest.limits;
+  if (blocks.some((b) => b.row_count > block_rows || b.byte_length > block_bytes)) {
+    throw new ReleaseUnavailableError("A block exceeds the release limits");
+  }
+  const codes = check(
+    "codes",
+    CodeRowSchema,
+    (a, b) => compareText(a.code_type, b.code_type) || compareText(a.billing_code, b.billing_code),
+  );
+  return { blocks, codes };
 }

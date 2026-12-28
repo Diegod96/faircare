@@ -1,3 +1,4 @@
+import { compareText } from "./compare-text.js";
 import type { AmountBasis } from "./ingest-schemas.js";
 import { billingScopeNote, COMPARABILITY_POLICY_V1 as POLICY, unrankedPrices } from "./policy.js";
 import type {
@@ -159,8 +160,8 @@ export function buildBriefClaims(
   const all = [...comparison.hospitals, ...comparison.unrated_hospitals].sort(
     (a, b) =>
       (unranked
-        ? a.hospital_name.localeCompare(b.hospital_name) || a.mrf_id.localeCompare(b.mrf_id)
-        : a.mrf_median_usd - b.mrf_median_usd) || a.ccn.localeCompare(b.ccn),
+        ? compareText(a.hospital_name, b.hospital_name) || compareText(a.mrf_id, b.mrf_id)
+        : a.mrf_median_usd - b.mrf_median_usd) || compareText(a.ccn, b.ccn),
   );
   if (n === 0 || all.length === 0) {
     return [
@@ -228,7 +229,7 @@ export function buildBriefClaims(
         (a, b) =>
           qualityRank(a.quality as QualityMeasure) - qualityRank(b.quality as QualityMeasure) ||
           a.mrf_median_usd - b.mrf_median_usd ||
-          a.ccn.localeCompare(b.ccn),
+          compareText(a.ccn, b.ccn),
       );
       const bestRank = qualityRank((byQuality[0] as HospitalResult).quality as QualityMeasure);
       const worstRank = qualityRank(
@@ -461,7 +462,7 @@ export function buildApprovedScriptPrompts(
   const charity =
     aid.size > 0
       ? [...aid.entries()]
-          .sort(([a], [b]) => a.localeCompare(b))
+          .sort(([a], [b]) => compareText(a, b))
           .map(([ccn, { name, url }]) =>
             prompt(
               `charity_care:${ccn}`,

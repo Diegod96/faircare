@@ -1,4 +1,5 @@
 import type { DuckDBConnection, DuckDBInstance } from "@duckdb/node-api";
+import { compareText } from "../shared/compare-text.js";
 import { PARQUET_TABLE_COLUMNS } from "../shared/ingest-schemas.js";
 import { computeParetoFrontier } from "../shared/pareto.js";
 import { isDrugHcpcs } from "../shared/policy.js";
@@ -25,6 +26,7 @@ import {
   type PolicyLookupFailure,
   policyLookupUrlKey,
 } from "./policy-lookups.js";
+import { ReleaseUnavailableError } from "./release-format.js";
 
 // code_type + billing_code select candidate rows; every other strict field gates eligibility.
 const GATE_FIELDS = POLICY.strict_match_fields.filter(
@@ -278,15 +280,26 @@ export async function runComparison(
   );
 }
 
+/** Rows that name a snapshot must name the one the request resolved. */
+export function rejectOtherSnapshot(snapshot: SnapshotIdentity, read: object) {
+  for (const key of ["snapshot_id", "is_synthetic_demo"] as const) {
+    if (key in read && (read as SnapshotIdentity)[key] !== snapshot[key]) {
+      throw new ReleaseUnavailableError(`Rows from another snapshot: ${key} differs`);
+    }
+  }
+}
+
 /** Turns one release's rows into the response. Every reader shares this step. */
 export function renderComparison(
   snapshot: SnapshotIdentity,
   query: CompareQuery,
-  { prices, excluded, badges, quality, aidInputs }: ComparisonRows,
+  read: ComparisonRows,
   verifiedFinancialAid: readonly VerifiedFinancialAidEntry[],
   allowedPolicyHosts: readonly string[],
   allowedHostsByCcn?: ReadonlyMap<string, readonly string[]>,
 ): ComparisonResult {
+  rejectOtherSnapshot(snapshot, read);
+  const { prices, excluded, badges, quality, aidInputs } = read;
   const relaxedDims = relaxedDimensions(query);
   const params = comparisonParams(query);
 
@@ -344,15 +357,13 @@ export function renderComparison(
             pareto_nondominated: null,
             quality_note: null,
             financial_aid: resolveAid(p.ccn, [p.mrf_id]),
-            relaxed_badges: [...(badgesByMrf.get(p.mrf_id) ?? [])].sort(),
+            relaxed_badges: [...(badgesByMrf.get(p.mrf_id) ?? [])].sort(compareText),
             ...coordinates(p),
           },
         ],
   );
   if (!comparable)
-    all.sort(
-      (a, b) => a.hospital_name.localeCompare(b.hospital_name) || a.ccn.localeCompare(b.ccn),
-    );
+    all.sort((a, b) => compareText(a.hospital_name, b.hospital_name) || compareText(a.ccn, b.ccn));
   const rated = all.filter((h) => h.quality?.score_numeric != null);
   // Retain quality overlap notes independently of price eligibility.
   computeParetoFrontier(rated);

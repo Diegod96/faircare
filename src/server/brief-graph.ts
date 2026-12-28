@@ -27,6 +27,7 @@ import {
 } from "./ai-config.js";
 import { warnAiFallback } from "./ai-log.js";
 import { renderComparison } from "./compare.js";
+import { ReleaseUnavailableError } from "./release-format.js";
 import type { Release } from "./release-reader.js";
 
 const MAX_ATTEMPTS = 2;
@@ -237,7 +238,14 @@ export async function generateBrief(opts: {
     opts.allowedPolicyHosts,
     opts.allowedHostsByCcn,
   );
-  const allClaims = buildBriefClaims(comparison, query, await release.sourceDates());
+  // A file that reported no date is null; one the release never lists is missing data.
+  const sourceDates = await release.sourceDates();
+  for (const { mrf_id } of [...comparison.hospitals, ...comparison.unrated_hospitals]) {
+    if (!sourceDates.has(mrf_id)) {
+      throw new ReleaseUnavailableError(`No source record for price file ${mrf_id}`);
+    }
+  }
+  const allClaims = buildBriefClaims(comparison, query, sourceDates);
   const allPrompts = buildApprovedScriptPrompts(comparison, insuranceMode);
   const base = {
     snapshot_id: release.snapshot.snapshot_id,
