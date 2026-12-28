@@ -230,17 +230,19 @@ export async function generateBrief(opts: {
   const { release, query, insuranceMode } = opts;
   const env = opts.env ?? process.env;
   const config = readAiConfig(env);
+  const read = await release.comparison(query);
   const comparison = renderComparison(
     release.snapshot,
     query,
-    await release.comparison(query),
+    read,
     opts.financialAidEntries,
     opts.allowedPolicyHosts,
     opts.allowedHostsByCcn,
   );
-  // A file that reported no date is null; one the release never lists is missing data.
+  // A file that reported no date is null; one the release never lists is missing data. Check the
+  // rows, not the rendered hospitals: a file mapped to no hospital still counts in the cohort.
   const sourceDates = await release.sourceDates();
-  for (const { mrf_id } of [...comparison.hospitals, ...comparison.unrated_hospitals]) {
+  for (const { mrf_id } of read.prices) {
     if (!sourceDates.has(mrf_id)) {
       throw new ReleaseUnavailableError("A price file has no source record");
     }

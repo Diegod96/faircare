@@ -265,6 +265,38 @@ describe("release reader contract", () => {
       expect(await answer(partial), missing).toMatchObject(UNAVAILABLE);
     }
   });
+
+  // M6 maps to no hospital, so no claim names it, but its price still counts in the cohort.
+  it.each([
+    ["one of several files", "00200", 6],
+    ["the only eligible file", "00500", 1],
+  ])("requires the source record of an unmapped file: %s", async (_, billing_code, files) => {
+    const release = duckDbRelease(db, snapshot);
+    const query = { ...CPT_00200, billing_code };
+    const read = await release.comparison(query);
+    expect(new Set(read.prices.map((p) => p.mrf_id)).size).toBe(files);
+    expect(read.prices.find((p) => p.mrf_id === "M6")).toMatchObject({ ccn: null });
+
+    const dates = await release.sourceDates();
+    const comparison = vi.fn(release.comparison);
+    const answer = (sourceDates: typeof dates) =>
+      answerCase(
+        { reader: async () => ({ ...release, comparison, sourceDates: async () => sourceDates }) },
+        {
+          name: "brief: unmapped file",
+          path: "/api/brief",
+          body: JSON.stringify({
+            snapshot_id: snapshot.snapshot_id,
+            comparison_params: query,
+            insurance_mode: "insured",
+          }),
+        },
+      );
+    expect(await answer(new Map([...dates, ["M6", null]]))).toMatchObject({ status: 200 });
+    expect(comparison).toHaveBeenCalledTimes(1);
+    const partial = new Map([...dates].filter(([id]) => id !== "M6"));
+    expect(await answer(partial)).toMatchObject(UNAVAILABLE);
+  });
 });
 
 describe("DuckDB file failures", () => {
