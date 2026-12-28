@@ -1,0 +1,129 @@
+# Release parity
+
+A local experiment: can a Postgres catalog plus immutable files answer exactly what DuckDB answers today? DuckDB stays authoritative and is the only reader the server starts with. No setting selects another one; a reader can only be passed to `createApp` in code. Everything here is fictional, offline and AI-off.
+
+## What is frozen
+
+`tests/parity/fixture-v1/` is frozen. Changing data, requests or format means a new fixture version, made by the foundation owner.
+
+| Path | Contents |
+|---|---|
+| `snapshot/` | The fictional snapshot `synthetic-parity-v1`, as Parquet. Input for DuckDB and the packer. |
+| `corpus.json` | Every parity request with its status, headers and body, recorded from commit `e750235` before the reader seam existed. |
+| `releases/<digest>/` | The same snapshot packed in format v1. Input for the candidate reader, expected output for the packer. |
+
+`tests/parity/fixture.ts` holds the paths, configuration, requests and `answerCase()`. To check the recording, run `pnpm tsx tests/parity/build-fixture.ts <new directory>` and `diff -r` the result with `fixture-v1`.
+
+Add new requests in a lane's own test file and compare the readers live. Don't edit the corpus.
+
+## Reader contract
+
+`src/server/release-reader.ts` defines `ReleaseReader = () => Promise<Release>`.
+
+- **One generation per request.** Each valid request resolves one `Release` and makes every read through it. A 400 or 429 never resolves one.
+- **Rows only.** A reader returns `CatalogRows`, `ComparisonRows`, `ProvenanceRows` and source dates. `renderCatalog`, `renderComparison` and `renderProvenance` add the identity, policy review, ranking guards and response shape for every reader.
+- **Order.** Rows arrive in the order documented on each type. Text ties sort by UTF-8 bytes.
+- **Decimals.** Amounts are exact cents. A file's median is the average of its two middle rates, kept to a tenth of a cent. Ties and percent ranks use that exact value before conversion to a JSON number.
+- **Null and omitted.** `available_relaxed_drug_billing` is omitted when a code has none, `available_drug_billing` is then still `[]`. Everything else unknown is `null`.
+- **Digest.** `digest` is the SHA-256 of the release's `manifest.json`. It is `null` for DuckDB. Responses don't include it.
+
+| Status | When |
+|---|---|
+| 400 | The request fails its schema. |
+| 409 | The request pins another snapshot. Checked before any read or policy check. |
+| 503 `Price data is unavailable.` | The reader throws `ReleaseUnavailableError`: missing, stale, damaged or unreachable data. Never a partial or older answer. |
+| 503 `Financial assistance policy configuration is unavailable.` | Review configuration is missing or changed during the request. |
+| 500 | Anything else, which is a bug. A reader must wrap its own dependency failures. |
+
+Compare, provenance and brief send `Cache-Control: no-store`, and `X-FairCare-Policy-Revision` on success only. Review configuration never comes from a release. The brief takes its prices and source dates from one `Release`. Interpretation makes all its catalog lookups on one `Release`.
+
+A code with no `codes` row is a verified absence and gives an empty 200.
+
+## Release format v1
+
+Column lists, row types, the Postgres DDL and the manifest schema are in `src/server/release-format.ts`.
+
+- A release is `<root>/<digest>/`, where `digest` is the SHA-256 of `manifest.json`. `manifestText()` gives its exact bytes.
+- The seven `RELEASE_COPIES` are byte-for-byte copies from the snapshot. The lookups file is required.
+- Each block kind is one `<kind>.ndjson`: one JSON array per line, in `BLOCK_COLUMNS` order, UTF-8, `\n` after every line, uncompressed.
+- `prices` holds every rate once, with its Parquet row number and all its codes. `eligibility` counts each rate once per code, so its totals are memberships.
+- `blocks.ndjson` and `codes.ndjson` hold the Postgres rows, one JSON object per line, keys in type order, without the digest. Codes sort by UTF-8 bytes. Block references ascend without repeats.
+
+Row order, nulls first unless noted:
+
+| Kind | Order |
+|---|---|
+| `prices` | payer, line of business, codes, `file_row_number` |
+| `eligibility`, `rights` | all columns, left to right |
+| `search` | code type, billing code |
+| `payers` | file count descending, payer, line of business |
+
+Block IDs run from 0 across the kinds in `BLOCK_KINDS` order. Offsets are relative to the kind's file, and a file's blocks cover it without gaps. A new block starts when the next row would exceed `block_rows` or `block_bytes`, or, for `prices`, when the payer or line of business changes. A single row larger than `block_bytes` gets its own block.
+
+Uncompressed blocks keep the bytes independent of the zlib build. They are too large for real data, so a capacity run needs a compressed format v2.
+
+## Lanes
+
+Each lane adds files only. Shared types, `src/server/{app,compare,catalog,provenance}.ts`, `release-reader.ts`, `release-format.ts`, `fixture-v1/`, dependencies and integration tests stay with the foundation owner. Ask for a change there instead of making it.
+
+### Reference
+
+- **Owns** `tests/parity/reference*`.
+- **Uses** `SNAPSHOT_DIR`, `CPT_00100_QUERY`, `CPT_00200`, `CPT_00300`, `J0001`, `comparePath` and `answerCase`.
+- **Proves** the worked example, multi-option drugs, ties, exclusions, incompatible billing choices and all 127 nonempty relaxation subsets of `CPT_00300`, with expected values worked out independently of `compare.ts`. Exports the case list so integration can run it against the candidate. Includes a negative control that fails when one price changes.
+- **Run** `pnpm vitest run tests/parity/reference`
+- **Receipt** cases run, subsets covered, distinct cohorts seen, negative control output.
+
+### Packer
+
+- **Owns** `src/cli/release-packer.ts` and `tests/release-packer.test.ts`.
+- **Exports**
+
+  ```ts
+  /** Writes <root>/<digest>/ atomically and returns the digest. */
+  export function packRelease(
+    snapshot: Snapshot,
+    root: string,
+    limits: ReleaseManifest["limits"],
+  ): Promise<string>;
+  /** Rechecks every hash, offset, count and reference on disk. Throws on the first fault. */
+  export function verifyRelease(root: string, digest: string): Promise<ReleaseManifest>;
+  ```
+
+- **Uses** `loadManifest(SNAPSHOT_DIR)`, `verifyCatalogLists`, `createSnapshotViews`, `HARD_EXCLUSIONS_SQL`, `AVAILABLE_RATE`, `SELECTABLE_PAYER` and `RELEASE_LIMITS`. Not `pack-oracle.ts`, which loads everything into memory.
+- **Proves** output byte-identical to `releases/<digest>`, memory bounded by streaming, a damaged shard caught, and an interrupted run that leaves no release. Rejects rates without an item, null codes and repeated item codes.
+- **Watch for** DuckDB 2.0.1 can crash on DISTINCT queries over rates unless `compressed_materialization` is disabled, as in `src/cli/catalog-lists.ts`.
+- **Run** `pnpm vitest run tests/release-packer.test.ts`
+- **Receipt** digest, rates and memberships in and out, blocks per kind, peak memory, the damaged-shard error.
+
+### Candidate reader
+
+- **Owns** `src/server/release-candidate.ts` and `tests/release-candidate*`.
+- **Exports**
+
+  ```ts
+  /** The part of a Postgres client the reader needs. `pg.Pool` satisfies it. */
+  export type CatalogClient = {
+    query(sql: string, params?: unknown[]): Promise<{ rows: Record<string, unknown>[] }>;
+  };
+  /** Loads blocks.ndjson, codes.ndjson and the manifest in one transaction. */
+  export function loadRelease(client: CatalogClient, root: string, digest: string): Promise<void>;
+  /** Moves the pointer only if it still names `expected`. Also the rollback path. */
+  export function activateRelease(
+    client: CatalogClient,
+    digest: string,
+    expected: string | null,
+  ): Promise<void>;
+  export function candidateReader(client: CatalogClient, root: string): ReleaseReader;
+  ```
+
+- **Uses** `RELEASES_DIR`, `RELEASE_CATALOG_DDL`, `loadCorpus` and `answerCase({ reader }, case)`. `readComparisonRows`, `readProvenanceRows`, `searchProcedures`, `WORD_INDEX_SQL` and `MEASURES_SQL` run on any DuckDB connection that has the tables they name, so verified blocks can be loaded into temporary tables and queried unchanged. `ComparisonRows.excluded` must come from `eligibility`, because price blocks cover one payer only.
+- **Proves** zero corpus differences, 503 for a missing, stale or damaged file, block, row or pointer, and one generation when the pointer moves during a request. Eligible rates plus exclusions must equal the code's `rate_count`.
+- **Database** a disposable `postgres:16-alpine` container with a unique name, `--network none` and tmpfs data. The test setup blocks TCP, so the test's `CatalogClient` runs `docker exec -i <name> psql -XAtq -v ON_ERROR_STOP=1`, wraps the query in `json_agg` and passes values with `\bind`. No driver is installed. `pg` returns `bigint` as text and JSON returns a number, so convert explicitly.
+- **Offline suite** `pnpm test` runs without Docker. Postgres tests run only when `FAIRCARE_PARITY_PG` names the container and are otherwise reported as skipped. File and pointer faults that a stub client can show always run.
+- **Run** `FAIRCARE_PARITY_PG=<name> pnpm vitest run tests/release-candidate`
+- **Receipt** corpus differences by route, each fault with its status, generations seen per request, container removed.
+
+## Foundation checks
+
+`pnpm vitest run tests/parity/foundation` replays the corpus on DuckDB, checks the contract with stub readers and reconciles the frozen release.

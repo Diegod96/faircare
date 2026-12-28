@@ -1,0 +1,101 @@
+{
+  "format_version": 1,
+  "snapshot": {
+    "snapshot_id": "synthetic-parity-v1",
+    "created_at": "2026-12-01T00:00:00Z",
+    "normalizer_version": "fixture-1",
+    "is_synthetic_demo": true
+  },
+  "policy_version": "v1",
+  "limits": {
+    "block_rows": 16,
+    "block_bytes": 3000
+  },
+  "source": {
+    "items": {
+      "bytes": 2669,
+      "sha256": "8e4cfeeaf42a02624539844bd5f5212925c62dc0fb12b370526a041bc73a3bd4"
+    },
+    "item_codes": {
+      "bytes": 2069,
+      "sha256": "a7b53a4c3892f6a38d39ab9303145cbb3e7ed879b21834c5e83a97628366926c"
+    },
+    "rates": {
+      "bytes": 3562,
+      "sha256": "e31e5babaad74b0b0e1c9b7d6ced6885221772c10cc7093fa105db96fb3ade5f"
+    }
+  },
+  "counts": {
+    "rates": 76,
+    "memberships": 83
+  },
+  "copies": {
+    "mrf_sources.parquet": {
+      "bytes": 3854,
+      "sha256": "fd236c8e079da483f830b24b7e35ffc2cf4de33def55305c1ffe70c519185649"
+    },
+    "mrf_to_ccn.parquet": {
+      "bytes": 1047,
+      "sha256": "79a42ee1efd271fa0bec1a981dae89a22e8408c44175252de4c126248729b013"
+    },
+    "hospitals.parquet": {
+      "bytes": 1531,
+      "sha256": "1bad6aed0d683329788c9e87b4cb92d0b39095c272898e00476d27ec9619695e"
+    },
+    "quality_measures.parquet": {
+      "bytes": 3638,
+      "sha256": "f6c1100fc523e9097306e4fb7dd6f54a54e3063c315d27bf4cc819e1c251c422"
+    },
+    "financial_aid_policies.parquet": {
+      "bytes": 2215,
+      "sha256": "4170675b7bbfa23017ac0997bb02be8ac4015a2217a8a9a88d5e39166526a290"
+    },
+    "catalog-lists.parquet": {
+      "bytes": 7771,
+      "sha256": "5d519514dd714472bcbddc60115929872d735df9135de34b871b6a23c0cb776c"
+    },
+    "financial-aid-lookups.json": {
+      "bytes": 139,
+      "sha256": "c69e9586d156e16ab9eb8d4d95ac8c581495abf2310fcada1a8ad37e6c7b021e"
+    }
+  },
+  "blocks": {
+    "prices": {
+      "bytes": 14165,
+      "sha256": "4064671c1ab7cf619589a378833766057986f6904a870d5a724672d21a617b32",
+      "rows": 76
+    },
+    "eligibility": {
+      "bytes": 8267,
+      "sha256": "3fc2c87c58235ac4f2d3c3dddfa5f9aaea4ed8e8b13d22bb3b8d29f3f88905c3",
+      "rows": 56
+    },
+    "rights": {
+      "bytes": 9375,
+      "sha256": "075042b8a5f721b5af090a8e4a08ebcc50dccc515cb2218fabd02fb9286d57ff",
+      "rows": 146
+    },
+    "search": {
+      "bytes": 694,
+      "sha256": "ed1f4d791abfae3479d6667987b3c780530ebebe5c0f90eea42d5ba5e455c6a9",
+      "rows": 13
+    },
+    "payers": {
+      "bytes": 100,
+      "sha256": "17f71046622d95272d00befde57be3aa061f9ea05c9503056193817a65559552",
+      "rows": 3
+    }
+  },
+  "catalog": {
+    "blocks": {
+      "bytes": 5583,
+      "sha256": "94bab3c1fc0b30a716f84424ca8786cdf79539165b23f094b2b5751fb38d978a",
+      "rows": 26
+    },
+    "codes": {
+      "bytes": 14615,
+      "sha256": "d9b034d1c113dfc8a2d280d944880b8439001432e5643c255571f0ad75ca97d7",
+      "rows": 120
+    }
+  }
+}

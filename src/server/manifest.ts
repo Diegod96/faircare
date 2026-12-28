@@ -140,9 +140,11 @@ export function publishManifest(dataDir: string, raw: Manifest): Snapshot {
   return { ...manifest, files };
 }
 
-export function requireSnapshot(snapshot: Snapshot, requestedId?: string): Snapshot {
+export function requireSnapshot(
+  snapshot: Pick<Snapshot, "snapshot_id">,
+  requestedId?: string,
+): void {
   if (requestedId !== undefined && requestedId !== snapshot.snapshot_id) {
     throw new SnapshotExpiredError(requestedId, snapshot.snapshot_id);
   }
-  return snapshot;
 }

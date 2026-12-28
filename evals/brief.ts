@@ -12,6 +12,7 @@ import {
 } from "../src/server/app.js";
 import { generateBrief } from "../src/server/brief-graph.js";
 import { runComparison } from "../src/server/compare.js";
+import { duckDbRelease } from "../src/server/release-reader.js";
 import {
   buildApprovedScriptPrompts,
   buildBriefClaims,
@@ -83,8 +84,7 @@ export async function runBriefCases(opts: {
       opts.createChatModel,
       (createChatModel) =>
         generateBrief({
-          db,
-          snapshot,
+          release: duckDbRelease(db, snapshot),
           query,
           insuranceMode: c.insurance_mode,
           financialAidEntries: aid.entries,

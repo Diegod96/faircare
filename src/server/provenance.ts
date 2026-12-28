@@ -1,4 +1,4 @@
-import type { DuckDBInstance } from "@duckdb/node-api";
+import type { DuckDBConnection, DuckDBInstance } from "@duckdb/node-api";
 import {
   type ProvenanceQuery,
   type ProvenanceResult,
@@ -9,8 +9,11 @@ import {
 import {
   createFinancialAidResolver,
   createSnapshotViews,
+  type FinancialAidInputs,
   loadFinancialAidInputs,
+  type PolicyFiles,
   rows,
+  type SnapshotIdentity,
 } from "./compare.js";
 import { toSafeNumber, withConnection } from "./db.js";
 import type { Snapshot } from "./manifest.js";
@@ -70,34 +73,68 @@ type MappingRow = ProvenanceResult["mrf_sources"][number]["ccn_mappings"][number
   mrf_id: string;
 };
 
+/** Everything provenance reads from one release, each list in its query's order. */
+export type ProvenanceRows = {
+  sources: SourceRow[];
+  mappings: MappingRow[];
+  codes: unknown[];
+  aidInputs: FinancialAidInputs;
+};
+
+/** Reads provenance through the snapshot views already on `conn`. */
+export async function readProvenanceRows(
+  conn: DuckDBConnection,
+  snapshot: PolicyFiles & Pick<SnapshotIdentity, "normalizer_version">,
+  query: ProvenanceQuery,
+): Promise<ProvenanceRows> {
+  const params = {
+    mrf_id: query.mrf_id ?? null,
+    ccn: query.ccn ?? null,
+    code_type: query.code_type ?? null,
+    billing_code: query.billing_code ?? null,
+  };
+  const codeFiltered = params.code_type !== null || params.billing_code !== null;
+  await rows(conn, SCOPE_SQL, params);
+  return {
+    sources: await rows(conn, SOURCES_SQL(snapshot.normalizer_version)),
+    mappings: await rows(conn, MAPPINGS_SQL),
+    codes: await rows(conn, CODES_SQL(!codeFiltered), params),
+    aidInputs: await loadFinancialAidInputs(conn, snapshot),
+  };
+}
+
 /** Where every number came from: MRF sources, CCN mappings, code rights, and gated aid links. */
 export async function runProvenanceQuery(
   db: DuckDBInstance,
   snapshot: Snapshot,
-  queryInput: ProvenanceQuery,
+  query: ProvenanceQuery,
   verifiedFinancialAid: readonly VerifiedFinancialAidEntry[],
   allowedPolicyHosts: readonly string[],
   allowedHostsByCcn?: ReadonlyMap<string, readonly string[]>,
 ): Promise<ProvenanceResult> {
-  const params = {
-    mrf_id: queryInput.mrf_id ?? null,
-    ccn: queryInput.ccn ?? null,
-    code_type: queryInput.code_type ?? null,
-    billing_code: queryInput.billing_code ?? null,
-  };
-  const codeFiltered = params.code_type !== null || params.billing_code !== null;
-
-  const [sources, mappings, codes, aidInputs] = await withConnection(db, async (conn) => {
+  const read = await withConnection(db, async (conn) => {
     await createSnapshotViews(conn, snapshot);
-    await rows(conn, SCOPE_SQL, params);
-    return [
-      await rows<SourceRow>(conn, SOURCES_SQL(snapshot.normalizer_version)),
-      await rows<MappingRow>(conn, MAPPINGS_SQL),
-      await rows<unknown>(conn, CODES_SQL(!codeFiltered), params),
-      await loadFinancialAidInputs(conn, snapshot),
-    ] as const;
+    return readProvenanceRows(conn, snapshot, query);
   });
+  return renderProvenance(
+    snapshot,
+    query,
+    read,
+    verifiedFinancialAid,
+    allowedPolicyHosts,
+    allowedHostsByCcn,
+  );
+}
 
+/** Turns one release's rows into the response. Every reader shares this step. */
+export function renderProvenance(
+  snapshot: SnapshotIdentity,
+  query: ProvenanceQuery,
+  { sources, mappings, codes, aidInputs }: ProvenanceRows,
+  verifiedFinancialAid: readonly VerifiedFinancialAidEntry[],
+  allowedPolicyHosts: readonly string[],
+  allowedHostsByCcn?: ReadonlyMap<string, readonly string[]>,
+): ProvenanceResult {
   const resolveAid = createFinancialAidResolver(
     aidInputs,
     verifiedFinancialAid,
@@ -105,7 +142,7 @@ export async function runProvenanceQuery(
     allowedHostsByCcn,
   );
   const mrfsByCcn = new Map<string, string[]>();
-  if (params.ccn !== null) mrfsByCcn.set(params.ccn, []);
+  if (query.ccn !== undefined) mrfsByCcn.set(query.ccn, []);
   for (const m of mappings) {
     const ids = mrfsByCcn.get(m.ccn) ?? [];
     if (!ids.includes(m.mrf_id)) ids.push(m.mrf_id);

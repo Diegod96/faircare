@@ -1,5 +1,4 @@
 import "./env-guard.js"; // MUST stay first: disables LangSmith tracing before LangGraph loads.
-import type { DuckDBInstance } from "@duckdb/node-api";
 import { z } from "zod";
 import {
   buildApprovedScriptPrompts,
@@ -13,7 +12,7 @@ import {
   BriefClaimSchema,
   type BriefResponse,
   BriefResponseSchema,
-  type CompareQueryInput,
+  type CompareQuery,
   createBriefSelectionSchema,
   type InsuranceMode,
   type VerifiedFinancialAidEntry,
@@ -27,9 +26,8 @@ import {
   readAiConfig,
 } from "./ai-config.js";
 import { warnAiFallback } from "./ai-log.js";
-import { createSnapshotViews, rows, runComparison } from "./compare.js";
-import { withConnection } from "./db.js";
-import type { Snapshot } from "./manifest.js";
+import { renderComparison } from "./compare.js";
+import type { Release } from "./release-reader.js";
 
 const MAX_ATTEMPTS = 2;
 const GOOD_FAITH_ESTIMATE_ID = "script:self_pay:good_faith_estimate";
@@ -218,9 +216,8 @@ export function hydrateBrief(
 
 /** Deterministic comparison + claims, optionally narrowed by the selection graph. */
 export async function generateBrief(opts: {
-  db: DuckDBInstance;
-  snapshot: Snapshot;
-  query: CompareQueryInput;
+  release: Release;
+  query: CompareQuery;
   insuranceMode: InsuranceMode;
   financialAidEntries: readonly VerifiedFinancialAidEntry[];
   allowedPolicyHosts: readonly string[];
@@ -229,32 +226,21 @@ export async function generateBrief(opts: {
   createChatModel?: ChatModelFactory;
   timeoutMs?: number;
 }): Promise<BriefResponse> {
-  const { db, snapshot, query, insuranceMode } = opts;
+  const { release, query, insuranceMode } = opts;
   const env = opts.env ?? process.env;
   const config = readAiConfig(env);
-  const comparison = await runComparison(
-    db,
-    snapshot,
+  const comparison = renderComparison(
+    release.snapshot,
     query,
+    await release.comparison(query),
     opts.financialAidEntries,
     opts.allowedPolicyHosts,
     opts.allowedHostsByCcn,
   );
-  const mrfRows = await withConnection(db, async (conn) => {
-    await createSnapshotViews(conn, snapshot);
-    return rows<{ mrf_id: string; last_updated_on: string | null }>(
-      conn,
-      "SELECT mrf_id, last_updated_on::VARCHAR AS last_updated_on FROM mrf_sources",
-    );
-  });
-  const allClaims = buildBriefClaims(
-    comparison,
-    query,
-    new Map(mrfRows.map((r) => [r.mrf_id, r.last_updated_on])),
-  );
+  const allClaims = buildBriefClaims(comparison, query, await release.sourceDates());
   const allPrompts = buildApprovedScriptPrompts(comparison, insuranceMode);
   const base = {
-    snapshot_id: snapshot.snapshot_id,
+    snapshot_id: release.snapshot.snapshot_id,
     insurance_mode: insuranceMode,
     provider: config.provider,
     model: config.model,

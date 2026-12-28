@@ -3,6 +3,7 @@ import { PARQUET_TABLE_COLUMNS } from "../shared/ingest-schemas.js";
 import { computeParetoFrontier } from "../shared/pareto.js";
 import { isDrugHcpcs } from "../shared/policy.js";
 import {
+  type CompareQuery,
   type CompareQueryInput,
   CompareQuerySchema,
   type ComparisonResult,
@@ -31,6 +32,11 @@ const GATE_FIELDS = POLICY.strict_match_fields.filter(
 );
 
 type SnapshotFiles = { files: Partial<Snapshot["files"]> };
+/** What a response says about the release that answered it. */
+export type SnapshotIdentity = Pick<
+  Snapshot,
+  "snapshot_id" | "created_at" | "normalizer_version" | "is_synthetic_demo"
+>;
 
 const viewStatements = new WeakMap<SnapshotFiles, Promise<readonly string[]>>();
 
@@ -72,9 +78,15 @@ export async function createSnapshotViews(conn: DuckDBConnection, snapshot: Snap
   for (const statement of await statements) await conn.run(statement);
 }
 
+/** Never relaxable, in order. The first match wins, ahead of every field mismatch. */
+export const HARD_EXCLUSIONS_SQL = `
+      WHEN r.sentinel_excluded OR r.amount_usd = ${POLICY.sentinel_amount_usd} THEN 'sentinel_amount'
+      WHEN r.amount_usd IS NULL THEN 'missing_amount'
+      WHEN r.low_volume THEN 'low_volume_allowed_amount'
+      WHEN i.is_package THEN 'package_item'`;
+
 // First failing rule wins, so each excluded row carries exactly one reason. NULL never equals a
 // value but does match NULL (IS DISTINCT FROM); low_volume NULL (negotiated_dollar rows) is kept.
-// Sentinel, missing-amount, low-volume and package rules are never relaxable.
 // Materialized once per connection so prices, exclusions and badges share a single rates scan. One
 // code can match millions of rows, so excluded rows are only counted by reason. Eligible rows stay
 // separate through their row number (ingestion lists each code once per item, so no rate joins
@@ -86,11 +98,7 @@ SELECT reason,${["mrf_id", "amount_usd", ...relaxedDims]
   .join("")} CASE WHEN reason IS NULL THEN file_row_number END AS eligible_row, count(*) AS n
 FROM (
   SELECT r.file_row_number, i.mrf_id, r.amount_usd,${relaxedDims.map((d) => ` ${d},`).join("")}
-    CASE
-      WHEN r.sentinel_excluded OR r.amount_usd = ${POLICY.sentinel_amount_usd} THEN 'sentinel_amount'
-      WHEN r.amount_usd IS NULL THEN 'missing_amount'
-      WHEN r.low_volume THEN 'low_volume_allowed_amount'
-      WHEN i.is_package THEN 'package_item'
+    CASE${HARD_EXCLUSIONS_SQL}
       ${GATE_FIELDS.filter((f) => !relaxedDims.includes(f))
         .map((f) => `WHEN ${f} IS DISTINCT FROM $${f} THEN '${f}_mismatch'`)
         .join("\n      ")}
@@ -152,7 +160,7 @@ const badgesSql = (dims: readonly string[]) =>
     )
     .join("\nUNION ALL\n");
 
-type PriceRow = {
+export type PriceRow = {
   mrf_id: string;
   mrf_median_usd: number;
   mrf_min_usd: number;
@@ -195,6 +203,58 @@ export async function rows<T>(
   return (await conn.runAndReadAll(sql, bound)).getRowObjectsJS() as T[];
 }
 
+/** Everything a comparison reads from one release. Policy review and rendering come after. */
+export type ComparisonRows = {
+  /** One row per eligible file and mapped CCN, ordered by exact median, CCN (nulls last), file. */
+  prices: PriceRow[];
+  /** Counts over every payer, ordered by reason. */
+  excluded: { reason: string; count: bigint }[];
+  /** Distinct values of the relaxed dimensions among eligible rates, in any order. */
+  badges: { mrf_id: string; dim: string; value: string | null }[];
+  quality: unknown[];
+  aidInputs: FinancialAidInputs;
+};
+
+const relaxedDimensions = (query: CompareQuery) =>
+  query.tier === "relaxed" ? [...new Set(query.relaxed_dimensions)] : [];
+
+const comparisonParams = (query: CompareQuery) => ({
+  code_type: query.code_type,
+  billing_code: query.billing_code,
+  code_set_signature: `${query.code_type}:${query.billing_code}`,
+  setting: query.setting,
+  billing_class: query.billing_class,
+  amount_basis: query.amount_basis,
+  methodology: query.methodology,
+  modifiers: query.modifiers,
+  drug_unit: query.drug_unit,
+  drug_type: query.drug_type,
+  payer_canonical: query.payer_canonical,
+  line_of_business: query.line_of_business,
+});
+
+/** Reads a comparison through the snapshot views already on `conn`. */
+export async function readComparisonRows(
+  conn: DuckDBConnection,
+  snapshot: PolicyFiles,
+  query: CompareQuery,
+): Promise<ComparisonRows> {
+  const relaxedDims = relaxedDimensions(query);
+  const params = comparisonParams(query);
+  await rows(conn, candidatesSql(relaxedDims), params);
+  return {
+    prices: await rows(conn, PRICES_SQL),
+    excluded: await rows(conn, EXCLUDED_SQL),
+    badges: relaxedDims.length ? await rows(conn, badgesSql(relaxedDims), params) : [],
+    quality: await rows(
+      conn,
+      "SELECT * FROM quality_measures WHERE measure_id = $measure_id AND reporting_period = $reporting_period",
+      { measure_id: query.measure_id, reporting_period: query.reporting_period },
+    ),
+    aidInputs: await loadFinancialAidInputs(conn, snapshot),
+  };
+}
+
 export async function runComparison(
   db: DuckDBInstance,
   snapshot: Snapshot,
@@ -204,43 +264,31 @@ export async function runComparison(
   allowedHostsByCcn?: ReadonlyMap<string, readonly string[]>,
 ): Promise<ComparisonResult> {
   const query = CompareQuerySchema.parse(queryInput);
-  const relaxedDims = query.tier === "relaxed" ? [...new Set(query.relaxed_dimensions)] : [];
-  const params = {
-    code_type: query.code_type,
-    billing_code: query.billing_code,
-    code_set_signature: `${query.code_type}:${query.billing_code}`,
-    setting: query.setting,
-    billing_class: query.billing_class,
-    amount_basis: query.amount_basis,
-    methodology: query.methodology,
-    modifiers: query.modifiers,
-    drug_unit: query.drug_unit,
-    drug_type: query.drug_type,
-    payer_canonical: query.payer_canonical,
-    line_of_business: query.line_of_business,
-  };
-
-  const [prices, excluded, badges, quality, aidInputs] = await withConnection(db, async (conn) => {
+  const read = await withConnection(db, async (conn) => {
     await createSnapshotViews(conn, snapshot);
-    await rows(conn, candidatesSql(relaxedDims), params);
-    return [
-      await rows<PriceRow>(conn, PRICES_SQL),
-      await rows<{ reason: string; count: bigint }>(conn, EXCLUDED_SQL),
-      relaxedDims.length
-        ? await rows<{ mrf_id: string; dim: string; value: string | null }>(
-            conn,
-            badgesSql(relaxedDims),
-            params,
-          )
-        : [],
-      await rows<unknown>(
-        conn,
-        "SELECT * FROM quality_measures WHERE measure_id = $measure_id AND reporting_period = $reporting_period",
-        { measure_id: query.measure_id, reporting_period: query.reporting_period },
-      ),
-      await loadFinancialAidInputs(conn, snapshot),
-    ] as const;
+    return readComparisonRows(conn, snapshot, query);
   });
+  return renderComparison(
+    snapshot,
+    query,
+    read,
+    verifiedFinancialAid,
+    allowedPolicyHosts,
+    allowedHostsByCcn,
+  );
+}
+
+/** Turns one release's rows into the response. Every reader shares this step. */
+export function renderComparison(
+  snapshot: SnapshotIdentity,
+  query: CompareQuery,
+  { prices, excluded, badges, quality, aidInputs }: ComparisonRows,
+  verifiedFinancialAid: readonly VerifiedFinancialAidEntry[],
+  allowedPolicyHosts: readonly string[],
+  allowedHostsByCcn?: ReadonlyMap<string, readonly string[]>,
+): ComparisonResult {
+  const relaxedDims = relaxedDimensions(query);
+  const params = comparisonParams(query);
 
   const values = (field: "drug_unit" | "drug_type") =>
     relaxedDims.includes(field)
@@ -331,6 +379,9 @@ export async function runComparison(
   });
 }
 
+/** The lookup failures file sits next to the policies file. */
+export type PolicyFiles = { files: Pick<Snapshot["files"], "financial_aid_policies"> };
+
 export type FinancialAidInputs = {
   policies: unknown[];
   mrfPolicyUrls: ReadonlyMap<string, string>;
@@ -340,7 +391,7 @@ export type FinancialAidInputs = {
 /** Reads policy rows, MRF-declared URLs and lookup failures from the same snapshot. */
 export async function loadFinancialAidInputs(
   conn: DuckDBConnection,
-  snapshot: Snapshot,
+  snapshot: PolicyFiles,
 ): Promise<FinancialAidInputs> {
   const lookupFailures = loadPolicyLookupFailures(snapshot);
   const failedUrlKeys = failedPolicyUrlKeys(lookupFailures);

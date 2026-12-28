@@ -1,6 +1,6 @@
-import type { DuckDBInstance } from "@duckdb/node-api";
 import type { AmountBasis, Setting } from "../shared/ingest-schemas.js";
 import {
+  CatalogQuerySchema,
   type CatalogResult,
   type QueryInterpretResponse,
   type QueryTerms,
@@ -14,8 +14,8 @@ import {
   readAiConfig,
 } from "./ai-config.js";
 import { warnAiFallback } from "./ai-log.js";
-import { runCatalogQuery } from "./catalog.js";
-import type { Snapshot } from "./manifest.js";
+import { renderCatalog } from "./catalog.js";
+import type { Release } from "./release-reader.js";
 
 type Payer = CatalogResult["payers"][number];
 
@@ -88,23 +88,26 @@ function fallbackReason(err: unknown): string {
 
 /**
  * One structured LLM call (when FAIRCARE_AI_MODEL is set) that only proposes search terms; every
- * candidate shown to the patient comes from DuckDB, and nothing is applied until they confirm.
+ * candidate shown to the patient comes from the release, and nothing is applied until they confirm.
  */
 export async function interpretQuery(opts: {
-  db: DuckDBInstance;
-  snapshot: Snapshot;
+  release: Release;
   query: string;
   cms70?: ShoppableCms70Config;
   env?: NodeJS.ProcessEnv;
   createChatModel?: ChatModelFactory;
   timeoutMs?: number;
 }): Promise<QueryInterpretResponse> {
-  const { db, snapshot, query, cms70 } = opts;
+  const { release, query, cms70 } = opts;
   const env = opts.env ?? process.env;
   const config = readAiConfig(env);
-  const catalogFor = (q: string) => runCatalogQuery(db, snapshot, { q, limit: 10 }, cms70);
+  const catalogFor = async (q: string) =>
+    renderCatalog(
+      release.snapshot,
+      await release.catalog(CatalogQuerySchema.parse({ q, limit: 10 }), cms70),
+    );
   const base = {
-    snapshot_id: snapshot.snapshot_id,
+    snapshot_id: release.snapshot.snapshot_id,
     raw_query: query,
     requires_confirmation: true as const,
     provider: config.provider,

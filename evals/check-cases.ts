@@ -10,6 +10,7 @@ import { AVAILABLE_RATE, SELECTABLE_PAYER } from "../src/server/catalog.js";
 import { createSnapshotViews, rows } from "../src/server/compare.js";
 import { withConnection } from "../src/server/db.js";
 import { interpretQuery } from "../src/server/query-interpret.js";
+import { duckDbRelease } from "../src/server/release-reader.js";
 import type { QueryTerms } from "../src/shared/schemas.js";
 import { loadInterpretCases } from "./cases-io.js";
 import { closeContext, openContext } from "./context.js";
@@ -46,7 +47,8 @@ const cannedModel = (terms: QueryTerms | null) =>
 /** Runs the real app code with AI off, or with hand-tuned terms in place of the model. */
 async function answer(c: InterpretCase, terms: QueryTerms | null) {
   const { candidates } = await interpretQuery({
-    ...ctx,
+    release: duckDbRelease(ctx.db, ctx.snapshot),
+    cms70: ctx.cms70,
     query: c.query,
     env: terms ? { FAIRCARE_AI_MODEL: "openai:oracle" } : {},
     createChatModel: cannedModel(terms),

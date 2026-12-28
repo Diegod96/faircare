@@ -7,6 +7,7 @@ import { AsyncLocalStorageProviderSingleton } from "langsmith/singletons/traceab
 import type { ChatModelFactory } from "../src/server/ai-config.js";
 import { enforceTracingOptIn } from "../src/server/env-guard.js";
 import { interpretQuery } from "../src/server/query-interpret.js";
+import { duckDbRelease } from "../src/server/release-reader.js";
 import type { QueryInterpretResponse, QueryTerms } from "../src/shared/schemas.js";
 import type { EvalContext } from "./context.js";
 import { modelEnv } from "./keys.js";
@@ -90,6 +91,7 @@ export async function runInterpretCases(opts: {
   delaysMs?: readonly number[];
 }): Promise<SuiteResult<InterpretRow> & { prompt_sha256: string | null }> {
   const { ctx, system } = opts;
+  const release = duckDbRelease(ctx.db, ctx.snapshot);
   blockLangSmith();
   const model = isModel(system);
   const cases = system === "oracle" ? opts.cases.filter((c) => c.oracle) : opts.cases;
@@ -98,7 +100,7 @@ export async function runInterpretCases(opts: {
   if (cases.length === 0) return { rows: [], retries, prompt_sha256 };
 
   const interpret = (c: RunnableCase, env: NodeJS.ProcessEnv, createChatModel?: ChatModelFactory) =>
-    interpretQuery({ ...ctx, query: c.query, env, createChatModel });
+    interpretQuery({ release, cms70: ctx.cms70, query: c.query, env, createChatModel });
 
   // Rows are checked as they are made, so a bad one ends the run before more calls are paid for.
   const runCase = async (c: RunnableCase, repeat: number): Promise<InterpretRow> => {

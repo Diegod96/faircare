@@ -36,7 +36,9 @@ export function policyLookupUrlKey(value: string): string | null {
 }
 
 /** A missing sidecar represents a legacy snapshot with no recorded lookup failures. */
-export function loadPolicyLookupFailures(snapshot: Snapshot) {
+export function loadPolicyLookupFailures(snapshot: {
+  files: Pick<Snapshot["files"], "financial_aid_policies">;
+}) {
   const path = join(dirname(snapshot.files.financial_aid_policies), POLICY_LOOKUPS_FILENAME);
   let json: string;
   try {
