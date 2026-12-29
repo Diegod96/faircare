@@ -33,9 +33,13 @@ const work = vi.hoisted(() => {
     at: nothing,
     open: 0,
     closed: 0,
-    async start(name: string) {
+    /** A step that runs in one go, so `at` can only fail it at once. */
+    now(name: string) {
       steps.push(name);
-      await work.at(name, steps.length - 1);
+      return work.at(name, steps.length - 1);
+    },
+    async start(name: string) {
+      await work.now(name);
     },
   };
 });
@@ -104,6 +108,20 @@ vi.mock("../src/server/release-format.js", async (original) => {
   const format = await original<typeof import("../src/server/release-format.js")>();
   return {
     ...format,
+    // Every read picks its blocks from these lists first, so a search of one is work of its own.
+    verifyCatalogRows: (...args: Parameters<typeof format.verifyCatalogRows>) => {
+      const { blocks, codes } = format.verifyCatalogRows(...args);
+      const search = <T extends unknown[]>(list: T, how: "filter" | "find") => {
+        const original = list[how].bind(list) as (...args: unknown[]) => unknown;
+        return Object.assign(list, {
+          [how]: (...args: unknown[]) => {
+            work.now("search");
+            return original(...args);
+          },
+        });
+      };
+      return { blocks: search(blocks, "filter"), codes: search(search(codes, "filter"), "find") };
+    },
     sha256Hex: (data: string | Uint8Array) => {
       void work.start("hash");
       return format.sha256Hex(data);
@@ -122,6 +140,13 @@ const ROUTES = {
 type Route = keyof typeof ROUTES;
 const routes = Object.keys(ROUTES) as Route[];
 type App = ReturnType<typeof labelledApp>;
+const cms70 = {
+  ...PARITY_CMS70,
+  get services() {
+    work.now("labels");
+    return PARITY_CMS70.services;
+  },
+};
 const UNAVAILABLE = { status: 503, body: '{"error":"Price data is unavailable."}' };
 
 type Source = { reader: ReleaseReader } | { db: DuckDBInstance; snapshot: Snapshot };
@@ -129,7 +154,7 @@ const appOn = (source: Source) =>
   labelledApp({
     ...source,
     financialAid: { allowed_policy_hosts: ["policies.synthetic-health.example"], entries: [] },
-    cms70: PARITY_CMS70,
+    cms70,
     ai: { env: {} },
   });
 
@@ -200,10 +225,19 @@ beforeEach(async () => {
         const statement = await conn.prepare(sql);
         prepared.add(statement);
         const destroy = statement.destroySync.bind(statement);
-        return Object.assign(statement, {
-          destroySync() {
-            prepared.delete(statement);
-            destroy();
+        const columns = statement.columnCount;
+        return Object.defineProperties(statement, {
+          columnCount: {
+            get() {
+              work.now("metadata");
+              return columns;
+            },
+          },
+          destroySync: {
+            value() {
+              prepared.delete(statement);
+              destroy();
+            },
           },
         });
       },
@@ -378,21 +412,26 @@ describe("a client that has gone", () => {
   const canary = () => new TypeError("canary /private/path");
   const BUG = { status: 500, body: "Internal Server Error" };
 
-  it.each(["engine", "connect", "prepare", "run", "runAndReadAll", "stat hospitals.parquet"])(
-    "does not hide a bug in the %s that was running",
-    async (running) => {
-      const client = new AbortController();
-      const printed = captureOutput();
-      work.at = (name) => {
-        if (name !== running) return;
-        client.abort();
-        throw canary();
-      };
-      expect(await send(app, "compare", client.signal)).toEqual(BUG);
-      expect(printed()).toEqual([["[faircare] Unexpected TypeError in /api/compare"]]);
-      expectClosed();
-    },
-  );
+  it.each([
+    "engine",
+    "connect",
+    "prepare",
+    "metadata",
+    "run",
+    "runAndReadAll",
+    "stat hospitals.parquet",
+  ])("does not hide a bug in the %s that was running", async (running) => {
+    const client = new AbortController();
+    const printed = captureOutput();
+    work.at = (name) => {
+      if (name !== running) return;
+      client.abort();
+      throw canary();
+    };
+    expect(await send(app, "compare", client.signal)).toEqual(BUG);
+    expect(printed()).toEqual([["[faircare] Unexpected TypeError in /api/compare"]]);
+    expectClosed();
+  });
 
   // The catalog reads two files in one half and one in the other, so these cover both levels.
   describe.each([

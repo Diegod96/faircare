@@ -390,15 +390,20 @@ function countExclusions(eligibility: BlockRecord<"eligibility">[], query: Compa
 }
 
 /** Decodes a verified copy once, typed as the file has it. As in the snapshot views, only a column it lacks becomes a typed NULL. */
-async function loadCopy(conn: DuckDBConnection, path: string) {
+async function loadCopy(conn: DuckDBConnection, path: string, signal?: AbortSignal) {
   const table = basename(path, ".parquet") as keyof typeof PARQUET_TABLE_COLUMNS;
   const source = `read_parquet(${sqlString(path)})`;
   // Preparing reads the file's column names without decoding its rows.
   const prepared = await conn.prepare(`SELECT * FROM ${source}`);
-  const present = new Set(
-    Array.from({ length: prepared.columnCount }, (_, i) => prepared.columnName(i)),
-  );
-  prepared.destroySync();
+  let present: Set<string>;
+  try {
+    checkAbort(signal);
+    present = new Set(
+      Array.from({ length: prepared.columnCount }, (_, i) => prepared.columnName(i)),
+    );
+  } finally {
+    prepared.destroySync();
+  }
   const missing = Object.entries(PARQUET_TABLE_COLUMNS[table]).filter(
     ([column]) => !present.has(column),
   );
@@ -538,7 +543,8 @@ function openRelease(
         checkAbort(signal);
         return await withConnection(db, async (connection) => {
           const conn = signal ? stoppable(connection, signal) : connection;
-          for (const copy of tables) await loadCopy(conn, path(copy));
+          for (const copy of tables) await loadCopy(conn, path(copy), signal);
+          checkAbort(signal);
           const financial_aid_policies = path("financial_aid_policies.parquet");
           return fn(conn, { files: { financial_aid_policies } }, path);
         });
@@ -568,6 +574,7 @@ function openRelease(
             CREATE TEMP VIEW catalog_words AS ${WORD_INDEX_SQL};
             CREATE TEMP VIEW catalog_lists AS
             SELECT * FROM read_parquet(${sqlString(path("catalog-lists.parquet"))})`);
+          checkAbort(signal);
           return { payers, procedures: await searchProcedures(conn, query, cms70) };
         }),
       ] as const);
