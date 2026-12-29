@@ -478,7 +478,7 @@ apiTest(
     await expect(rated(page).getByRole("radio", { name: new RegExp(harbor) })).toHaveCount(0);
 
     await page.getByRole("checkbox", { name: /Include prices that don't match exactly/ }).check();
-    await page.getByRole("checkbox", { name: "Code bundle", exact: true }).check();
+    await page.getByRole("checkbox", { name: "What is bundled in", exact: true }).check();
     await expect(drug.getByRole("option")).toHaveText([
       "Choose a billing unit and type",
       "1 ML",

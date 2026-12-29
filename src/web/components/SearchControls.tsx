@@ -456,40 +456,42 @@ export function SearchControls(props: {
                 </div>
               )}
             </Field>
-            {filtered && !props.searchFailed && (searchOpen || !props.search.trim()) && (
-              // biome-ignore lint/a11y/noStaticElementInteractions: keeps focus in the search box while clicking a match.
-              <div
-                onMouseDown={(e) => e.preventDefault()}
-                className={
-                  props.search.trim()
-                    ? "absolute top-full right-0 left-0 z-20 mt-1 space-y-1 rounded-lg border border-slate-300 bg-white p-2 text-sm shadow-lg empty:hidden dark:border-slate-600 dark:bg-slate-900"
-                    : "space-y-1 pt-1 text-sm"
-                }
-              >
-                <p role="status" className="text-slate-600 empty:sr-only dark:text-slate-300">
-                  {searchMessage()}
-                </p>
-                {!!props.search.trim() &&
-                  !props.searching &&
-                  props.procedures.slice(0, 3).map((match) => (
-                    <button
-                      key={procKey(match)}
-                      type="button"
-                      disabled={!hasSupportedBasis(match)}
-                      aria-pressed={match === selectedMatch}
-                      className="block w-full rounded-md border border-transparent bg-teal-50 px-3 py-2 text-left font-semibold text-slate-900 hover:underline aria-pressed:border-current dark:bg-teal-950 dark:text-teal-300"
-                      onClick={() => {
-                        if (match !== selectedMatch) props.onSelectProc(match);
-                        procedureRef.current?.focus();
-                      }}
-                    >
-                      {match === selectedMatch && <span aria-hidden="true">✓ </span>}
-                      {procLabel(match)}
-                      {!hasSupportedBasis(match) && ", price unavailable"}
-                    </button>
-                  ))}
-              </div>
-            )}
+            {filtered &&
+              !props.searchFailed &&
+              (searchOpen || !props.search.trim() || props.searching) && (
+                // biome-ignore lint/a11y/noStaticElementInteractions: keeps focus in the search box while clicking a match.
+                <div
+                  onMouseDown={(e) => e.preventDefault()}
+                  className={
+                    props.search.trim()
+                      ? "absolute top-full right-0 left-0 z-20 mt-1 space-y-1 rounded-lg border border-slate-300 bg-white p-2 text-sm shadow-lg empty:hidden dark:border-slate-600 dark:bg-slate-900"
+                      : "space-y-1 pt-1 text-sm"
+                  }
+                >
+                  <p role="status" className="text-slate-600 empty:sr-only dark:text-slate-300">
+                    {searchMessage()}
+                  </p>
+                  {!!props.search.trim() &&
+                    !props.searching &&
+                    props.procedures.slice(0, 3).map((match) => (
+                      <button
+                        key={procKey(match)}
+                        type="button"
+                        disabled={!hasSupportedBasis(match)}
+                        aria-pressed={match === selectedMatch}
+                        className="block w-full rounded-md border border-transparent bg-teal-50 px-3 py-2 text-left font-semibold text-slate-900 hover:underline aria-pressed:border-current dark:bg-teal-950 dark:text-teal-300"
+                        onClick={() => {
+                          if (match !== selectedMatch) props.onSelectProc(match);
+                          procedureRef.current?.focus();
+                        }}
+                      >
+                        {match === selectedMatch && <span aria-hidden="true">✓ </span>}
+                        {procLabel(match)}
+                        {!hasSupportedBasis(match) && ", price unavailable"}
+                      </button>
+                    ))}
+                </div>
+              )}
           </div>
           <Field label="Procedure">
             {(id) => (

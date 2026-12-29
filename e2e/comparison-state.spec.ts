@@ -72,8 +72,10 @@ test("blocks source actions while switching drug units and restores them for the
     await billing.selectOption({ label: "10 ML" });
     await delay.arrived;
     await expect(
-      page.getByRole("status").filter({ hasText: "Showing previous results" }),
-    ).toContainText("1 ML");
+      page.getByRole("status").filter({ hasText: "Still showing your previous results" }),
+    ).toBeVisible();
+    // The dimmed results still say which unit their prices are for.
+    await expect(page.getByLabel("Comparison choices")).toContainText("1 ML");
     await expect(page.locator('[aria-label="Price source"]')).toHaveCount(0);
     const stale = page.locator("[inert]");
     await expect(stale).toHaveAttribute("aria-busy", "true");
@@ -136,7 +138,12 @@ test("blocks including inexact prices from changing searches while a new result 
   } finally {
     delay.release();
   }
-  await expect(summary).toContainText("Self-Pay / Uninsured · Discounted cash price");
+  await expect(page.getByLabel("Comparison choices")).toContainText(
+    "Insurance: Self-Pay / Uninsured",
+  );
+  await expect(page.getByLabel("Comparison choices")).toContainText(
+    "Price type: Discounted cash price",
+  );
   await expect(summary).toContainText("Like-for-like prices only");
   await expect(page.getByText("$700.00", { exact: true })).toBeVisible();
   expect(relaxedRequests).toEqual([]);
@@ -167,7 +174,8 @@ test("keeps keyboard focus on current matches and Procedure during catalog refet
     await page.keyboard.press("Enter");
     await expect(procedure).toBeFocused();
     await expect(procedure).toHaveValue(`NDC|${ndc}`);
-    await expect(page.getByRole("status").filter({ hasText: /selected.*NDC/i })).toBeVisible();
+    // The floating matches close once focus leaves the search box.
+    await expect(match).toHaveCount(0);
   } finally {
     refresh.release();
   }
@@ -176,6 +184,7 @@ test("keeps keyboard focus on current matches and Procedure during catalog refet
 
   const billing = page.getByRole("combobox", { name: "Drug billing unit and type" });
   await billing.selectOption({ label: "1 ML" });
+  await search.focus();
   await expect(match).toHaveAttribute("aria-pressed", "true");
   await match.click();
   await expect(billing.locator("option:checked")).toHaveText("1 ML");
@@ -189,12 +198,13 @@ test("keeps keyboard focus on current matches and Procedure during catalog refet
     await reconnect.arrived;
     await expect(procedure).toBeEnabled();
     await expect(procedure).toBeFocused();
-    await expect(match).toHaveAttribute("aria-pressed", "true");
   } finally {
     reconnect.release();
   }
   await (await reconnected).finished();
   await expect(procedure).toBeFocused();
+  await search.focus();
+  await expect(match).toHaveAttribute("aria-pressed", "true");
 });
 
 test("explains a paused insurance change and keeps previous results inert until reconnect", async ({
@@ -215,7 +225,12 @@ test("explains a paused insurance change and keeps previous results inert until 
   } finally {
     await context.setOffline(false);
   }
-  await expect(summary).toContainText("Self-Pay / Uninsured · Discounted cash price");
+  await expect(page.getByLabel("Comparison choices")).toContainText(
+    "Insurance: Self-Pay / Uninsured",
+  );
+  await expect(page.getByLabel("Comparison choices")).toContainText(
+    "Price type: Discounted cash price",
+  );
   await expect(page.locator("[inert]")).toHaveCount(0);
 });
 
@@ -233,7 +248,7 @@ test("explains a paused first comparison after the catalog arrives", async ({ pa
   await expect(page.getByRole("list", { name: "Comparison summary" })).toBeVisible();
 });
 
-test("names a selected match beyond the shortcuts and drops stale options on a CMS change", async ({
+test("points to the menu for a selection beyond the shortcuts and drops stale options on a CMS change", async ({
   page,
   context,
 }) => {
@@ -242,8 +257,10 @@ test("names a selected match beyond the shortcuts and drops stale options on a C
   await filters.getByRole("searchbox").fill("synthetic");
   await expect(filters.getByRole("button", { name: /CPT 00100/, pressed: true })).toBeVisible();
   await procedure.selectOption("RC|0360");
-  await expect(filters.getByRole("status")).toContainText(/selected.*RC 0360/i);
+  await expect(filters.getByRole("status")).toContainText("See more in the Procedure menu.");
   await expect(filters.getByRole("button", { pressed: true })).toHaveCount(0);
+  // The matches float over what is below the box until it is dismissed.
+  await filters.getByRole("searchbox").press("Escape");
   await context.setOffline(true);
   try {
     await filters
@@ -301,8 +318,9 @@ test("removes cached choices when a filtered refresh fails and shows retry progr
   } finally {
     retry.release();
   }
-  await expect(match).toBeVisible();
   await expect(procedure).toBeEnabled();
+  await search.focus();
+  await expect(match).toBeVisible();
   await search.fill("inpatient stay group");
   await expect(error).toHaveCount(0);
   await expect(page.getByRole("button", { name: /MS-DRG 001/ })).toBeVisible();

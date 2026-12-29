@@ -32,7 +32,7 @@ test("searches by description and billing code and compares the selected procedu
   await expect(procedure.getByRole("option", { name: /CPT 00100\b/ })).toHaveCount(1);
   await procedure.selectOption("CPT|00100");
   await expect(summary).toContainText("5 price files");
-  await expect(summary).toContainText("5 rated hospitals");
+  await expect(summary).toContainText("6 hospitals, 5 with a quality rating");
   await expect(summary).toContainText("Median $1,100.00");
   await expect(page.getByRole("radiogroup", { name: "No rating for this measure" })).toContainText(
     "Synthetic Orthopedic Specialty Hospital",
@@ -50,7 +50,7 @@ for (const scale of [2, 20]) {
     fetchFixtureJson,
   }) => {
     const compareUrl = new URL("/api/compare", page.url()).href;
-    let expected = "";
+    let expected: string[] = [];
     await page.route(
       (url) =>
         `${url.origin}${url.pathname}` === compareUrl &&
@@ -62,14 +62,18 @@ for (const scale of [2, 20]) {
         row.mrf_median_usd *= scale;
         row.mrf_min_usd *= scale;
         row.mrf_max_usd *= scale;
-        expected = formatUsd(row.mrf_median_usd);
+        // Two rates, so the range is shown under the median.
+        row.eligible_row_count = 2;
+        row.mrf_min_usd = row.mrf_median_usd - 1;
+        row.mrf_max_usd = row.mrf_median_usd + 1;
+        expected = [row.mrf_median_usd, row.mrf_min_usd, row.mrf_max_usd].map(formatUsd);
         await route.fulfill({ json: comparison });
       },
     );
     await page.getByRole("combobox", { name: "Procedure", exact: true }).selectOption("MS-DRG|001");
     const rated = page.getByRole("radiogroup", { name: "Rated hospitals", exact: true });
     await expect(rated.getByRole("radio")).toHaveCount(1);
-    const prices = rated.getByText("Median published rate", { exact: true }).locator("..");
+    const prices = rated.getByText("Median (middle) of 2 published rates").locator("..");
     for (const width of [320, 360]) {
       await page.setViewportSize({ width, height: 800 });
       const intact = await prices.evaluate((column) => {
@@ -90,8 +94,7 @@ for (const scale of [2, 20]) {
         }
         return amounts;
       });
-      // This fixture has a single published rate, so both endpoints equal its median.
-      expect.soft(intact, `${width}px`).toEqual([expected, expected, expected]);
+      expect.soft(intact, `${width}px`).toEqual(expected);
       expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(
         width,
       );
@@ -111,17 +114,22 @@ test("switches insurance to cash and restores the negotiated comparison via pric
   const rated = page.getByRole("radiogroup", { name: "Rated hospitals", exact: true });
 
   await expect(insurance).toHaveValue("synthetic_payer_a|commercial");
-  await expect(chart.getByRole("list", { name: "Hospitals in chart" })).toBeVisible();
+  await expect(chart.getByRole("figure")).toBeVisible();
   await insurance.selectOption({ label: "Self-Pay / Uninsured" });
 
   await expect(priceType).toHaveValue("discounted_cash");
   await page.getByText("Billing and quality filters").click();
   await expect(methodology).toBeDisabled();
-  await expect(summary).toContainText("Self-Pay / Uninsured · Discounted cash price");
-  await expect(summary).toContainText("Median N/A (single source)");
+  await expect(page.getByLabel("Comparison choices")).toContainText(
+    "Insurance: Self-Pay / Uninsured",
+  );
+  await expect(page.getByLabel("Comparison choices")).toContainText(
+    "Price type: Discounted cash price",
+  );
+  await expect(summary).not.toContainText("Median");
   await expect(rated.getByRole("radio", { name: new RegExp(riverside) })).toBeVisible();
   await expect(rated.getByText("$700.00", { exact: true })).toBeVisible();
-  await expect(summary).toContainText(`$700.00 · ${riverside}`);
+  await expect(summary).toContainText(`$700.00 at ${riverside}`);
   await expect(summary).not.toContainText(/lowest price|ranked first/i);
   await expect(chart).toHaveCount(0);
   await expect(
@@ -131,9 +139,12 @@ test("switches insurance to cash and restores the negotiated comparison via pric
   await priceType.selectOption({ label: "Negotiated rate" });
   await expect(insurance).toHaveValue("synthetic_payer_a|commercial");
   await expect(methodology).toBeEnabled();
-  await expect(summary).toContainText("Synthetic Payer A (Commercial) · Negotiated rate");
+  await expect(page.getByLabel("Comparison choices")).toContainText(
+    "Insurance: Synthetic Payer A (Commercial)",
+  );
+  await expect(page.getByLabel("Comparison choices")).toContainText("Price type: Negotiated rate");
   await expect(rated.getByText("$1,100.00", { exact: true })).toBeVisible();
-  await expect(chart.getByRole("list", { name: "Hospitals in chart" })).toBeVisible();
+  await expect(chart.getByRole("figure")).toBeVisible();
   await expect(scripts.getByRole("button", { name: "Insured", pressed: true })).toBeVisible();
 });
 
@@ -202,7 +213,7 @@ test("compares each NDC billing unit strictly and resets it when insurance or pr
     await expect(rated.getByRole("radio")).toHaveCount(1);
     const row = rated.getByRole("radio", { name: new RegExp(hospital) }).locator("..");
     await expect(row.getByText(price, { exact: true })).toBeVisible();
-    const map = page.getByRole("region", { name: /Hospital Map/ });
+    const map = page.getByRole("region", { name: /Hospital map/ });
     await expect(map).toBeVisible();
     await expect(map.getByText("On frontier", { exact: true })).toHaveCount(0);
   }
@@ -211,7 +222,12 @@ test("compares each NDC billing unit strictly and resets it when insurance or pr
   await expect(priceType).toHaveValue("discounted_cash");
   await expect(drugBilling).toBeDisabled();
   await expect(drugBilling.getByRole("option")).toHaveText("No options for these filters");
-  await expect(summary).toContainText("Self-Pay / Uninsured · Discounted cash price");
+  await expect(page.getByLabel("Comparison choices")).toContainText(
+    "Insurance: Self-Pay / Uninsured",
+  );
+  await expect(page.getByLabel("Comparison choices")).toContainText(
+    "Price type: Discounted cash price",
+  );
   await expect(page.getByRole("heading", { name: "No comparable prices found" })).toBeVisible();
 
   await insurance.selectOption("synthetic_payer_a|commercial");
@@ -342,7 +358,7 @@ test("compares the same drug quantity by type and clears billing on a direct pro
 test("tabs through keyboard selection and source disclosure with the map offline", async ({
   page,
 }) => {
-  const map = page.getByRole("region", { name: /Hospital Map/ });
+  const map = page.getByRole("region", { name: /Hospital map/ });
   const mapHospitals = map.getByRole("list", { name: "Hospitals in this comparison" });
   const chart = page.getByRole("region", { name: "Price vs. quality" });
   const rated = page.getByRole("radiogroup", { name: "Rated hospitals", exact: true });
@@ -394,9 +410,12 @@ test("tabs through keyboard selection and source disclosure with the map offline
   });
   await expect(disclosure).toHaveAttribute("aria-expanded", "false");
   await expect(source).toHaveCount(0);
+  // Price comes before help paying, on screen and by keyboard.
+  await page.keyboard.press("Tab");
+  await expect(disclosure).toBeFocused();
   await page.keyboard.press("Tab");
   await expect(policy).toBeFocused();
-  await page.keyboard.press("Tab");
+  await page.keyboard.press("Shift+Tab");
   await expect(disclosure).toBeFocused();
   await page.keyboard.press("Enter");
   await expect(disclosure).toHaveAttribute("aria-expanded", "true");
@@ -509,16 +528,18 @@ test("keeps the active comparison until a match is chosen and recovers from no m
   await match.press("Enter");
   await expect(procedure).toBeFocused();
   await expect(procedure).toHaveValue("MS-DRG|001");
-  await expect(summary).toContainText("Median N/A (single source)");
+  await expect(summary).toContainText("$75,000.00 at Synthetic Summit Regional Hospital");
   await search.fill("zzzzzzzz");
-  await expect(page.getByRole("status").filter({ hasText: "No procedures match" })).toBeVisible();
+  await expect(
+    page.getByRole("status").filter({ hasText: "No match for 'zzzzzzzz'" }),
+  ).toBeVisible();
   await expect(match).toHaveCount(0);
   await page.getByRole("button", { name: "Clear search" }).click();
   await expect(search).toBeFocused();
   await expect(search).toHaveValue("");
   await expect(procedure.getByRole("option", { name: /CPT 00100/ })).toHaveCount(1);
   await expect(procedure).toHaveValue("MS-DRG|001");
-  await expect(summary).toContainText("Median N/A (single source)");
+  await expect(summary).toContainText("$75,000.00 at Synthetic Summit Regional Hospital");
 });
 
 test("jumps between filters and results and sorts within each group without losing selection", async ({
@@ -560,9 +581,9 @@ test("shows complete procedure and quality labels with keyboard access to option
 }) => {
   if (isMobile) await page.setViewportSize({ width: 360, height: 800 });
   const search = page.getByRole("region", { name: "Find a procedure" });
-  const helper = search.getByRole("textbox", { name: /Plain-language search helper/ });
+  const helper = search.getByRole("textbox", { name: "In your own words" });
   await expect(helper).toHaveCount(0);
-  await search.getByText("Plain-language search helper", { exact: true }).press("Enter");
+  await search.getByText("Describe what you need", { exact: true }).press("Enter");
   await expect(helper).toBeVisible();
   await expect(search.getByRole("note")).toContainText("AI assistance is off");
   const filters = search.getByText("Billing and quality filters");
@@ -619,7 +640,9 @@ test("hides previous matches while offline and resumes the current search on rec
   } finally {
     await context.setOffline(false);
   }
-  await expect(page.getByRole("status").filter({ hasText: "No procedures match" })).toBeVisible();
+  await expect(
+    page.getByRole("status").filter({ hasText: "No match for 'zzzzzzzz'" }),
+  ).toBeVisible();
   await expect(procedure).toBeEnabled();
   await expect(procedure).toHaveValue("CPT|00100");
   await expect(oldMatch).toHaveCount(0);
@@ -634,6 +657,7 @@ test("lets users choose either hospital at overlapping chart points", async ({
   const chart = page.getByRole("region", { name: "Price vs. quality" });
   const choices = chart.getByRole("group", { name: "Points overlap. Choose a hospital" });
   const mapList = page.getByRole("list", { name: /Hospitals (in this comparison|on the map)/ });
+  await chart.getByText("Chart options").click();
   for (const scale of ["Linear", "Log"]) {
     await chart.getByRole("button", { name: scale, exact: true }).click();
     for (const name of ["Valley General", "Valley Community"]) {
@@ -651,7 +675,7 @@ test("lets users choose either hospital at overlapping chart points", async ({
       if (name === "Valley Community") {
         await choices.getByRole("button", { name: new RegExp(name) }).press("Escape");
         await expect(choices).toHaveCount(0);
-        await expect(page.getByRole("radio", { name: /Valley General/ })).toBeChecked();
+        await expect(page.getByRole("radio", { name: /^Synthetic Valley General/ })).toBeChecked();
         await target.scrollIntoViewIfNeeded();
         const next = await target.boundingBox();
         if (!next) throw new Error("Missing chart point after dismissing choices");
@@ -660,7 +684,9 @@ test("lets users choose either hospital at overlapping chart points", async ({
       await choices.getByRole("button", { name: new RegExp(name) }).click();
       await expect(choices).toHaveCount(0);
       await expect(marker).toHaveAttribute("aria-pressed", "true");
-      await expect(page.getByRole("radio", { name: new RegExp(name) })).toBeChecked();
+      await expect(
+        page.getByRole("radio", { name: new RegExp(`^Synthetic ${name}`) }),
+      ).toBeChecked();
       await expect(
         mapList.getByRole("button", { name: new RegExp(name), pressed: true }),
       ).toBeVisible();
@@ -668,7 +694,7 @@ test("lets users choose either hospital at overlapping chart points", async ({
   }
 });
 
-test("keeps overlapping Valley points identifiable through the legend", async ({
+test("keeps overlapping Valley points identifiable through the hospital list", async ({
   page,
   isMobile,
 }) => {
@@ -684,98 +710,75 @@ test("keeps overlapping Valley points identifiable through the legend", async ({
     return Math.hypot(dx, dy) < (a.width + b.width) / 2;
   });
   expect(overlapping).toBe(true);
-  await expect(chart.locator('text[data-label^="M2:"]')).toHaveCount(0);
-  const legend = chart.getByRole("list", { name: "Hospitals in chart" });
-  const general = legend.getByRole("button", { name: /Valley General/ });
-  const community = legend.getByRole("button", { name: /Valley Community/ });
+  // No single name sits on the shared spot; where there is room it says how many are there.
+  await expect(chart.locator("text[data-label]").filter({ hasText: "Valley" })).toHaveCount(0);
+  const general = page.getByRole("radio", { name: /^Synthetic Valley General/ });
+  const community = page.getByRole("radio", { name: /^Synthetic Valley Community/ });
   const details = chart.locator('[aria-live="polite"]');
   await general.click();
   await expect(details).toContainText("Valley General Hospital");
-  // Leave the pointer on General as the keyboard moves to Community.
-  await page.keyboard.press("Tab");
+  await page.keyboard.press("ArrowDown");
   await expect(community).toBeFocused();
-  await page.keyboard.press("Enter");
-  await expect(community).toHaveAttribute("aria-pressed", "true");
+  await expect(community).toBeChecked();
   await expect(details).toContainText("Valley Community Hospital");
   const valley = chart.locator("text[data-label]").filter({ hasText: "Valley" });
   await expect(valley).toHaveText([/Valley Community/]);
 });
 
-test("keeps keyboard previews when scrolling moves a legend entry under the pointer", async ({
+test("keeps the keyboard preview while the pointer rests on another chart point", async ({
   page,
 }) => {
-  await page.setViewportSize({ width: 360, height: 480 });
   const chart = page.getByRole("region", { name: "Price vs. quality" });
-  const legend = chart.getByRole("list", { name: "Hospitals in chart" });
-  const general = legend.getByRole("button", { name: /Valley General/ });
-  const community = legend.getByRole("button", { name: /Valley Community/ });
-  const parked = legend.getByRole("button", { name: new RegExp(riverside) });
+  const general = chart.getByRole("button", { name: /Valley General Hospital: median/ });
+  const parked = chart.getByRole("button", { name: new RegExp(`${riverside}: median`) });
+  const summitPoint = chart.getByRole("button", { name: new RegExp(`${summit}: median`) });
   const details = chart.locator('[aria-live="polite"]');
-  await general.click();
-  for (const reverse of [false, true]) {
-    const [from, to] = reverse ? [community, general] : [general, community];
-    await from.evaluate(
-      (node, back) => node.scrollIntoView({ block: back ? "start" : "end" }),
-      reverse,
-    );
-    // Tab centers the offscreen target. Park over Riverside's future position.
-    const targetTop = await to.evaluate((node) => node.getBoundingClientRect().top);
-    const { x, y } = await parked.evaluate((node, top) => {
-      const box = node.getBoundingClientRect();
-      return { x: box.left + box.width / 2, y: innerHeight / 2 + box.top - top };
-    }, targetTop);
-    await page.mouse.move(x, y);
-    await page.keyboard.press(reverse ? "Shift+Tab" : "Tab");
-    await expect(to).toBeFocused();
-    await expect(parked.and(page.locator(":hover"))).toBeVisible();
-    await page.evaluate(
-      () =>
-        new Promise<void>((resolve) =>
-          requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
-        ),
-    );
-    const focusedName = reverse ? "Valley General" : "Valley Community";
-    await expect(details).toContainText(focusedName);
-    await page.keyboard.press("Enter");
-    await expect(to).toHaveAttribute("aria-pressed", "true");
-    await page.mouse.move(x + 1, y);
-    await expect(details).toContainText(riverside);
-    await page.mouse.move(0, 0);
-    await expect(details).toContainText(focusedName);
-  }
+  await general.focus();
+  await parked.hover();
+  await expect(details).toContainText(riverside);
+  // Focus moves on while the pointer stays put.
+  await summitPoint.focus();
+  await expect(details).toContainText(summit);
+  await page.keyboard.press("Enter");
+  await expect(summitPoint).toHaveAttribute("aria-pressed", "true");
+  await expect(details).toContainText(summit);
+  const box = await parked.boundingBox();
+  if (!box) throw new Error("Missing chart point");
+  await page.mouse.move(box.x + box.width / 2 + 1, box.y + box.height / 2);
+  await expect(details).toContainText(riverside);
+  await page.mouse.move(0, 0);
+  await expect(details).toContainText(summit);
 });
 
-test("shows a tapped point's details without scrolling or shifting the legend", async ({
+test("shows a tapped point's details without scrolling or shifting what follows", async ({
   page,
   isMobile,
 }) => {
   if (isMobile) await page.setViewportSize({ width: 360, height: 720 });
   const chart = page.getByRole("region", { name: "Price vs. quality" });
   const point = chart.getByRole("button", { name: new RegExp(`${riverside}: median`) });
-  const legend = chart.getByRole("list", { name: "Hospitals in chart" });
+  const caption = chart.locator("figcaption");
   await expect(point).toBeVisible();
   await point.evaluate((node) => node.closest("svg")?.scrollIntoView({ block: "center" }));
   const scroll = await page.evaluate(() => scrollY);
-  const top = await legend.evaluate((node) => node.getBoundingClientRect().top);
+  const top = await caption.evaluate((node) => node.getBoundingClientRect().top);
   if (isMobile) await point.tap();
   else await point.click();
   const details = chart.locator('[aria-live="polite"]');
   await expect(details).toContainText(`${riverside}: median published rate`);
   await expect(details).toBeInViewport({ ratio: 1 });
   expect(await page.evaluate(() => scrollY)).toBe(scroll);
-  expect(await legend.evaluate((node) => node.getBoundingClientRect().top)).toBe(top);
-  await expect(
-    legend.getByRole("button", { name: new RegExp(riverside), pressed: true }),
-  ).toBeVisible();
+  expect(await caption.evaluate((node) => node.getBoundingClientRect().top)).toBe(top);
+  await expect(point).toHaveAttribute("aria-pressed", "true");
   await expect(page.getByRole("radio", { name: new RegExp(riverside) })).toBeChecked();
   if (!isMobile) {
-    const other = legend.getByRole("button", { name: new RegExp(summit) });
+    const other = chart.getByRole("button", { name: new RegExp(`${summit}: median`) });
     await other.scrollIntoViewIfNeeded();
     const before = await other.boundingBox();
     await other.hover();
     await expect(details).toContainText(summit);
     expect(await other.boundingBox()).toEqual(before);
-    await page.keyboard.press("Enter");
+    await page.mouse.move(0, 0);
     await expect(details).toContainText(riverside);
     await point.hover();
     await page.keyboard.press("Tab");
@@ -811,6 +814,7 @@ test("keeps the price axis readable when the chart narrows", async ({ page }) =>
   };
   await page.setViewportSize({ width: 360, height: 800 });
   await checkAxis();
+  await chart.getByText("Chart options").click();
   await chart.getByRole("button", { name: "Log", exact: true }).click();
   await checkAxis();
   await page.setViewportSize({ width: 1280, height: 800 });
