@@ -174,7 +174,7 @@ describe.skipIf(!PG_CONTAINER)("Postgres", () => {
         }
         // The same damage can never be activated, so it is not a rollback target either.
         if (!fault.includes("active_release")) {
-          await expect(activateRelease(db, DIGEST, DIGEST)).rejects.toBeInstanceOf(
+          await expect(activateRelease(db, DIGEST, DIGEST, "again")).rejects.toBeInstanceOf(
             ReleaseUnavailableError,
           );
         }
@@ -205,7 +205,7 @@ describe.skipIf(!PG_CONTAINER)("Postgres", () => {
     const NOTHING = { releases: 0, blocks: 0, codes: 0 };
 
     it(
-      "stores every row once and refuses to load a digest twice",
+      "stores every row once, and loading the digest again changes nothing",
       async () => {
         const db = await database();
         await loadRelease(db, root, DIGEST);
@@ -213,7 +213,7 @@ describe.skipIf(!PG_CONTAINER)("Postgres", () => {
           db.script("TABLE releases; TABLE blocks; TABLE codes; TABLE active_release");
         const before = await rows();
         expect(await stored(db, DIGEST)).toEqual({ releases: 1, blocks: 26, codes: 120 });
-        await expect(loadRelease(db, root, DIGEST)).rejects.toBeInstanceOf(ReleaseUnavailableError);
+        await loadRelease(db, root, DIGEST);
         expect(await rows()).toBe(before);
       },
       TIMEOUT,
@@ -283,7 +283,7 @@ describe.skipIf(!PG_CONTAINER)("Postgres", () => {
         expect(await pointer(db)).toEqual([{ digest: V2, previous_digest: DIGEST }]);
         const moved = await answerCase({ reader }, worked);
         expect(moved).toMatchObject({ status: 200, body: { snapshot_id: "synthetic-parity-v2" } });
-        await activateRelease(db, DIGEST, V2);
+        await activateRelease(db, DIGEST, V2, "rollback");
         expect(await pointer(db)).toEqual([{ digest: DIGEST, previous_digest: V2 }]);
         expect(await answerCase({ reader }, worked)).toEqual(recorded(worked.name).response);
       },
@@ -331,7 +331,7 @@ describe.skipIf(!PG_CONTAINER)("Postgres", () => {
         expect(results.map((r) => r.status).sort()).toEqual(["fulfilled", "rejected"]);
         const lost = results.find((r) => r.status === "rejected");
         expect(lost?.reason).toMatchObject({
-          message: "The pointer or the release's rows changed meanwhile",
+          message: "The release is already active, or the pointer or its rows changed meanwhile",
         });
         const winner = results[0]?.status === "fulfilled" ? V2 : V3;
         expect(await pointer(db)).toEqual([{ digest: winner, previous_digest: expected }]);
@@ -345,9 +345,9 @@ describe.skipIf(!PG_CONTAINER)("Postgres", () => {
         const db = await activeDatabase();
         await loadRelease(db, root, V2);
         await activateRelease(db, V2, DIGEST);
-        await expect(activateRelease(db, V2, V2)).rejects.toThrow("cannot replace itself");
+        await expect(activateRelease(db, V2, V2, "again")).rejects.toThrow("already active");
         expect(await pointer(db)).toEqual([{ digest: V2, previous_digest: DIGEST }]);
-        await activateRelease(db, DIGEST, V2);
+        await activateRelease(db, DIGEST, V2, "rollback");
         expect(await pointer(db)).toEqual([{ digest: DIGEST, previous_digest: V2 }]);
       },
       TIMEOUT,
@@ -406,7 +406,7 @@ describe.skipIf(!PG_CONTAINER)("Postgres", () => {
         );
         await deleting;
         expect(await activating).toMatchObject({
-          message: "The pointer or the release's rows changed meanwhile",
+          message: "The release is already active, or the pointer or its rows changed meanwhile",
         });
         expect(await pointer(db)).toEqual(before);
       },

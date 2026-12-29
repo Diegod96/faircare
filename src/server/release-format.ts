@@ -128,17 +128,26 @@ export const CodeRowSchema = z.object({
 });
 export type CodeRow = z.infer<typeof CodeRowSchema>;
 
-/** Disposable local catalog. Every row belongs to one release digest. */
+/**
+ * Disposable local catalog. Every row belongs to one release digest. `publications` keeps one row
+ * per committed change of the pointer, naming the publication it replaced.
+ */
 export const RELEASE_CATALOG_DDL = `
 CREATE TABLE releases (
   digest text PRIMARY KEY CHECK (digest ~ '^[0-9a-f]{64}$'),
   snapshot_id text NOT NULL UNIQUE,
   manifest text NOT NULL
 );
+CREATE TABLE publications (
+  publication_id text PRIMARY KEY,
+  digest text NOT NULL REFERENCES releases,
+  replaced text REFERENCES publications
+);
 CREATE TABLE active_release (
   singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
   digest text NOT NULL REFERENCES releases,
-  previous_digest text REFERENCES releases
+  previous_digest text REFERENCES releases,
+  publication_id text NOT NULL REFERENCES publications
 );
 CREATE TABLE blocks (
   digest text NOT NULL REFERENCES releases,

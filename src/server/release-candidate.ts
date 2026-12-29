@@ -142,7 +142,11 @@ function parseLines(data: Buffer): unknown[] {
   }
 }
 
-/** Loads blocks.ndjson, codes.ndjson and the manifest in one statement. */
+/**
+ * Loads blocks.ndjson, codes.ndjson and the manifest in one statement. A digest that is already
+ * loaded stays as it is, so a lost acknowledgement can be retried; `activateRelease` verifies the
+ * stored rows. Other bytes under a loaded snapshot ID are refused.
+ */
 export async function loadRelease(client: CatalogClient, root: string, digest: string) {
   if (!/^[0-9a-f]{64}$/.test(digest)) throw new ReleaseUnavailableError("Invalid release digest");
   const { text, manifest, blocks, codes } = await guard(async () => {
@@ -168,17 +172,19 @@ export async function loadRelease(client: CatalogClient, root: string, digest: s
     client,
     `WITH new_release AS (
   INSERT INTO releases (digest, snapshot_id, manifest) VALUES ($1::text, $2::text, $3::text)
+  ON CONFLICT (digest) DO NOTHING RETURNING digest
 ), new_blocks AS (
   INSERT INTO blocks (digest, block_id, kind, byte_offset, byte_length, sha256, row_count,
     payer_canonical, line_of_business)
-  SELECT $1::text, b.* FROM json_to_recordset($4::json) AS b(block_id integer, kind text,
-    byte_offset bigint, byte_length integer, sha256 text, row_count integer, payer_canonical text,
-    line_of_business text)
+  SELECT r.digest, b.* FROM new_release r, json_to_recordset($4::json) AS b(block_id integer,
+    kind text, byte_offset bigint, byte_length integer, sha256 text, row_count integer,
+    payer_canonical text, line_of_business text)
 )
 INSERT INTO codes (digest, code_type, billing_code, rate_count, price_blocks, eligibility_blocks,
   rights_blocks)
-SELECT $1::text, c.* FROM json_to_recordset($5::json) AS c(code_type text, billing_code text,
-  rate_count bigint, price_blocks integer[], eligibility_blocks integer[], rights_blocks integer[])`,
+SELECT r.digest, c.* FROM new_release r, json_to_recordset($5::json) AS c(code_type text,
+  billing_code text, rate_count bigint, price_blocks integer[], eligibility_blocks integer[],
+  rights_blocks integer[])`,
     [digest, manifest.snapshot.snapshot_id, text, JSON.stringify(blocks), JSON.stringify(codes)],
   );
 }
@@ -222,33 +228,84 @@ const UNCHANGED_SQL = `(SELECT jsonb_build_array(r.snapshot_id, r.manifest,
   FROM (SELECT * FROM releases WHERE digest = $1 FOR SHARE) r) = $2::jsonb`;
 
 /**
- * Verifies the stored rows, then moves the pointer if it still names `expected` and the rows have
- * not changed. Also rolls back.
+ * An ID that Postgres stores and returns unchanged: no lone surrogate, which UTF-8 replaces, no NUL
+ * or other control character, and short enough for its index.
+ */
+const PUBLICATION_ID = /^[^\p{Cc}\p{Cs}]{1,200}$/u;
+
+function checkIds(publication: string, expected: string | null) {
+  // A pattern alone would also accept a value that only reads like an ID, such as a number.
+  const usable = (id: unknown) => typeof id === "string" && PUBLICATION_ID.test(id);
+  if (!usable(publication) || (expected !== null && !usable(expected))) {
+    throw new Error("Invalid publication ID");
+  }
+}
+
+/**
+ * Whether exactly this change was committed. Only reads its receipt, so it says nothing about what
+ * is active now or whether the release can still be read. False can also mean not yet: an attempt
+ * whose connection was lost may still be running.
+ */
+export async function isPublished(
+  client: CatalogClient,
+  digest: string,
+  expected: string | null,
+  publication = digest,
+) {
+  checkIds(publication, expected);
+  const [receipt] = await ask(
+    client,
+    "SELECT digest, replaced FROM publications WHERE publication_id = $1",
+    [publication],
+  );
+  if (receipt && (receipt.digest !== digest || receipt.replaced !== expected)) {
+    throw new Error("The publication ID was used for another change");
+  }
+  return receipt !== undefined;
+}
+
+/**
+ * Publishes a loaded release: verifies the stored rows, then moves the pointer and records the
+ * publication in one statement, if the pointer still names the publication `expected` and the rows
+ * have not changed. Also rolls back.
+ *
+ * `publication` names this one change and is never reused, so unlike a digest it also tells apart
+ * two times the same release was active. A release's first publication can use its digest.
+ *
+ * Never reads the release's files: `verifyRelease` must come first, every time. Resolves once the
+ * change is committed, though a later one may have replaced it. After a `ReleaseUnavailableError` it
+ * may or may not be: verify and activate again, unless `isPublished`. Any other error means it is
+ * not.
  */
 export async function activateRelease(
   client: CatalogClient,
   digest: string,
   expected: string | null,
+  publication = digest,
 ) {
+  checkIds(publication, expected);
   const { text, manifest, blocks, codes } = await readCatalog(client, "$1", [digest]);
-  // Moving the pointer to where it is would overwrite the release to roll back to.
-  if (digest === expected) throw new Error("A release cannot replace itself");
   const verified = JSON.stringify([manifest.snapshot.snapshot_id, text, blocks, codes]);
-  const moved =
+  // Moving the pointer to the release it names would overwrite the one to roll back to.
+  const move =
     expected === null
-      ? await ask(
-          client,
-          `INSERT INTO active_release (digest) SELECT $1::text WHERE ${UNCHANGED_SQL}
-ON CONFLICT DO NOTHING RETURNING digest`,
-          [digest, verified],
-        )
-      : await ask(
-          client,
-          `UPDATE active_release SET digest = $1, previous_digest = digest
-WHERE digest = $3 AND ${UNCHANGED_SQL} RETURNING digest`,
-          [digest, verified, expected],
-        );
-  if (moved.length !== 1) throw new Error("The pointer or the release's rows changed meanwhile");
+      ? `INSERT INTO active_release (digest, publication_id)
+  SELECT $1::text, $3::text WHERE ${UNCHANGED_SQL}
+  ON CONFLICT DO NOTHING`
+      : `UPDATE active_release SET digest = $1, previous_digest = digest, publication_id = $3
+  WHERE publication_id = $4 AND digest <> $1 AND ${UNCHANGED_SQL}`;
+  await ask(
+    client,
+    `WITH moved AS (
+  ${move} RETURNING digest, publication_id
+)
+INSERT INTO publications (publication_id, digest, replaced)
+SELECT publication_id, digest, ${expected === null ? "NULL" : "$4"} FROM moved`,
+    [digest, verified, publication, ...(expected === null ? [] : [expected])],
+  );
+  if (!(await isPublished(client, digest, expected, publication))) {
+    throw new Error("The release is already active, or the pointer or its rows changed meanwhile");
+  }
 }
 
 const GATE_FIELDS = POLICY.strict_match_fields.filter(

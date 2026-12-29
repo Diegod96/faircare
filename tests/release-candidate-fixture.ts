@@ -77,13 +77,25 @@ export function captureOutput() {
 /** Stands in for Postgres where Docker is absent. It proves nothing about SQL. */
 export function memoryCatalog() {
   const releases = new Map<string, Record<string, unknown>>();
-  const state = { releases, active: null as string | null, queries: 0 };
+  const publications = new Map<string, { digest: string; replaced: string | null }>();
+  const state = {
+    releases,
+    publications,
+    active: null as string | null,
+    publication: null as string | null,
+    queries: 0,
+  };
   const client: CatalogClient = {
     async query(sql, params = []) {
       state.queries++;
-      const [first = "", second = "", third = "", blocks = "", codes = ""] = params.map(String);
+      // As text reaches Postgres: UTF-8, which replaces a lone surrogate.
+      const sent = params.map((value) => Buffer.from(String(value)).toString());
+      const [first = "", second = "", third = "", blocks = "", codes = ""] = sent;
       if (sql.includes("INSERT INTO releases")) {
-        if (releases.has(first)) throw new Error("duplicate key");
+        if (releases.has(first)) return { rows: [] };
+        if ([...releases.values()].some((r) => r.snapshot_id === second)) {
+          throw new Error("duplicate key");
+        }
         releases.set(first, {
           digest: first,
           snapshot_id: second,
@@ -96,10 +108,19 @@ export function memoryCatalog() {
       if (!sql.startsWith("SELECT")) {
         const row = releases.get(first);
         const now = JSON.stringify([row?.snapshot_id, row?.manifest, row?.blocks, row?.codes]);
-        const expected = sql.startsWith("UPDATE") ? third : null;
-        if (state.active !== expected || now !== second) return { rows: [] };
+        const replaced = sent[3] ?? null;
+        if (state.publication !== replaced || state.active === first || now !== second) {
+          return { rows: [] };
+        }
+        if (publications.has(third)) throw new Error("duplicate key");
         state.active = first;
-        return { rows: [{ digest: first }] };
+        state.publication = third;
+        publications.set(third, { digest: first, replaced });
+        return { rows: [] };
+      }
+      if (sql.includes("FROM publications")) {
+        const receipt = publications.get(first);
+        return { rows: receipt ? [{ ...receipt }] : [] };
       }
       const row = releases.get(sql.includes("active_release") ? (state.active ?? "") : first);
       return { rows: row ? [structuredClone(row)] : [] };

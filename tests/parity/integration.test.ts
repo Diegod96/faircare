@@ -271,8 +271,7 @@ describe.each([
         await expect(verifyRelease(root, v2)).rejects.toThrow(/prices.* is damaged/);
 
         const rollback = performance.now();
-        await verifyRelease(root, v1);
-        await activateRelease(client, v1, v2);
+        await admitRelease(client, root, v1, v2, "rollback");
         expect(await ask(health)).toEqual(recorded("health").response);
         const rolledBack = performance.now() - rollback;
         if (name === "Postgres") {
@@ -328,8 +327,8 @@ describe.each([
       const digest = await packSnapshot(reference, root);
       damagePrices(root, digest, ",100000,");
       await expect(admitRelease(client, root, digest, null)).rejects.toThrow(/prices.* is damaged/);
-      // Nothing was loaded, so the digest is still free. Loading alone never reads price blocks,
-      // which is why verification comes first.
+      await expect(activateRelease(client, digest, null)).rejects.toThrow("no such release");
+      // Loading alone never reads price blocks, which is why verification comes first.
       await loadRelease(client, root, digest);
       expect(readdirSync(root)).toEqual([digest]);
     });

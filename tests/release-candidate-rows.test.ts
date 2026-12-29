@@ -21,8 +21,9 @@ import {
 
 const { scratch, root } = releaseRoot();
 const catalog = memoryCatalog();
+/** What `reader` asks. A catalog holds a snapshot ID once, so other copies of it need their own. */
+let serving = catalog;
 const INTACT = loadManifest(SNAPSHOT_DIR);
-let active = DIGEST;
 let db: DuckDBInstance;
 let reference: Release;
 let reader: ReleaseReader;
@@ -35,7 +36,7 @@ beforeAll(async () => {
   reference = duckDbRelease(db, INTACT);
   await loadRelease(catalog, root, DIGEST);
   await activateRelease(catalog, DIGEST, null);
-  reader = candidateReader(catalog, root);
+  reader = candidateReader({ query: (sql, params) => serving.query(sql, params) }, root);
   candidate = await reader();
 });
 afterAll(() => {
@@ -108,9 +109,9 @@ async function withCopies(columns: Partial<Record<keyof typeof INTACT.files, str
       manifest.copies[`${t}.parquet`] = { bytes: data.length, sha256: sha256Hex(data) };
     }
   });
-  await loadRelease(catalog, root, digest);
-  await activateRelease(catalog, digest, active);
-  active = digest;
+  serving = memoryCatalog();
+  await loadRelease(serving, root, digest);
+  await activateRelease(serving, digest, null);
   const expected = duckDbRelease(db, { ...INTACT, files: { ...INTACT.files, ...files } });
   return { actual: await reader(), expected };
 }
