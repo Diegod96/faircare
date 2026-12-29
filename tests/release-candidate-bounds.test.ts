@@ -326,16 +326,22 @@ describe("a fault after valid batches", () => {
     const intact = readFileSync(file(kind));
     const connect = vi.spyOn(DuckDBInstance.prototype, "connect");
     const close = vi.spyOn(DuckDBConnection.prototype, "closeSync");
-    fault();
+    let response: Awaited<ReturnType<typeof answer>>;
+    let connects: number;
+    let closes: number;
     try {
-      return await answer(ROUTES[kind]);
+      fault();
+      response = await answer(ROUTES[kind]);
+      connects = connect.mock.calls.length;
+      closes = close.mock.calls.length;
     } finally {
-      writeFileSync(file(kind), intact);
-      expect(connect.mock.calls.length).toBeGreaterThan(0);
-      expect(close).toHaveBeenCalledTimes(connect.mock.calls.length);
       vi.restoreAllMocks();
-      expect(await answer(ROUTES[kind])).toEqual(recorded(ROUTES[kind]).response);
+      writeFileSync(file(kind), intact);
     }
+    expect(connects).toBeGreaterThan(0);
+    expect(closes).toBe(connects);
+    expect(await answer(ROUTES[kind])).toEqual(recorded(ROUTES[kind]).response);
+    return response;
   }
 
   it.each(BLOCK_KINDS)("answers 503 when the last %s block is damaged", async (kind) => {
