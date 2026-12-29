@@ -261,10 +261,16 @@ function findRollbackBackup(
  * Remember the latest rollback backup before switching the active manifest away from it.
  * GC can then distinguish it from a newer refresh candidate abandoned before activation.
  */
-function recordRollbackBackup(snapshotsRoot: string, currentId: string | undefined) {
+function recordRollbackBackup(
+  snapshotsRoot: string,
+  currentId: string | undefined,
+  beforeCommit?: () => void,
+) {
   const dataDir = dirname(snapshotsRoot);
   const recorded = recordedRollbackSnapshotId(dataDir);
   const latest = findRollbackBackup(snapshotsRoot, currentId, recorded)?.snapshotId ?? null;
+  // Without a recorded owner, the search above reads every snapshot.
+  beforeCommit?.();
   if (recorded === latest) return;
   const path = join(dataDir, ROLLBACK_OWNER_FILE);
   const tmp = `${path}.${randomUUID()}.tmp`;
@@ -317,6 +323,11 @@ export async function restoreSnapshotFromBackup(
  * Moves a fully built staging dir to `snapshots/<snapshotId>/` (never overwriting: snapshots are
  * immutable) and atomically publishes manifest.json. Stage under the snapshots root (e.g.
  * `snapshots/.tmp-<id>`) so the rename stays on one filesystem.
+ *
+ * `beforeCommit` runs after the catalog lists are verified and the rollback backup is found, which
+ * can take long. Throwing there leaves the active snapshot and its rollback pointer as they were.
+ * Only a fixed sequence follows, not one atomic step: write the pointer if it changed, move the
+ * staging directory, check the manifest's paths, then write and rename the manifest.
  */
 export function publishSnapshotFromStaging(
   dataDir: string,
@@ -326,6 +337,7 @@ export function publishSnapshotFromStaging(
     normalizerVersion: string;
     isSyntheticDemo: boolean;
     createdAt?: string;
+    beforeCommit?: () => void;
   },
 ): Snapshot {
   const { snapshotId } = opts;
@@ -360,7 +372,7 @@ export function publishSnapshotFromStaging(
       rates: stagedFile("rates"),
     },
   });
-  recordRollbackBackup(snapshotsRoot, activeSnapshotId(dataDir));
+  recordRollbackBackup(snapshotsRoot, activeSnapshotId(dataDir), opts.beforeCommit);
   renameSync(staging, finalDir);
 
   const manifest: Manifest = {
