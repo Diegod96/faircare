@@ -258,7 +258,7 @@ WHERE octet_length(r.manifest) <= ${MAX_MANIFEST_BYTES}
             ...pickers,
             procedures: found.map(({ entry, match_score, consumer_label, cms70_category }) => {
               const { code_type, billing_code, description, available_mrf_count } = entry;
-              const choices = lists.get(entry.key);
+              const choices = lists.get(JSON.stringify([code_type, billing_code]));
               // A block holds other codes' choices too, so only those in the answer are checked.
               if (!usable.has(entry) && !ChoicesSchema.safeParse(choices).success) {
                 throw new ReleaseUnavailableError("A procedure has no usable billing choices");

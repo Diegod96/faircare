@@ -2,7 +2,7 @@
  * The native reader against DuckDB itself: the formulas on random input, then whole answers on
  * generated snapshots. Seeds are fixed, so a failure repeats.
  */
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { DuckDBInstance } from "@duckdb/node-api";
@@ -12,7 +12,7 @@ import { rows } from "../src/server/compare.js";
 import { createDb, withConnection } from "../src/server/db.js";
 import { loadManifest } from "../src/server/manifest.js";
 import { nativeReader, quantile } from "../src/server/native-reader.js";
-import { jaroWinkler, lower, wellFormed } from "../src/server/native-search.js";
+import { jaroWinkler, lower, type SearchRow, wellFormed } from "../src/server/native-search.js";
 import { POLICY_LOOKUPS_FILENAME } from "../src/server/policy-lookups.js";
 import { duckDbReader, type ReleaseReader } from "../src/server/release-reader.js";
 import {
@@ -492,6 +492,8 @@ describe.each(SEEDS)("generated snapshot %i", (seed) => {
   let data: Generated;
   let reference: ReleaseReader;
   let native: ReleaseReader;
+  /** The release's search rows, in their stored order. */
+  let stored: SearchRow[];
   const snapshotId = `synthetic-generated-${seed}`;
 
   beforeAll(async () => {
@@ -507,6 +509,7 @@ describe.each(SEEDS)("generated snapshot %i", (seed) => {
     );
     const root = join(scratch, "releases");
     const digest = await packSmall(snapshot, root);
+    stored = JSON.parse(readFileSync(join(root, digest, "search.json"), "utf8")).rows;
     const catalog = memoryCatalog();
     await admitNative(catalog, root, digest, null);
     reference = duckDbReader(db, snapshot);
@@ -559,6 +562,49 @@ describe.each(SEEDS)("generated snapshot %i", (seed) => {
         (body: { procedures: unknown[] }) => body.procedures.length > 0,
       );
       expect(hits).toBeGreaterThan(REQUESTS.searches / 3);
+    },
+    TIMEOUT,
+  );
+
+  // What the text search of the native reader could get wrong, and the order without a query.
+  it(
+    "searches alike at the edges of the search text",
+    async () => {
+      // The end of one description and the next code, as the search text holds them.
+      const spanning = stored.flatMap(([, , description], i) => {
+        const next = stored[i + 1];
+        return description && next ? [`${description.slice(-4)}\n${next[1]}`] : [];
+      });
+      expect(spanning.length).toBeGreaterThan(20);
+      const queries = [
+        ...spanning.slice(0, 20),
+        // Only in codes, only in descriptions, only in CMS-70 labels.
+        ...["0010", "j000", "contrast", "anesthesia", "day proc", "infusion visit"],
+        // Capitals that lowercase in special ways, and typos that only fuzzy scores find.
+        ...["İstanbul", "İ", "CAFÉ", "ΣΑΣ", "contrst", "kne scna", "0", "zzzz"],
+        ...["", "   ", undefined],
+      ];
+      const scopes: Record<string, string>[] = [
+        {},
+        { code_type: "CPT" },
+        { cms70_only: "true" },
+        { code_type: "HCPCS", cms70_only: "true" },
+      ];
+      const requests = queries.flatMap((q) =>
+        scopes.flatMap((scope) =>
+          // Fewer than the direct matches, and more than all of them.
+          [1, 5, 100].map((limit) => {
+            const params = new URLSearchParams({ limit: String(limit), ...scope });
+            if (q !== undefined) params.set("q", q);
+            return { name: "edge", path: `/api/catalog?${params}` };
+          }),
+        ),
+      );
+      const hits = await same(
+        requests,
+        (body: { procedures: unknown[] }) => body.procedures.length > 0,
+      );
+      expect(hits).toBeGreaterThan(requests.length / 3);
     },
     TIMEOUT,
   );

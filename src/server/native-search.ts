@@ -11,6 +11,8 @@ const FUZZY_MIN = 0.72;
 const TURN_MS = 5;
 /** Similarities kept at once, of query words to the release's words: at most 32 MB. */
 const MAX_SIMILARITIES = 4_000_000;
+/** Entries whose search text and word numbers are made together, in one step. */
+const CHUNK = 4096;
 
 /** After a turn, I/O and timers run, and `check` may throw to stop. */
 function takeTurns(check: () => unknown) {
@@ -19,6 +21,8 @@ function takeTurns(check: () => unknown) {
   return {
     // The clock costs as much as a short step, so only every sixteenth looks at it.
     isOver: () => ++steps % 16 === 0 && performance.now() >= end,
+    /** For long steps, which look at the clock every time. */
+    isDue: () => performance.now() >= end,
     async next() {
       await setImmediate();
       check();
@@ -124,29 +128,134 @@ export function jaroWinkler(first: string, second: string): number {
 /** [code type, billing code, description, file count, number of the block with its lists]. */
 export type SearchRow = [string, string, string | null, number, number];
 
-/** One release's searchable procedures. Descriptions share few distinct words, so those are numbered. */
+type Entry = {
+  code_type: string;
+  billing_code: string;
+  description: string | null;
+  available_mrf_count: number;
+  block: number;
+};
+
+/**
+ * A chunk's lowercased codes and descriptions, a newline after each. Entry `i` of the chunk starts
+ * at `starts[i]`, and its description after the newline at `codeEnds[i]`.
+ */
+type ChunkText = { text: string; starts: Uint32Array; codeEnds: Uint32Array };
+/** `words` holds, per entry, the numbers of the words of its description. */
+type Chunk = { first: number; end: number; text?: ChunkText; words?: number[][] };
+
+/** The procedures that the current CMS-70 labels, by position. */
+type Labelled = {
+  config: ShoppableCms70Config;
+  positions: number[];
+  services: Map<number, { consumer_label: string; category: string; lowerLabel: string }>;
+};
+
+/**
+ * One release's searchable procedures, ranked as `compareRanked` orders them. What a query needs
+ * beyond the plain fields is made chunk by chunk at the first query that needs it, and kept.
+ * Descriptions share few distinct words, so those are numbered.
+ */
 export async function buildSearchIndex(rows: readonly SearchRow[], check: () => unknown) {
   const turn = takeTurns(check);
-  const ids = new Map<string, number>();
-  const id = (word: string) => {
-    const known = ids.get(word) ?? ids.size;
-    ids.set(word, known);
-    return known;
-  };
-  const entries = [];
+  const entries: Entry[] = [];
   for (const [code_type, billing_code, description, available_mrf_count, block] of rows) {
     if (turn.isOver()) await turn.next();
-    entries.push({
-      ...{ code_type, billing_code, description, available_mrf_count, block },
-      key: JSON.stringify([code_type, billing_code]),
-      lowerCode: lower(billing_code),
-      lowerDescription: lower(description ?? ""),
-      words: tokens(description ?? "").map(id),
-    });
+    entries.push({ code_type, billing_code, description, available_mrf_count, block });
   }
-  return { entries, words: [...ids.keys()] };
+  const chunks: Chunk[] = [];
+  for (let first = 0; first < entries.length; first += CHUNK) {
+    chunks.push({ first, end: Math.min(first + CHUNK, entries.length) });
+  }
+  return {
+    entries,
+    chunks,
+    words: [] as string[],
+    ids: new Map<string, number>(),
+    labelled: undefined as Labelled | undefined,
+  };
 }
 export type SearchIndex = Awaited<ReturnType<typeof buildSearchIndex>>;
+
+function textOf({ entries }: SearchIndex, chunk: Chunk) {
+  if (chunk.text) return chunk.text;
+  const starts = new Uint32Array(chunk.end - chunk.first + 1);
+  const codeEnds = new Uint32Array(chunk.end - chunk.first);
+  const fields: string[] = [];
+  let at = 0;
+  for (let i = 0; i < codeEnds.length; i++) {
+    const { billing_code, description } = entries[chunk.first + i] as Entry;
+    const code = lower(billing_code);
+    const rest = lower(description ?? "");
+    fields.push(code, rest);
+    codeEnds[i] = at + code.length;
+    at += code.length + rest.length + 2;
+    starts[i + 1] = at;
+  }
+  chunk.text = { text: `${fields.join("\n")}\n`, starts, codeEnds };
+  return chunk.text;
+}
+
+function wordsOf({ entries, words, ids }: SearchIndex, chunk: Chunk) {
+  chunk.words ??= entries.slice(chunk.first, chunk.end).map(({ description }) =>
+    tokens(description ?? "").map((word) => {
+      let id = ids.get(word);
+      if (id === undefined) {
+        id = words.push(word) - 1;
+        ids.set(word, id);
+      }
+      return id;
+    }),
+  );
+  return chunk.words;
+}
+
+const chunkOf = ({ chunks }: SearchIndex, position: number) =>
+  chunks[Math.floor(position / CHUNK)] as Chunk;
+
+/** The lowercased code of an entry whose chunk has its text. */
+function lowerCodeOf(index: SearchIndex, position: number) {
+  const chunk = chunkOf(index, position);
+  const { text, starts, codeEnds } = textOf(index, chunk);
+  const i = position - chunk.first;
+  return text.slice(starts[i], codeEnds[i]);
+}
+
+/** Adds the entries of a chunk whose search text holds `needle`, which is not empty. */
+function findIn({ text, starts }: ChunkText, needle: string, found: Set<number>, first: number) {
+  let i = 0;
+  for (let at = text.indexOf(needle); at >= 0; at = text.indexOf(needle, starts[i + 1])) {
+    while ((starts[i + 1] as number) <= at) i++;
+    found.add(first + i);
+  }
+}
+
+/** Finds the labelled procedures, and keeps them for the next request with the same config. */
+async function labelledIn(
+  index: SearchIndex,
+  config: ShoppableCms70Config,
+  turn: ReturnType<typeof takeTurns>,
+): Promise<Labelled> {
+  if (index.labelled?.config === config) return index.labelled;
+  type Service = NonNullable<ReturnType<Labelled["services"]["get"]>>;
+  const byCode = new Map<string, Map<string, Service>>();
+  for (const { billing_codes, code_type, consumer_label, category } of config.services) {
+    const codes = byCode.get(code_type) ?? new Map<string, Service>();
+    byCode.set(code_type, codes);
+    const service = { consumer_label, category, lowerLabel: lower(consumer_label) };
+    for (const code of billing_codes) if (!codes.has(code)) codes.set(code, service);
+  }
+  const labelled: Labelled = { config, positions: [], services: new Map() };
+  for (const [position, { code_type, billing_code }] of index.entries.entries()) {
+    if (turn.isOver()) await turn.next();
+    const service = byCode.get(code_type)?.get(billing_code);
+    if (service === undefined) continue;
+    labelled.positions.push(position);
+    labelled.services.set(position, service);
+  }
+  index.labelled = labelled;
+  return labelled;
+}
 
 /** Keeps the first `limit` of the items it is given in `order`, which must be total. */
 function createTop<T>(limit: number, order: (a: T, b: T) => number) {
@@ -163,7 +272,6 @@ function createTop<T>(limit: number, order: (a: T, b: T) => number) {
   };
 }
 
-type Entry = SearchIndex["entries"][number];
 type Found = {
   entry: Entry;
   consumer_label: string | null;
@@ -177,13 +285,24 @@ type Found = {
  * words than fit in memory at once is taken in parts.
  */
 async function sumSimilarities(
-  { words }: SearchIndex,
-  entries: readonly Entry[],
+  index: SearchIndex,
+  positions: readonly number[],
   queryTokens: readonly string[],
   turn: ReturnType<typeof takeTurns>,
 ) {
-  const sums = new Float64Array(entries.length);
-  const most = Math.max(1, Math.floor(MAX_SIMILARITIES / Math.max(1, words.length)));
+  const numbers: number[][] = [];
+  for (const position of positions) {
+    if (turn.isOver()) await turn.next();
+    const chunk = chunkOf(index, position);
+    const isNew = !chunk.words;
+    numbers.push(wordsOf(index, chunk)[position - chunk.first] as number[]);
+    if (isNew && turn.isDue()) await turn.next();
+  }
+  // Other searches may number more words during a turn. None of them is in these entries.
+  const { words } = index;
+  const count = words.length;
+  const sums = new Float64Array(positions.length);
+  const most = Math.max(1, Math.floor(MAX_SIMILARITIES / Math.max(1, count)));
   for (let next = 0; next < queryTokens.length; ) {
     const distinct = new Map<string, number>();
     const order: number[] = [];
@@ -194,21 +313,21 @@ async function sumSimilarities(
       distinct.set(token, id);
       order.push(id);
     }
-    const scores = new Float64Array(distinct.size * words.length);
+    const scores = new Float64Array(distinct.size * count);
     let at = 0;
     for (const token of distinct.keys()) {
-      for (const word of words) {
+      for (let word = 0; word < count; word++) {
         if (turn.isOver()) await turn.next();
-        scores[at++] = jaroWinkler(token, word);
+        scores[at++] = jaroWinkler(token, words[word] as string);
       }
     }
     const best = new Float64Array(distinct.size);
-    for (const [i, entry] of entries.entries()) {
+    for (const [i, ofEntry] of numbers.entries()) {
       if (turn.isOver()) await turn.next();
       for (let id = 0; id < best.length; id++) {
         let score = 0;
-        for (const word of entry.words) {
-          score = Math.max(score, scores[id * words.length + word] as number);
+        for (const word of ofEntry) {
+          score = Math.max(score, scores[id * count + word] as number);
         }
         best[id] = score;
       }
@@ -233,20 +352,51 @@ export async function searchProcedures(
 ) {
   const turn = takeTurns(check);
   const q = wellFormed(query.q?.trim().toLowerCase() ?? "") || null;
-  const labels = new Map<string, { consumer_label: string; category: string }>();
-  for (const { billing_codes, code_type, ...service } of cms70?.services ?? []) {
-    for (const code of billing_codes) {
-      const key = JSON.stringify([code_type, code]);
-      if (!labels.has(key)) labels.set(key, service);
+  const labelled = cms70 && (await labelledIn(index, cms70, turn));
+  const positions = labelled?.positions ?? [];
+  const services: Labelled["services"] = labelled?.services ?? new Map();
+  const { entries } = index;
+  const codeType = query.code_type === undefined ? undefined : wellFormed(query.code_type);
+  const isWanted = (position: number) =>
+    (codeType === undefined || (entries[position] as Entry).code_type === codeType) &&
+    (!query.cms70_only || services.has(position));
+
+  const found = (position: number, match_score: number): Found => {
+    const service = services.get(position);
+    const consumer_label = service?.consumer_label ?? null;
+    const cms70_category = service?.category ?? null;
+    return { entry: entries[position] as Entry, consumer_label, cms70_category, match_score };
+  };
+
+  // Without a query every score is 0: the labelled ones first, then the rest as they are stored.
+  if (q === null) {
+    const first: Found[] = [];
+    for (const position of positions) {
+      if (first.length === query.limit) return first;
+      if (turn.isOver()) await turn.next();
+      if (isWanted(position)) first.push(found(position, 0));
     }
+    if (query.cms70_only) return first;
+    for (let position = 0; position < entries.length; position++) {
+      if (first.length === query.limit) break;
+      if (turn.isOver()) await turn.next();
+      if (!services.has(position) && isWanted(position)) first.push(found(position, 0));
+    }
+    return first;
   }
-  const needle = q === null ? "" : lower(q);
-  const direct = (entry: Entry, label: string | null) => {
-    if (q === null) return 0;
-    if (entry.lowerCode === q) return 1;
-    if (entry.lowerCode.startsWith(needle)) return 0.95;
-    if (label !== null && lower(label).includes(needle)) return 0.9;
-    if (entry.lowerCode.includes(needle) || entry.lowerDescription.includes(needle)) return 0.85;
+
+  const needle = lower(q);
+  const direct = (position: number) => {
+    const chunk = chunkOf(index, position);
+    const { text, starts, codeEnds } = textOf(index, chunk);
+    const i = position - chunk.first;
+    const code = text.slice(starts[i], codeEnds[i]);
+    if (code === q) return 1;
+    if (code.startsWith(needle)) return 0.95;
+    if (services.get(position)?.lowerLabel.includes(needle)) return 0.9;
+    const description = () =>
+      text.slice((codeEnds[i] as number) + 1, (starts[i + 1] as number) - 1);
+    if (code.includes(needle) || description().includes(needle)) return 0.85;
     return null;
   };
 
@@ -259,26 +409,45 @@ export async function searchProcedures(
       compareText(a.entry.billing_code, b.entry.billing_code) ||
       compareText(a.entry.code_type, b.entry.code_type),
   );
-  const add = (entry: Entry, match_score: number) => {
-    const service = labels.get(entry.key);
-    const consumer_label = service?.consumer_label ?? null;
-    const cms70_category = service?.category ?? null;
-    ranking.add({ entry, consumer_label, cms70_category, match_score });
+  // Which entries matched. Complete while the ranking is not full, which is when it matters.
+  const matched = new Set<number>();
+  const score = (position: number) => {
+    if (!isWanted(position)) return;
+    const match_score = direct(position);
+    if (match_score === null) return;
+    if (ranking.kept.length < query.limit) matched.add(position);
+    ranking.add(found(position, match_score));
   };
 
-  const codeType = query.code_type === undefined ? undefined : wellFormed(query.code_type);
-  const unmatched: Entry[] = [];
-  for (const entry of index.entries) {
-    if (turn.isOver()) await turn.next();
-    if (codeType !== undefined && entry.code_type !== codeType) continue;
-    const service = labels.get(entry.key);
-    if (query.cms70_only && !service) continue;
-    const match_score = direct(entry, service?.consumer_label ?? null);
-    if (match_score !== null) add(entry, match_score);
-    else if (ranking.kept.length < query.limit) unmatched.push(entry);
+  // A direct match is labelled, or holds the query in its search text. The text only proposes:
+  // `direct` decides, so a hit across two fields or entries counts for nothing by itself.
+  let next = 0;
+  for (const chunk of index.chunks) {
+    const candidates = new Set<number>();
+    for (; next < positions.length && (positions[next] as number) < chunk.end; next++) {
+      candidates.add(positions[next] as number);
+    }
+    if (query.cms70_only && !candidates.size) continue;
+    if (turn.isDue()) await turn.next();
+    if (!query.cms70_only) {
+      const text = textOf(index, chunk);
+      findIn(text, needle, candidates, chunk.first);
+      // `direct` compares a whole code with the query itself.
+      if (q !== needle) findIn(text, q, candidates, chunk.first);
+    }
+    for (const position of candidates) {
+      if (turn.isOver()) await turn.next();
+      score(position);
+    }
   }
-  const isFull = ranking.kept.length === query.limit;
-  if (q === null || isFull || !unmatched.length) return ranking.kept;
+  if (ranking.kept.length === query.limit) return ranking.kept;
+
+  const unmatched: number[] = [];
+  for (let position = 0; position < entries.length; position++) {
+    if (turn.isOver()) await turn.next();
+    if (isWanted(position) && !matched.has(position)) unmatched.push(position);
+  }
+  if (!unmatched.length) return ranking.kept;
 
   const queryTokens = tokens(q);
   const mean = (sum: number) => (queryTokens.length ? sum / queryTokens.length : 0);
@@ -293,21 +462,22 @@ export async function searchProcedures(
     }
     return mean(queryTokens.reduce((sum, token) => sum + (best.get(token) as number), 0));
   };
-  for (const [i, entry] of unmatched.entries()) {
+  for (const [i, position] of unmatched.entries()) {
     if (turn.isOver()) await turn.next();
+    const lowerCode = lowerCodeOf(index, position);
     let fuzzy = mean(sums[i] as number);
     // A query over ten times as long as a code scores at most 0.7, which is too little to count.
     // Twenty, because a code point can take two units.
-    if (q.length <= 20 * entry.lowerCode.length) {
-      fuzzy = Math.max(fuzzy, jaroWinkler(q, entry.lowerCode));
+    if (q.length <= 20 * lowerCode.length) {
+      fuzzy = Math.max(fuzzy, jaroWinkler(q, lowerCode));
     }
-    const label = labels.get(entry.key)?.consumer_label;
+    const label = services.get(position)?.consumer_label;
     if (label !== undefined) {
       const known = labelMeans.get(label) ?? (await labelMean(label));
       labelMeans.set(label, known);
       fuzzy = Math.max(fuzzy, known);
     }
-    if (fuzzy >= FUZZY_MIN) add(entry, fuzzy * 0.8);
+    if (fuzzy >= FUZZY_MIN) ranking.add(found(position, fuzzy * 0.8));
   }
   return ranking.kept;
 }

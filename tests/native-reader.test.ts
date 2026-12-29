@@ -845,6 +845,13 @@ describe.each([
           const texts = (r: CatalogResult) => r.procedures.map((p) => p.description).join();
           expect(texts(first)).toContain("scan with");
           expect(texts(second)).toContain("scan WITH");
+          await admitNative(catalog, root, DIGEST, V2, "rollback");
+          const third = (await answerCase({ reader }, search)).body as CatalogResult;
+          expect(texts(third)).toBe(texts(first));
+          // With nothing active, the index that was built is of no use.
+          await catalog.clearPointer();
+          const { status, body } = await answerCase({ reader }, search);
+          expect({ status, body }).toEqual(UNAVAILABLE);
         },
         TIMEOUT,
       );

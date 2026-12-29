@@ -10,16 +10,21 @@ import { createAdaptorServer } from "@hono/node-server";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { activateNative, admitNative, loadNative } from "../src/cli/native-release.js";
 import { loadManifest } from "../src/server/manifest.js";
+import { compareRanked } from "../src/server/native-format.js";
 import { nativeReader } from "../src/server/native-reader.js";
 import {
   buildSearchIndex,
   jaroWinkler,
+  lower,
   type SearchRow,
   searchProcedures,
+  wellFormed,
 } from "../src/server/native-search.js";
 import { ReleaseUnavailableError } from "../src/server/release-format.js";
 import type { ReleaseReader } from "../src/server/release-reader.js";
 import { createReaderApp } from "../src/server/routes.js";
+import { compareText } from "../src/shared/compare-text.js";
+import type { CatalogQuery, ShoppableCms70Config } from "../src/shared/schemas.js";
 import { memoryCatalog, type TestCatalog } from "./native-catalog.js";
 import { deriveNative, editFile, editJson, packSmall } from "./native-fixture.js";
 import { SNAPSHOT_DIR } from "./parity/fixture.js";
@@ -144,7 +149,6 @@ it(
       return ["CPT", `C${i}`, [...common, ...own].join(" "), 1, 0];
     });
     const index = await buildSearchIndex(rows, () => {});
-    expect(index.words.length).toBeGreaterThan(70_000);
     const typos = common.map((w, n) => (n % 3 ? w : `${w}q`));
     const words = [...typos, ...common.slice(0, 40), "zz", ...typos.slice(7, 50), "c1"];
     expect(new Set(words).size).toBeGreaterThan(50);
@@ -152,6 +156,8 @@ it(
     const found = await searchProcedures(index, {
       ...{ q: words.join(" "), cms70_only: false, limit: 100 },
     });
+    // Numbered by the search, which is the first to need them.
+    expect(index.words.length).toBeGreaterThan(70_000);
     const expected = rows.map(([, code, description]) => {
       const texts = String(description).split(" ");
       const best = new Map(
@@ -165,6 +171,139 @@ it(
     expect(found.map((f) => ({ code: f.entry.billing_code, score: f.match_score }))).toEqual(
       expected.slice(0, 100),
     );
+  },
+  TIMEOUT,
+);
+
+/** The straightforward search: every rule on every procedure, then a sort. */
+function scan(rows: readonly SearchRow[], query: CatalogQuery, cms70?: ShoppableCms70Config) {
+  const q = wellFormed(query.q?.trim().toLowerCase() ?? "") || null;
+  const needle = q === null ? "" : lower(q);
+  const words = (text: string) => lower(text).match(/[a-z0-9]+/g) ?? [];
+  const queryWords = words(q ?? "");
+  const scored = new Map<string, number>();
+  const similarity = (a: string, b: string) => {
+    const key = `${a}\0${b}`;
+    const known = scored.get(key) ?? jaroWinkler(a, b);
+    scored.set(key, known);
+    return known;
+  };
+  const mean = (texts: string[]) => {
+    const sum = queryWords.reduce(
+      (n, word) => n + Math.max(0, ...texts.map((text) => similarity(word, text))),
+      0,
+    );
+    return queryWords.length ? sum / queryWords.length : 0;
+  };
+  const found = [];
+  for (const [code_type, billing_code, description, files] of rows) {
+    if (query.code_type !== undefined && code_type !== query.code_type) continue;
+    const service = cms70?.services.find(
+      (s) => s.code_type === code_type && s.billing_codes.includes(billing_code),
+    );
+    if (query.cms70_only && !service) continue;
+    const label = service?.consumer_label ?? null;
+    const code = lower(billing_code);
+    let score: number | null = null;
+    if (q === null) score = 0;
+    else if (code === q) score = 1;
+    else if (code.startsWith(needle)) score = 0.95;
+    else if (label !== null && lower(label).includes(needle)) score = 0.9;
+    else if (code.includes(needle) || lower(description ?? "").includes(needle)) score = 0.85;
+    found.push({ code_type, billing_code, description, files, label, code, score });
+  }
+  const isFull = found.filter((f) => f.score !== null).length >= query.limit;
+  return found
+    .flatMap((f) => {
+      if (f.score !== null) return [{ ...f, score: f.score }];
+      if (q === null || isFull) return [];
+      let fuzzy = mean(words(f.description ?? ""));
+      if (q.length <= 20 * f.code.length) fuzzy = Math.max(fuzzy, similarity(q, f.code));
+      if (f.label !== null) fuzzy = Math.max(fuzzy, mean(words(f.label)));
+      return fuzzy >= 0.72 ? [{ ...f, score: fuzzy * 0.8 }] : [];
+    })
+    .sort(
+      (a, b) =>
+        b.score - a.score ||
+        Number(b.label !== null) - Number(a.label !== null) ||
+        b.files - a.files ||
+        compareText(a.billing_code, b.billing_code) ||
+        compareText(a.code_type, b.code_type),
+    )
+    .slice(0, query.limit)
+    .map((f) => [f.code_type, f.billing_code, f.label, f.score]);
+}
+
+it(
+  "finds what the straightforward scan finds, in the same order",
+  async () => {
+    let state = 7;
+    const below = (n: number) => {
+      state = (state * 48_271) % 2_147_483_647;
+      return state % n;
+    };
+    const pick = <T>(from: readonly T[]) => from[below(from.length)] as T;
+    const WORDS = [
+      ...["knee", "scan", "scam", "contrast", "without", "Visit", "CAFÉ", "İstanbul", "ΣΑΣ"],
+      ...["100%", "a_b", "中文", "\u{1f3e5}", "line\nbreak", "x2", "\ua7cbz"],
+    ];
+    const TYPES = ["CPT", "HCPCS", "RC"];
+    // Enough for three chunks of the index.
+    const rows = Array.from({ length: 9_000 }, (_, i): SearchRow => {
+      const description = Array.from({ length: below(5) }, () => pick(WORDS)).join(" ");
+      const code = `${pick(["", "J", "A\ua7cb", "É"])}${i}`;
+      return [pick(TYPES), code, below(10) ? description : null, below(6), 0];
+    }).sort(compareRanked);
+    /** A procedure of any chunk. */
+    const any = () => pick(rows);
+    const cms70 = {
+      version: "synthetic",
+      source: "synthetic",
+      services: Array.from({ length: 30 }, (_, n) => {
+        const [code_type, billing_code] = any();
+        return {
+          ...{ service_id: `s${n}`, category: "radiology", code_type },
+          ...{ billing_codes: [billing_code, any()[1]], code_status: "active" },
+          consumer_label: `Label ${pick(WORDS)} ${n % 7}`,
+        };
+      }),
+    } as ShoppableCms70Config;
+    const index = await buildSearchIndex(rows, () => {});
+    expect(index.chunks.length).toBe(3);
+
+    const queries = [
+      () => undefined,
+      () => " ",
+      () => pick(WORDS),
+      () => pick(WORDS).slice(1),
+      () => `${pick(WORDS)}q ${pick(WORDS)}`,
+      () => any()[1],
+      () => any()[1].slice(-3),
+      () => any()[1].toUpperCase(),
+      () => `label ${below(7)}`,
+      // Across the separators of two fields, and of two entries.
+      () => `${any()[2]?.slice(-3) ?? "an"}\n${any()[1]}`,
+      () => {
+        const i = below(rows.length - 1);
+        return `${rows[i]?.[2]?.slice(-3)}\n${rows[i + 1]?.[1]}`;
+      },
+    ];
+    let found = 0;
+    for (let n = 0; n < 250; n++) {
+      const q = (queries[n % queries.length] as () => string | undefined)();
+      const query: CatalogQuery = {
+        ...{ q, limit: pick([1, 5, 25, 100]), cms70_only: below(6) === 0 },
+        code_type: below(4) === 0 ? pick([...TYPES, "none"]) : undefined,
+      };
+      const config = below(8) ? cms70 : undefined;
+      const actual = await searchProcedures(index, query, config);
+      const listed = actual.map((f) => [
+        ...[f.entry.code_type, f.entry.billing_code, f.consumer_label, f.match_score],
+      ]);
+      expect(listed, JSON.stringify(query)).toEqual(scan(rows, query, config));
+      found += listed.length;
+    }
+    expect(found).toBeGreaterThan(2_000);
   },
   TIMEOUT,
 );
