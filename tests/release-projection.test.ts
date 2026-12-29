@@ -56,17 +56,17 @@ describe.skipIf(!PG_CONTAINER)("the catalog read", () => {
     expect(JSON.stringify(fetched).split(DIGEST)).toHaveLength(2);
   }, 60_000);
 
-  const FIRST = "(code_type, billing_code) = (SELECT code_type, billing_code FROM codes LIMIT 1)";
+  const CODE = "code_type = 'CPT' AND billing_code = '00100'";
   it.each([
-    ["a missing row", () => `DELETE FROM codes WHERE digest = '${DIGEST}' AND ${FIRST}`],
+    ["a missing row", () => `DELETE FROM codes WHERE digest = '${DIGEST}' AND ${CODE}`],
     [
       "an edited row",
-      () => `UPDATE codes SET rights_blocks = '{}' WHERE digest = '${DIGEST}' AND ${FIRST}`,
+      () => `UPDATE codes SET rights_blocks = '{}' WHERE digest = '${DIGEST}' AND ${CODE}`,
     ],
     [
       "a row that belongs to the other release",
-      () => `DELETE FROM codes WHERE digest = '${other}' AND ${FIRST};
-        UPDATE codes SET digest = '${other}' WHERE digest = '${DIGEST}' AND ${FIRST}`,
+      () => `DELETE FROM codes WHERE digest = '${other}' AND ${CODE};
+        UPDATE codes SET digest = '${other}' WHERE digest = '${DIGEST}' AND ${CODE}`,
     ],
     [
       "an extra row from the other release",
