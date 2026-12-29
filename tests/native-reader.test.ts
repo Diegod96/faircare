@@ -531,21 +531,25 @@ describe.each([
       );
 
       it("reads only the blocks a request needs", async () => {
-        const [, , , , , blocks] =
+        const [, , , eligibility = [], , prices = []] =
           readEntries(join(release.root, DIGEST)).find(([, code]) => code === "J0001") ?? [];
-        const [offset = 0] = blocks?.[0] ?? [];
-        const path = release.file("prices.ndjson");
-        const data = readFileSync(path);
-        data[offset + 2] = 0;
-        writeFileSync(path, data);
-        await unavailable({
-          ...drug,
-          path: comparePath({
-            ...J0001,
-            payer_canonical: "self_pay",
-            line_of_business: "self_pay",
-          }),
-        });
+        // Excludes every rate of the code, which its eligibility alone shows.
+        const none = { name: "none", path: comparePath({ ...J0001, methodology: "per_diem" }) };
+        const before = await answerCase({ reader }, none);
+        expect(before).toMatchObject({ status: 200, body: { hospitals: [] } });
+        const damage = (name: string, blocks: readonly (readonly unknown[])[]) => {
+          const data = readFileSync(release.file(name));
+          for (const [offset] of blocks) data[Number(offset) + 2] = 0;
+          writeFileSync(release.file(name), data);
+        };
+        // The last block holds only payers that sort after the drug's.
+        damage("prices.ndjson", prices.slice(-1));
+        expect(await status(reader, drug)).toBe(200);
+        damage("prices.ndjson", prices);
+        await unavailable(drug);
+        expect(await answerCase({ reader }, none)).toEqual(before);
+        damage("eligibility.ndjson", eligibility);
+        await unavailable(none);
         expect(await status(reader, worked)).toBe(200);
       });
 
@@ -614,10 +618,22 @@ describe.each([
           expect(await isNativePublished(catalog, staged, DIGEST)).toBe(false);
           await expect(activateNative(catalog, staged, DIGEST)).rejects.toThrow("active already");
           await unavailable(worked);
-          // An ordinary publication repairs it.
+          // An ordinary publication repairs it, and takes nothing from the damaged pointer.
           await admitNative(catalog, root, DIGEST, DIGEST, "repair");
+          expect(await catalog.pointer()).toEqual([{ digest: DIGEST, previous_digest: null }]);
           const { request, response } = recorded("compare: worked example");
           expect(await answerCase({ reader }, request)).toEqual(response);
+
+          // So does publishing another release, and repairing that one in turn.
+          const later = next(root, "synthetic-parity-later");
+          const repaired = [{ digest: later, previous_digest: DIGEST }];
+          await catalog.misdirectPointer(staged);
+          await admitNative(catalog, root, later, "repair");
+          expect(await catalog.pointer()).toEqual(repaired);
+          await catalog.misdirectPointer(staged);
+          await admitNative(catalog, root, later, later, "repair-2");
+          expect(await catalog.pointer()).toEqual(repaired);
+          expect(await status(reader, search)).toBe(200);
         },
         TIMEOUT,
       );

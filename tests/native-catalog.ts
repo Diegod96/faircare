@@ -87,7 +87,9 @@ export function memoryCatalog(): TestCatalog {
         nodesDigest(inOrder(nodes.get(first) ?? [])) === third;
       if (state.publication !== replaced || state.active === first || !intact) return [];
       if (publications.has(fourth)) throw new Error("duplicate key");
-      state.previous = state.active;
+      const last = publications.get(replaced ?? "");
+      const published = [last, publications.get(last?.replaced ?? "")];
+      state.previous = published.find((r) => r && r.digest !== first)?.digest ?? null;
       state.active = first;
       state.publication = fourth;
       publications.set(fourth, { digest: first, replaced });

@@ -55,20 +55,28 @@ export const NATIVE_COLUMNS = {
 export type BlockFile = keyof typeof NATIVE_COLUMNS;
 export const BLOCK_FILES = Object.keys(NATIVE_COLUMNS) as BlockFile[];
 
-const isText = (value: unknown) => typeof value === "string";
-const isTextOrNull = (value: unknown) => value === null || typeof value === "string";
-const isCount = (value: unknown) => Number.isSafeInteger(value) && (value as number) > 0;
-const isObject = (value: unknown) => typeof value === "object" && value !== null;
-/** What each column holds, in order. Plain functions, because a request can read a million rows. */
-const COLUMN_CHECKS: Record<BlockFile, ((value: unknown) => boolean)[]> = {
-  prices: [
-    ...[isText, isText, ...Array(8).fill(isTextOrNull), isText],
-    ...[Number.isSafeInteger, isCount],
-  ],
-  eligibility: [...Array(11).fill(isTextOrNull), isCount],
-  rights: [isText, isText, isText, isTextOrNull, isText, isText],
-  lists: [isText, isText, isObject],
+type ColumnType = "text" | "text?" | "integer" | "count" | "object";
+const COLUMN_TYPES: Record<BlockFile, ColumnType[]> = {
+  prices: ["text", "text", ...Array(8).fill("text?"), "text", "integer", "count"],
+  eligibility: [...Array(11).fill("text?"), "count"],
+  rights: ["text", "text", "text", "text?", "text", "text"],
+  lists: ["text", "text", "object"],
 };
+function hasType(value: unknown, type: ColumnType | undefined) {
+  if (typeof value === "string") return type === "text" || type === "text?";
+  if (value === null) return type === "text?";
+  if (type === "object") return typeof value === "object";
+  return (
+    Number.isSafeInteger(value) && (type === "integer" || (type === "count" && Number(value) > 0))
+  );
+}
+
+/** A plain loop without a schema, because a request can read a million rows. */
+function isRow(line: unknown, types: ColumnType[]) {
+  if (!Array.isArray(line) || line.length !== types.length) return false;
+  for (let i = 0; i < types.length; i++) if (!hasType(line[i], types[i])) return false;
+  return true;
+}
 
 export const NATIVE_FILES = [
   "codes.ndjson",
@@ -386,12 +394,8 @@ export async function readBlocks(
         throw new ReleaseUnavailableError("A block exceeds the release limits");
       }
       const lines = parseLines(verified(await read(offset, bytes), sha256));
-      const checks = COLUMN_CHECKS[kind];
-      const isRow = (line: unknown) =>
-        Array.isArray(line) &&
-        line.length === checks.length &&
-        checks.every((check, column) => check(line[column]));
-      if (lines.length !== rows || !lines.every(isRow)) {
+      const types = COLUMN_TYPES[kind];
+      if (lines.length !== rows || !lines.every((line) => isRow(line, types))) {
         throw new ReleaseUnavailableError("A block has the wrong rows");
       }
       use(lines as unknown[][], i);

@@ -36,7 +36,7 @@ The [reader contract](release-parity.md#reader-contract) applies in full: one ge
 
 **Cancellation.** After the client leaves, no further statement or file read starts, and the answer is the usual 503. The signal is also passed to the catalog client, so a driver that can cancel a statement should. If it can't, the request still ends, but the statement may run on. A long search checks between query words.
 
-**What is kept between requests** is the active release's search index: verified procedures, never answers. It is tied to the digest, so a moved pointer replaces it. Damage to `search.json` after it was read goes unnoticed until then.
+**What is kept between requests** is the active release's search index: verified procedures, never answers. It is tied to the digest, so a moved pointer replaces it. It also notes which procedures' billing choices had the right shape, and their bytes are still hashed on every request. Damage to `search.json` after it was read goes unnoticed until then.
 
 ## Exactness
 
@@ -44,10 +44,10 @@ The [reader contract](release-parity.md#reader-contract) applies in full: one ge
 |---|---|
 | Medians | Whole cents. The two middle rates are added as integers, so half cents and ties are exact. |
 | Ranking | Per file, before its campuses are listed |
-| Exclusions | Counted over every payer, including rates without one. The first failing rule wins. Counts must add up to the code's rates or the answer is a 503. |
+| Exclusions | Counted over every payer, including rates without one. The first failing rule wins. If every rate is excluded, no prices are read. Counts must add up to the code's rates or the answer is a 503. |
 | Cohort quartiles, fuzzy scores | Same floating-point steps as DuckDB, down to the last bit. DuckDB's builds fuse a multiplication and an addition in both formulas, so `fusedMultiplyAdd` does too. Checked against DuckDB 2.0.1 on arm64 and x64. |
 | Billing choices, pickers, provenance, dates | Copied from the reference's own queries when packing |
-| Lowercase in search | Stored text follows DuckDB 2.0.1, one character at a time. 27 capitals are too new for it, so it keeps them, and so does `lower`. The query itself is first lowercased by Node, as in `catalog.ts`. |
+| Lowercase in search | Stored text follows DuckDB 2.0.1, one character at a time. 55 capitals of Unicode 16 and 17 are too new for it, so it keeps them, and so does `lower`, whichever of them the running Node knows. The query itself is first lowercased by Node, as in `catalog.ts`. |
 
 These rules are pinned to DuckDB 2.0.1. `tests/native-reference.test.ts` fails on another DuckDB version, and on a Node version that lowercases any character differently. Run it on the Node version that will serve.
 
@@ -71,7 +71,7 @@ It refuses text that starts with a byte order mark (U+FEFF) in any column that a
 
 ## Publication
 
-`admitNative` verifies the files, loads the catalog and moves the pointer, in that order. Publication IDs, receipts, lost acknowledgements and rollback work [as in v1](release-parity.md#publication), and so do the checks to make by hand first. The statement that moves the pointer hashes the stored rows inside Postgres, so a release damaged in the database can't become active. Its tables start with `native_`, so one database can hold both formats. Rolling back needs no DuckDB.
+`admitNative` verifies the files, loads the catalog and moves the pointer, in that order. Publication IDs, receipts, lost acknowledgements and rollback work [as in v1](release-parity.md#publication), and so do the checks to make by hand first. The statement that moves the pointer hashes the stored rows inside Postgres, so a release damaged in the database can't become active. It takes the previous release from the receipts and not from the pointer, so publishing the right release again repairs a pointer whose digest was changed. Its tables start with `native_`, so one database can hold both formats. Rolling back needs no DuckDB.
 
 `verifyNative` rechecks every hash, of whole files and of blocks, and that each code's prices are exactly the eligible rates counted for it. Search and billing choices must match one to one, in the block that search names, and include every code with a real amount. The values of descriptions, billing choices, quality and sources are covered by hashes and shape only, because they are copies.
 

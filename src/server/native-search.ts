@@ -11,8 +11,12 @@ const FUZZY_MIN = 0.72;
 /** Text as a database receives it: UTF-8, in which a lone surrogate becomes U+FFFD. */
 export const wellFormed = (text: string) => Buffer.from(text).toString();
 
-/** Capitals in Node 22's Unicode 16 that DuckDB 2.0.1 does not know, so its `lower` keeps them. */
-const UNKNOWN_CAPITALS = /[\u1c89\ua7cb\ua7cc\ua7da\ua7dc\u{10d50}-\u{10d65}]/u;
+/**
+ * Capitals of Unicode 16 and 17 that DuckDB 2.0.1 does not know, so its `lower` keeps them. Node
+ * 22.14 has Unicode 16 and leaves the later ones alone itself; 22.24 and 26 have Unicode 17.
+ */
+const UNKNOWN_CAPITALS =
+  /[\u1c89\ua7cb\ua7cc\ua7ce\ua7d2\ua7d4\ua7da\ua7dc\u{10d50}-\u{10d65}\u{16ea0}-\u{16eb8}]/u;
 
 /**
  * DuckDB 2.0.1's `lower`: one code point at a time, so no context rules and no expansion.

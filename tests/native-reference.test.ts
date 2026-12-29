@@ -36,10 +36,12 @@ import {
 
 const TIMEOUT = 120_000;
 const SEEDS = [1, 2, 3];
-/** Letters that Node lowercases and DuckDB 2.0.1 leaves alone. */
+/** Letters that DuckDB 2.0.1 leaves alone, and that Node lowercases once it has their Unicode. */
 const NEW_CAPITALS = [
   ...["\u1c89", "\ua7cb", "\ua7cc", "\ua7da", "\ua7dc"],
   ...Array.from({ length: 22 }, (_, n) => String.fromCodePoint(0x10d50 + n)),
+  ...["\ua7ce", "\ua7d2", "\ua7d4"],
+  ...Array.from({ length: 25 }, (_, n) => String.fromCodePoint(0x16ea0 + n)),
 ];
 const REQUESTS = { comparisons: 250, searches: 200, provenance: 120, briefs: 30 };
 
@@ -133,10 +135,7 @@ describe("formulas", () => {
         .toString("hex")
         .toUpperCase();
     expect(differences(points, theirs, own).map((n) => n.toString(16))).toEqual([]);
-    // The rule is needed: Node alone lowercases each of these.
-    for (const letter of NEW_CAPITALS) {
-      expect([lower(letter), letter.toLowerCase() === letter]).toEqual([letter, false]);
-    }
+    expect(NEW_CAPITALS.map(lower)).toEqual(NEW_CAPITALS);
   });
 
   it.each([
@@ -496,25 +495,30 @@ describe.each(SEEDS)("generated snapshot %i", (seed) => {
     TIMEOUT,
   );
 
-  // The query is lowercased by Node and the stored text by DuckDB, so these never match directly.
+  // The query is lowercased by Node and the stored text by DuckDB, so a letter matches directly
+  // only on a Node that is too old to know it.
   it(
     "searches alike for capitals that DuckDB does not know",
     async () => {
       type Body = { procedures: { match_score: number }[] };
-      const find = (suffix: string) =>
-        NEW_CAPITALS.map((letter) => ({
+      const find = (letters: string[], suffix: string) =>
+        letters.map((letter) => ({
           name: "new capital",
           path: `/api/catalog?limit=100&q=${encodeURIComponent(letter + suffix)}`,
         }));
-      const similar = await same(
-        find("1234"),
-        ({ procedures }: Body) =>
-          // The best has four of five letters alike. A direct match would score 1.
-          procedures[0]?.match_score === 0.6933333333333334,
-      );
-      expect(similar).toBe(NEW_CAPITALS.length);
-      const none = await same(find(""), ({ procedures }: Body) => procedures.length === 0);
-      expect(none).toBe(NEW_CAPITALS.length);
+      const matches = (letter: string) => letter.toLowerCase() === letter;
+      const direct = NEW_CAPITALS.filter(matches);
+      const similar = NEW_CAPITALS.filter((letter) => !matches(letter));
+      // By code. The best of the others has four of five letters alike.
+      const best = (score: number) => (body: Body) => body.procedures[0]?.match_score === score;
+      expect(await same(find(similar, "1234"), best(0.6933333333333334))).toBe(similar.length);
+      // By description: "wing" and the letter.
+      const named = (body: Body) => body.procedures.length > 0;
+      expect(await same(find(similar, ""), named)).toBe(0);
+      // A few of these have no usable rate, so they are not listed.
+      const most = direct.length / 2;
+      expect(await same(find(direct, "1234"), best(1))).toBeGreaterThanOrEqual(most);
+      expect(await same(find(direct, ""), named)).toBeGreaterThanOrEqual(most);
     },
     TIMEOUT,
   );

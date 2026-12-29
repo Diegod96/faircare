@@ -96,7 +96,11 @@ export function nativeReader(
   { queryTimeoutMs = QUERY_TIMEOUT_MS } = {},
 ): ReleaseReader {
   // The active release's verified procedures, never an answer. Its digest names its exact content.
-  let indexed: { digest: string; index: SearchIndex; blocks: Block[] } | undefined;
+  // `usable` holds its entries whose billing choices had the right shape. Their bytes are still
+  // verified on every request, so the shape cannot have changed.
+  let indexed:
+    | { digest: string; index: SearchIndex; blocks: Block[]; usable: Set<object> }
+    | undefined;
 
   return async (signal) => {
     const query = (sql: string, params?: unknown[]) =>
@@ -141,7 +145,7 @@ JOIN native_releases r ON r.digest = a.digest`,
     const search = async () => {
       if (indexed?.digest === digest) return indexed;
       const { blocks, rows } = await json("search.json");
-      indexed = { digest, index: buildSearchIndex(rows), blocks };
+      indexed = { digest, index: buildSearchIndex(rows), blocks, usable: new Set() };
       return indexed;
     };
     const read = <T>(work: () => Promise<T>) =>
@@ -157,7 +161,7 @@ JOIN native_releases r ON r.digest = a.digest`,
 
       catalog: (input, cms70) =>
         read(async () => {
-          const [{ index, blocks: listBlocks }, pickers] = await all([
+          const [{ index, blocks: listBlocks, usable }, pickers] = await all([
             search(),
             json("pickers.json"),
           ] as const);
@@ -183,9 +187,10 @@ JOIN native_releases r ON r.digest = a.digest`,
               const { code_type, billing_code, description, available_mrf_count } = entry;
               const choices = lists.get(entry.key);
               // A block holds other codes' choices too, so only those in the answer are checked.
-              if (!ChoicesSchema.safeParse(choices).success) {
+              if (!usable.has(entry) && !ChoicesSchema.safeParse(choices).success) {
                 throw new ReleaseUnavailableError("A procedure has no usable billing choices");
               }
+              usable.add(entry);
               return {
                 ...{ code_type, billing_code, description, available_mrf_count, match_score },
                 ...{ consumer_label, cms70_category, is_cms70: consumer_label !== null },
@@ -208,21 +213,23 @@ JOIN native_releases r ON r.digest = a.digest`,
           await blocks("eligibility", eligibility, (rows) =>
             countExclusions(excluded, rows, query),
           );
+          let counted = 0;
+          for (const n of excluded.values()) counted += n;
           const wanted = [query.payer_canonical, query.line_of_business] as const;
           const cohort = createCohort(query);
           await blocks(
             "prices",
+            // If every rate is excluded, no price can be eligible.
             priceBlocks.filter(
               ([, , , , ...[firstPayer, firstBusiness, lastPayer, lastBusiness]]) =>
+                counted !== rate_count &&
                 compareCodes([firstPayer, firstBusiness], wanted) <= 0 &&
                 compareCodes(wanted, [lastPayer, lastBusiness]) <= 0,
             ),
             cohort.add,
           );
           const found = cohort.rows(sources.campuses);
-          let counted = found.eligible;
-          for (const n of excluded.values()) counted += n;
-          if (counted !== rate_count) {
+          if (found.eligible + counted !== rate_count) {
             throw new ReleaseUnavailableError("Eligible and excluded rates do not reconcile");
           }
           return {

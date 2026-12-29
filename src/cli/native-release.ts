@@ -302,6 +302,7 @@ const INTACT_SQL = `(SELECT r.snapshot_id = $2
 /**
  * Publishes a loaded release, or rolls back to one: checks the stored rows, moves the pointer and
  * records the publication in one statement, if the pointer still names the publication `expected`.
+ * The previous release comes from the receipts, because this also repairs a damaged pointer.
  * Never reads the release's files, so `verifyNative` must come first, every time. After a
  * `ReleaseUnavailableError` the change may or may not be committed. Any other error means it is not.
  */
@@ -323,7 +324,11 @@ export async function activateNative(
   SELECT $1::text, $4::text WHERE ${INTACT_SQL}
   ON CONFLICT DO NOTHING`
       : `UPDATE native_active_release
-  SET digest = $1, previous_digest = digest, publication_id = $4
+  SET digest = $1, publication_id = $4, previous_digest = (
+    SELECT q.digest FROM native_publications p
+    JOIN native_publications q ON q.publication_id IN (p.publication_id, p.replaced)
+    WHERE p.publication_id = $5 AND q.digest <> $1
+    ORDER BY q.publication_id = p.publication_id DESC LIMIT 1)
   WHERE publication_id = $5 AND digest <> $1 AND ${INTACT_SQL}`;
   await ask(
     client,
