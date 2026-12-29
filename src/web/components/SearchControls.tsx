@@ -525,19 +525,18 @@ export function SearchControls(props: {
               />
               Only common services that hospitals must price in advance
             </label>
-            {filtered && (
-              <button
-                type="button"
-                className="link min-h-9 text-sm"
-                onClick={() => {
-                  props.onSearch("");
-                  props.onCms70Only(false);
-                  searchRef.current?.focus();
-                }}
-              >
-                Clear search
-              </button>
-            )}
+            {/* Holds its place while hidden, so typing doesn't move the page. */}
+            <button
+              type="button"
+              className={`link tap text-sm ${filtered ? "" : "invisible"}`}
+              onClick={() => {
+                props.onSearch("");
+                props.onCms70Only(false);
+                searchRef.current?.focus();
+              }}
+            >
+              Clear search
+            </button>
           </div>
           {props.ai?.enabled && (
             <p role="note" className="text-sm text-slate-600 dark:text-slate-300">
@@ -766,7 +765,7 @@ export function SearchControls(props: {
           </fieldset>
         </div>
       </div>
-      <details className="border-t border-slate-200 px-4 py-2 md:px-5 dark:border-slate-700">
+      <details className="border-t border-slate-200 px-4 py-2 dark:border-slate-700">
         <summary className="filter-toggle">
           Billing and quality filters
           <span className="ml-2 font-normal text-slate-600 dark:text-slate-300">

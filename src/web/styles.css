@@ -41,7 +41,7 @@
 }
 
 @utility input {
-  @apply w-full min-w-0 min-h-11 rounded-lg border border-slate-300 bg-white px-3 py-2 text-base md:text-sm text-slate-900 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100;
+  @apply w-full min-w-0 min-h-11 rounded-lg border border-slate-300 bg-white px-3 py-2 text-base md:text-sm text-slate-900 placeholder:text-slate-600 dark:placeholder:text-slate-400 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100;
 }
 
 @utility btn-primary {
@@ -70,10 +70,6 @@
 
   :focus-visible {
     @apply outline-2 outline-offset-2 outline-teal-700 dark:outline-teal-300;
-  }
-
-  ::placeholder {
-    @apply text-slate-600 opacity-100 dark:text-slate-300;
   }
 
   h2 {
