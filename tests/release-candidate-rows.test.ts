@@ -1,5 +1,5 @@
 /** Compares the candidate's rows with live DuckDB beyond the recorded corpus. */
-import { copyFileSync, readFileSync, rmSync } from "node:fs";
+import { copyFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import type { DuckDBInstance } from "@duckdb/node-api";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
@@ -10,11 +10,19 @@ import { type CodeRow, sha256Hex } from "../src/server/release-format.js";
 import { duckDbRelease, type Release, type ReleaseReader } from "../src/server/release-reader.js";
 import { COMPARABILITY_POLICY_V1 as POLICY } from "../src/shared/policy.js";
 import type { CompareQuery } from "../src/shared/schemas.js";
-import { CPT_00200, CPT_00300, J0001, SNAPSHOT_DIR } from "./parity/fixture.js";
-import { DIGEST, derive, memoryCatalog, releaseRoot } from "./release-candidate-fixture.js";
+import { answerCase, CPT_00200, CPT_00300, J0001, SNAPSHOT_DIR } from "./parity/fixture.js";
+import {
+  DIGEST,
+  derive,
+  memoryCatalog,
+  recorded,
+  releaseRoot,
+} from "./release-candidate-fixture.js";
 
 const { scratch, root } = releaseRoot();
 const catalog = memoryCatalog();
+const INTACT = loadManifest(SNAPSHOT_DIR);
+let active = DIGEST;
 let db: DuckDBInstance;
 let reference: Release;
 let reader: ReleaseReader;
@@ -24,7 +32,7 @@ beforeAll(async () => {
   // Hundreds of tiny queries: more threads only add overhead.
   vi.stubEnv("FAIRCARE_DUCKDB_THREADS", "1");
   db = await createDb();
-  reference = duckDbRelease(db, loadManifest(SNAPSHOT_DIR));
+  reference = duckDbRelease(db, INTACT);
   await loadRelease(catalog, root, DIGEST);
   await activateRelease(catalog, DIGEST, null);
   reader = candidateReader(catalog, root);
@@ -79,51 +87,96 @@ it("matches every code's comparison and provenance", async () => {
   });
 }, 60_000);
 
-it("fills columns that older copies lack, apart from another generation read with it", async () => {
-  const snapshot = loadManifest(SNAPSHOT_DIR);
-  const lacks = {
-    mrf_sources: "last_updated_on",
-    mrf_to_ccn: "campus_name",
-    hospitals: "health_system",
-    quality_measures: "footnote",
-    financial_aid_policies: "doc_type",
-  } as const;
-  const tables = Object.keys(lacks) as (keyof typeof lacks)[];
-  const older = (table: string) => join(scratch, `${table}.parquet`);
+/** Replaces copies with `SELECT <columns>` of themselves, and opens the result with both readers. */
+async function withCopies(columns: Partial<Record<keyof typeof INTACT.files, string>>) {
+  const dir = mkdtempSync(join(scratch, "copies-"));
+  const tables = Object.keys(columns) as "hospitals"[];
+  const files = Object.fromEntries(tables.map((t) => [t, join(dir, `${t}.parquet`)]));
   await withConnection(db, async (conn) => {
-    for (const table of tables) {
-      await conn.run(`COPY (SELECT * EXCLUDE (${lacks[table]}) FROM read_parquet(${sqlString(snapshot.files[table])}))
-        TO ${sqlString(older(table))} (FORMAT parquet)`);
+    for (const t of tables) {
+      await conn.run(`COPY (SELECT ${columns[t]} FROM read_parquet(${sqlString(INTACT.files[t])}))
+        TO ${sqlString(files[t] ?? "")} (FORMAT parquet)`);
     }
   });
-  // DuckDB's reader looks for it beside the policies.
-  copyFileSync(
-    join(root, DIGEST, "financial-aid-lookups.json"),
-    join(scratch, "financial-aid-lookups.json"),
-  );
-  const digest = derive(root, (manifest, dir) => {
-    for (const table of tables) {
-      const data = readFileSync(older(table));
-      copyFileSync(older(table), join(dir, `${table}.parquet`));
-      manifest.copies[`${table}.parquet`] = { bytes: data.length, sha256: sha256Hex(data) };
+  // DuckDB's reader looks for the lookups beside the policies.
+  const lookups = "financial-aid-lookups.json";
+  copyFileSync(join(root, DIGEST, lookups), join(dir, lookups));
+  const digest = derive(root, (manifest, release) => {
+    for (const t of tables) {
+      const data = readFileSync(files[t] ?? "");
+      copyFileSync(files[t] ?? "", join(release, `${t}.parquet`));
+      manifest.copies[`${t}.parquet`] = { bytes: data.length, sha256: sha256Hex(data) };
     }
   });
   await loadRelease(catalog, root, digest);
-  await activateRelease(catalog, digest, DIGEST);
-  const actual = await reader();
-  const files = { ...snapshot.files, ...Object.fromEntries(tables.map((t) => [t, older(t)])) };
-  const expected = duckDbRelease(db, { ...snapshot, files });
-  const { snapshot_id } = snapshot;
-  const read = async (release: Release) => ({
-    dates: await release.sourceDates(),
-    comparison: await release.comparison(CPT_00200),
-    provenance: await release.provenance({ snapshot_id }),
-    measures: (await release.catalog({ cms70_only: false, limit: 20 })).measures,
+  await activateRelease(catalog, digest, active);
+  active = digest;
+  const expected = duckDbRelease(db, { ...INTACT, files: { ...INTACT.files, ...files } });
+  return { actual: await reader(), expected };
+}
+
+/** What each reader hands to the shared rendering, before it drops anything. */
+const everyRow = async (release: Release) => ({
+  dates: await release.sourceDates(),
+  comparison: await release.comparison(CPT_00200),
+  provenance: await release.provenance({ snapshot_id: INTACT.snapshot_id }),
+  measures: (await release.catalog({ cms70_only: false, limit: 20 })).measures,
+});
+
+it("fills columns that older copies lack, apart from another generation read with it", async () => {
+  const { actual, expected } = await withCopies({
+    mrf_sources: "* EXCLUDE (last_updated_on)",
+    mrf_to_ccn: "* EXCLUDE (campus_name)",
+    hospitals: "* EXCLUDE (health_system)",
+    quality_measures: "* EXCLUDE (footnote)",
+    financial_aid_policies: "* EXCLUDE (doc_type)",
   });
   const [found, foundOther, wanted, wantedOther] = await Promise.all(
-    [actual, candidate, expected, reference].map(read),
+    [actual, candidate, expected, reference].map(everyRow),
   );
   expect(found).toEqual(wanted);
   expect(foundOther).toEqual(wantedOther);
   expect(foundOther).not.toEqual(found);
+});
+
+// A cast here is not harmless: it can match a reviewed policy or drop a hospital's rating.
+it.each([
+  [
+    "a policy's CCN is a number",
+    { financial_aid_policies: "* REPLACE (ccn::INTEGER AS ccn)" },
+    "provenance: whole snapshot",
+  ],
+  [
+    "a facility is a number and its CCN has leading zeros",
+    {
+      quality_measures:
+        "* REPLACE (if(facility_id = '990001', 1234, facility_id::INTEGER) AS facility_id)",
+      mrf_to_ccn: "* REPLACE (if(ccn = '990001', '001234', ccn) AS ccn)",
+    },
+    "compare: worked example",
+  ],
+  [
+    "a numeric CCN comes with a missing column, in another order",
+    {
+      financial_aid_policies:
+        "page_number::BIGINT AS page_number, ccn::INTEGER AS ccn, * EXCLUDE (ccn, page_number, ocr_fpl_free_care_max_pct)",
+    },
+    "provenance: whole snapshot",
+  ],
+  [
+    "a column's name has other letter case",
+    { financial_aid_policies: "* RENAME (ccn AS CCN)" },
+    "provenance: whole snapshot",
+  ],
+])("answers like DuckDB's reader when %s", async (_, columns, changed) => {
+  const { actual, expected } = await withCopies(columns);
+  expect(await everyRow(actual)).toEqual(await everyRow(expected));
+  for (const name of ["catalog: blank", "compare: worked example", "provenance: whole snapshot"]) {
+    const answer = (release: Release) =>
+      answerCase({ reader: async () => release }, recorded(name).request);
+    const wanted = await answer(expected);
+    expect(await answer(actual), name).toEqual(wanted);
+    // Otherwise this would pass without the changed column mattering.
+    if (name === changed) expect(wanted.body, name).not.toEqual(recorded(name).response.body);
+  }
 });

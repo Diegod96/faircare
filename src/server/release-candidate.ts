@@ -276,12 +276,21 @@ function countExclusions(eligibility: BlockRecord<"eligibility">[], query: Compa
     .map(([reason, count]) => ({ reason, count: BigInt(count) }));
 }
 
-/** Decodes a verified copy once. An older file lacks later columns, which become typed NULLs. */
-function copyTableSql(path: string) {
+/** Decodes a verified copy once, typed as the file has it. As in the snapshot views, only a column it lacks becomes a typed NULL. */
+async function loadCopy(conn: DuckDBConnection, path: string) {
   const table = basename(path, ".parquet") as keyof typeof PARQUET_TABLE_COLUMNS;
-  const nulls = Object.entries(PARQUET_TABLE_COLUMNS[table]).map(([c, t]) => `NULL::${t} AS ${c}`);
-  return `CREATE TEMP TABLE ${table} AS SELECT * FROM read_parquet(${sqlString(path)})
-    UNION ALL BY NAME SELECT ${nulls.join(", ")} WHERE false`;
+  const source = `read_parquet(${sqlString(path)})`;
+  // Preparing reads the file's column names without decoding its rows.
+  const prepared = await conn.prepare(`SELECT * FROM ${source}`);
+  const present = new Set(
+    Array.from({ length: prepared.columnCount }, (_, i) => prepared.columnName(i)),
+  );
+  prepared.destroySync();
+  const missing = Object.entries(PARQUET_TABLE_COLUMNS[table]).filter(
+    ([column]) => !present.has(column),
+  );
+  const nulls = missing.map(([column, type]) => `, NULL::${type} AS ${column}`).join("");
+  await conn.run(`CREATE TEMP TABLE ${table} AS SELECT *${nulls} FROM ${source}`);
 }
 
 /** Creates a temporary table named after the block kind. */
@@ -408,7 +417,7 @@ function openRelease(
           (c) => c.endsWith(".parquet") && c !== "catalog-lists.parquet",
         );
         return await withConnection(await engine(), async (conn) => {
-          await conn.run(tables.map((copy) => copyTableSql(path(copy))).join(";"));
+          for (const copy of tables) await loadCopy(conn, path(copy));
           const financial_aid_policies = path("financial_aid_policies.parquet");
           return fn(conn, { files: { financial_aid_policies } }, path);
         });
