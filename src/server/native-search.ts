@@ -11,12 +11,21 @@ const FUZZY_MIN = 0.72;
 /** Text as a database receives it: UTF-8, in which a lone surrogate becomes U+FFFD. */
 export const wellFormed = (text: string) => Buffer.from(text).toString();
 
-/** DuckDB's `lower`: one code point at a time, so no context rules and no expansion. */
+/** Capitals in Node 22's Unicode 16 that DuckDB 2.0.1 does not know, so its `lower` keeps them. */
+const UNKNOWN_CAPITALS = /[\u1c89\ua7cb\ua7cc\ua7da\ua7dc\u{10d50}-\u{10d65}]/u;
+
+/**
+ * DuckDB 2.0.1's `lower`: one code point at a time, so no context rules and no expansion.
+ * tests/native-reference.test.ts compares every character, so a Node with newer letters fails it.
+ */
 export function lower(text: string) {
   // biome-ignore lint/suspicious/noControlCharactersInRegex: exactly the ASCII range.
   if (/^[\x00-\x7f]*$/.test(text)) return text.toLowerCase();
   let result = "";
-  for (const char of text) result += char === "\u0130" ? "i" : char.toLowerCase();
+  for (const char of text) {
+    if (char === "\u0130") result += "i";
+    else result += UNKNOWN_CAPITALS.test(char) ? char : char.toLowerCase();
+  }
   return result;
 }
 

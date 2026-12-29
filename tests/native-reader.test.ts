@@ -51,7 +51,7 @@ import {
   type ParityCase,
   SNAPSHOT_DIR,
 } from "./parity/fixture.js";
-import { REFERENCE_CASES } from "./parity/reference.js";
+import { REFERENCE_CASES, RELAXATION_CASES } from "./parity/reference.js";
 import { CORPUS, captureOutput, recorded, UNAVAILABLE } from "./release-candidate-fixture.js";
 import { PG_CONTAINER } from "./release-candidate-pg.js";
 
@@ -286,17 +286,17 @@ describe.each([
         }
       });
 
-      // Statement by statement through docker exec, all of these would take minutes.
-      const references = REFERENCE_CASES.filter((_, i) => !PG_CONTAINER || skip || i % 7 === 0);
       it(
-        "answers every hand-worked case",
+        "answers every hand-worked case, with every relaxation",
         async () => {
-          for (const { expected, ...request } of references) {
+          expect([REFERENCE_CASES.length, new Set(RELAXATION_CASES).size]).toEqual([283, 128]);
+          for (const { expected, ...request } of REFERENCE_CASES) {
             const { status, body } = await answerCase({ reader }, request);
             expect({ status, body }, request.name).toEqual(expected);
           }
         },
-        TIMEOUT,
+        // On Postgres each statement is a docker exec of its own.
+        5 * TIMEOUT,
       );
     });
 

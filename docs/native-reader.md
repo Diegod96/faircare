@@ -1,8 +1,12 @@
 # Native reader
 
-A second local experiment, next to [release format v1](release-parity.md): a release reader with no DuckDB on its request path. Postgres holds a small indexed catalog, immutable files hold the rows, and TypeScript does the rest. DuckDB stays authoritative. It packs releases offline and is the reference that the tests compare with.
+A release reader with no DuckDB on its request path, in a format of its own next to [release format v1](release-parity.md).
 
-Nothing selects this reader. No setting, route or command does; it can only be passed to `createReaderApp` in code. If a read fails, the answer is a 503 and never another reader's answer. All data here is fictional, and nothing here has run on a hosted database or object store.
+**The design selected for Philadelphia.** Neon PostgreSQL holds a small index of each release and which one is active. Private Cloudflare R2 Standard holds the release's immutable files. TypeScript finds, checks and computes every answer, behind the same React/Vite app and Hono routes on protected Vercel. DuckDB has three offline jobs: building releases, being the reference that the tests compare with, and recovery. It answers no request in this design.
+
+**Where it stands.** This is the local version of that design: PostgreSQL 16 in a disposable container stands in for Neon and a local folder for R2. It has run on fictional data only, and on no hosted service.
+
+**Ordinary startup is unchanged.** The server still starts with the DuckDB reader. No setting, route or command of the app selects this one; code has to pass it to `createReaderApp`. Only the test suites have a [switch](#tests), which the app never reads. If a read fails, the answer is a 503 and never another reader's answer.
 
 | Module | Role | Loads DuckDB |
 |---|---|---|
@@ -41,10 +45,9 @@ The [reader contract](release-parity.md#reader-contract) applies in full: one ge
 | Exclusions | Counted over every payer, including rates without one. The first failing rule wins. Counts must add up to the code's rates or the answer is a 503. |
 | Cohort quartiles, fuzzy scores | Same floating-point steps as DuckDB, down to the last bit. DuckDB's builds fuse a multiplication and an addition in both formulas, so `fusedMultiplyAdd` does too. Checked against DuckDB 2.0.1 on arm64 and x64. |
 | Billing choices, pickers, provenance, dates | Copied from the reference's own queries when packing |
+| Lowercase in search | Stored text follows DuckDB 2.0.1, one character at a time. 27 capitals are too new for it, so it keeps them, and so does `lower`. The query itself is first lowercased by Node, as in `catalog.ts`. |
 
-A new DuckDB version can change these formulas. `tests/native-reference.test.ts` fails if it does.
-
-**Known difference.** Node lowercases 27 letters that DuckDB 2.0.1 doesn't know as capitals yet: U+1C89, U+A7CB, U+A7CC, U+A7DA, U+A7DC and U+10D50 to U+10D65. Only a search for text with one of them could differ. A test lists them, so a change in Node or DuckDB shows up.
+These rules are pinned to DuckDB 2.0.1. `tests/native-reference.test.ts` fails on another DuckDB version, and on a Node version that lowercases any character differently. Run it on the Node version that will serve.
 
 ## Format `faircare-native-1`
 
@@ -82,11 +85,11 @@ pnpm vitest run tests/native
 FAIRCARE_PARITY_PG=<container> pnpm vitest run tests/native --maxWorkers=1
 ```
 
-Start the container as described in [Release parity](release-parity.md#candidate-reader). With it, every seventh hand-worked case runs on Postgres and the rest on the stand-in only.
+Start the container as described in [Release parity](release-parity.md#candidate-reader). Without it, the Postgres tests are skipped. With it, all 283 hand-worked cases run on both Postgres and the stand-in, including strict and all 127 relaxations.
 
 The process test first traces everything that `routes.ts`, the reader and the publisher can load, packages and lazy imports included, and finds no DuckDB. The same trace finds it from `app.ts`. The test then blocks every DuckDB module and lists the libraries that the process really loaded. Its positive controls show that the block stops each kind of import, that the list names DuckDB when the block is off and DuckDB is loaded, and that the server alone loads none.
 
-`FAIRCARE_PARITY_READER=native`, together with `FAIRCARE_PARITY_PG`, runs the [browser suite](browser-tests.md) on this reader. Only tests read it.
+`FAIRCARE_PARITY_READER=native`, together with `FAIRCARE_PARITY_PG`, runs the [browser suite](browser-tests.md) on this reader. It is off by default, and only test code reads it.
 
 ```sh
 FAIRCARE_PARITY_READER=native FAIRCARE_PARITY_PG=<container> FAIRCARE_BROWSER_PORT=<free port> \
@@ -115,8 +118,8 @@ Pack beforehand in another process: `pnpm tsx src/cli/native-packer.ts <data dir
 
 ## Not shown yet
 
-- **Real size.** The largest snapshot tried had 410,000 generated rates and 20,001 codes. The packer keeps every code's entry in memory.
-- **Hosted services.** There is no Postgres driver or object store client. Files are read from a local directory by byte range, which an object store can also do. Statements were run through `psql`.
+- **Real size.** The largest snapshot tried is generated: 426,076 rates and 150,942 codes. It packs, loads and answered 13 requests like DuckDB. Its speed and memory have not been compared yet. The packer keeps every code's entry in memory.
+- **Hosted services.** Neon, R2 and Vercel are untested. There is no Postgres driver or object store client. Files are read from a local directory by byte range, which an object store can also do. Statements were run through `psql`.
 - **Compression.** Blocks are plain text, as in v1.
 - **Search on the main thread.** Scoring blocks other requests for some milliseconds per query word, more with more distinct words.
 - **Memory.** The search index stays in memory for each reader. Postgres's answer is checked after it arrives, so its size isn't bounded here.

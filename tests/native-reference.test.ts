@@ -12,7 +12,7 @@ import { rows } from "../src/server/compare.js";
 import { createDb, withConnection } from "../src/server/db.js";
 import { loadManifest } from "../src/server/manifest.js";
 import { nativeReader, quantile } from "../src/server/native-reader.js";
-import { jaroWinkler, lower } from "../src/server/native-search.js";
+import { jaroWinkler, lower, wellFormed } from "../src/server/native-search.js";
 import { POLICY_LOOKUPS_FILENAME } from "../src/server/policy-lookups.js";
 import { duckDbReader, type ReleaseReader } from "../src/server/release-reader.js";
 import {
@@ -35,6 +35,11 @@ import {
 
 const TIMEOUT = 120_000;
 const SEEDS = [1, 2, 3];
+/** Letters that Node lowercases and DuckDB 2.0.1 leaves alone. */
+const NEW_CAPITALS = [
+  ...["\u1c89", "\ua7cb", "\ua7cc", "\ua7da", "\ua7dc"],
+  ...Array.from({ length: 22 }, (_, n) => String.fromCodePoint(0x10d50 + n)),
+];
 const REQUESTS = { comparisons: 250, searches: 200, provenance: 120, briefs: 30 };
 
 /** Mulberry32. */
@@ -108,24 +113,40 @@ describe("formulas", () => {
     }
   });
 
-  it("lowercases every character alike, but for letters newer than DuckDB's Unicode tables", async () => {
+  // Fails on a Node or DuckDB that knows other capitals. Then update UNKNOWN_CAPITALS.
+  it("lowercases every character like DuckDB 2.0.1", async () => {
+    const [reference] = await ask<{ v: string }>("SELECT version() AS v", {});
+    expect(reference?.v).toBe("v2.0.1");
     const points = Array.from({ length: 0x110000 }, (_, n) => n).filter(
       (n) => n > 0 && (n < 0xd800 || n > 0xdfff),
     );
-    // As numbers, because the driver drops a leading byte order mark from text.
-    const [found] = await ask<{ l: (number | null)[] }>(
+    // As hex, because the driver drops a leading byte order mark from text.
+    const [found] = await ask<{ l: (string | null)[] }>(
       `SELECT list_transform(range(1, 1114112), lambda n: CASE WHEN n < 55296 OR n > 57343
-        THEN unicode(lower(chr(n::INTEGER))) END) AS l`,
+        THEN hex(lower(chr(n::INTEGER))) END) AS l`,
       {},
     );
-    const theirs = (found?.l ?? []).filter((n) => n !== null);
-    const newer = differences(points, theirs, (n) =>
-      lower(String.fromCodePoint(n)).codePointAt(0),
-    ).map((n) => n.toString(16));
-    // A newer Node may know more. Each is a letter that DuckDB leaves in upper case.
-    const known = ["1c89", "a7cb", "a7cc", "a7da", "a7dc"];
-    for (let n = 0x10d50; n <= 0x10d65; n++) known.push(n.toString(16));
-    expect(newer).toEqual(known);
+    const theirs = (found?.l ?? []).filter((hex) => hex !== null);
+    const own = (n: number) =>
+      Buffer.from(lower(String.fromCodePoint(n)))
+        .toString("hex")
+        .toUpperCase();
+    expect(differences(points, theirs, own).map((n) => n.toString(16))).toEqual([]);
+    // The rule is needed: Node alone lowercases each of these.
+    for (const letter of NEW_CAPITALS) {
+      expect([lower(letter), letter.toLowerCase() === letter]).toEqual([letter, false]);
+    }
+  });
+
+  it.each([
+    ["Turkish", "\u0130STANBUL I\u0131", "istanbul i\u0131"],
+    ["Greek, without the final sigma", "\u03a3\u0391\u03a3", "\u03c3\u03b1\u03c3"],
+    ["a lone surrogate", "A\ud800B", "a\ufffdb"],
+    ["ASCII", "MRI [Knee] @Z_19", "mri [knee] @z_19"],
+    ["a capital that is too new", "A\ua7cbB", "a\ua7cbb"],
+  ])("lowercases %s", async (_, text, expected) => {
+    const [found] = await ask<{ l: string }>("SELECT lower($text) AS l", { text });
+    expect([found?.l, lower(wellFormed(text))]).toEqual([expected, expected]);
   });
 });
 
@@ -200,6 +221,10 @@ function generate(seed: number) {
   }
   // Enough procedures for the reference to switch to its index of words, on one seed.
   if (seed === 1) for (let n = 0; n < 1_300; n++) add(`P${n}`, [`CPT:${20_000 + n}`], 1);
+  for (const [n, letter] of NEW_CAPITALS.entries()) {
+    add(`U${n}`, [`LOCAL:${letter}1234`], 1);
+    (items.at(-1) as unknown[])[2] = `wing ${letter}`;
+  }
   const mappings = files.flatMap((file) =>
     ccns
       .filter(() => r.next() < 0.3)
@@ -363,6 +388,29 @@ describe.each(SEEDS)("generated snapshot %i", (seed) => {
         (body: { procedures: unknown[] }) => body.procedures.length > 0,
       );
       expect(hits).toBeGreaterThan(REQUESTS.searches / 3);
+    },
+    TIMEOUT,
+  );
+
+  // The query is lowercased by Node and the stored text by DuckDB, so these never match directly.
+  it(
+    "searches alike for capitals that DuckDB does not know",
+    async () => {
+      type Body = { procedures: { match_score: number }[] };
+      const find = (suffix: string) =>
+        NEW_CAPITALS.map((letter) => ({
+          name: "new capital",
+          path: `/api/catalog?limit=100&q=${encodeURIComponent(letter + suffix)}`,
+        }));
+      const similar = await same(
+        find("1234"),
+        ({ procedures }: Body) =>
+          // The best has four of five letters alike. A direct match would score 1.
+          procedures[0]?.match_score === 0.6933333333333334,
+      );
+      expect(similar).toBe(NEW_CAPITALS.length);
+      const none = await same(find(""), ({ procedures }: Body) => procedures.length === 0);
+      expect(none).toBe(NEW_CAPITALS.length);
     },
     TIMEOUT,
   );
