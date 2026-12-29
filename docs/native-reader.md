@@ -140,9 +140,18 @@ await app.request("/api/health");
 
 Pack beforehand in another process: `pnpm tsx src/cli/native-packer.ts <data directory> <release root>` prints the digest. The snapshot needs a `financial-aid-lookups.json`, which can be `{}`. For the next release pass the active publication ID instead of `null`. For a rollback also pass a new ID as the fifth argument.
 
+## Philadelphia, measured
+
+Commit `62c337d` on the December 2026 snapshot (24,340,345 rates, 26 hospitals, 209,276 codes), locally on a Mac with Postgres 18.7 and the `pg` driver over TCP:
+
+- **Same answers.** All 2,646 requests had the same status, headers and body from both readers: every one of the 546 cohorts that pass the policy, strict and with one field relaxed; RC 250 for all 114 pairs of payer and line of business, strict and fully relaxed; 300 other pairs of code and payer; catalog, sources, briefs and errors. Every code's counts, and each file's count, sum, lowest and highest price for it, were also compared in SQL.
+- **Size.** 731 MB of files and 46 MB of Postgres, so three copies take 2.2 GB and about 0.14 GB.
+- **Memory.** At most 1.02 GB with four requests at once, RC 250 fully relaxed.
+- **Speed.** Faster than DuckDB for one request at a time, except health and RC 250 fully relaxed (743 against 609 ms). Four at once are slower for health, the catalog, search and RC 250 fully relaxed (2.9 against 1.8 s).
+- **Rollback.** 127 seconds, of which 0.7 to move the pointer and the rest to verify the files first.
+
 ## Not shown yet
 
-- **Real size.** The largest snapshot tried is generated: 426,076 rates and 150,942 codes. It packs, loads and answered 13 requests like DuckDB. Commit `452b9b7` was compared with the DuckDB reader on it, four requests at once: the highest memory was 1.13 GB against 1.80 GB, and five of the six heaviest requests were slower, strict comparisons five to six times. Later changes have not been compared yet. The packer keeps every code's entry in memory.
 - **Hosted services.** Neon, R2 and Vercel are untested. There is no Postgres driver or object store client. Files are read from a local directory by byte range, which an object store can also do. Statements were run through `psql`.
 - **Work on the main thread.** Search takes turns, but parsing a block or `search.json`, and writing a large answer, each hold the thread until they are done.
 - **Memory.** The search index stays in memory for each reader.
