@@ -43,8 +43,8 @@ export function labelledApp(options: Parameters<typeof createApp>[0]) {
   const { db: _, snapshot: __, reader: ___, ...rest } = options;
   const reader = options.reader ?? duckDbReader(options.db, options.snapshot);
   const requests = new AsyncLocalStorage<{ servedBy?: string }>();
-  const labelled: ReleaseReader = async () => {
-    const release = await reader();
+  const labelled: ReleaseReader = async (signal) => {
+    const release = await reader(signal);
     const request = requests.getStore();
     if (request) request.servedBy = release.digest ?? "duckdb";
     return release;

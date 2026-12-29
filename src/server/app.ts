@@ -173,7 +173,7 @@ export function createApp(
     fn: (release: Release) => unknown,
   ) {
     try {
-      const release = await resolveRelease();
+      const release = await resolveRelease(c.req.raw.signal);
       requireSnapshot(release.snapshot, snapshotId);
       return c.json(await fn(release));
     } catch (err) {

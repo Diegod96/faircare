@@ -69,14 +69,32 @@ async function guard<T>(work: () => Promise<T>): Promise<T> {
   }
 }
 
+/**
+ * Called before each step of a read, so that no more work starts once the caller has gone. A step
+ * already running finishes and is cleaned up. The signal's reason can be anything, so it is dropped.
+ */
+function checkAbort(signal: AbortSignal | undefined) {
+  if (signal?.aborted) throw new ReleaseUnavailableError("The request was cancelled");
+}
+
+/** The same connection, except that it starts no statement once the caller has gone. */
+const stoppable = (conn: DuckDBConnection, signal: AbortSignal | undefined) =>
+  new Proxy(conn, {
+    get(target, name) {
+      checkAbort(signal);
+      const member = Reflect.get(target, name);
+      return typeof member === "function" ? member.bind(target) : member;
+    },
+  });
+
 /** Format v1 manifests have fixed keys and take about 3 KB. Checked before anything is allocated. */
 const MAX_MANIFEST_BYTES = 64 * 1024;
 
-type Location = { root: string; digest: string };
+type Location = { root: string; digest: string; signal?: AbortSignal };
 
 /** Opens a regular file that is really inside the release, and gives `use` its exact reads. */
 async function readFrom<T>(
-  { root, digest }: Location,
+  { root, digest, signal }: Location,
   name: string,
   acceptsSize: (size: number) => boolean,
   use: (read: (offset: number, bytes: number) => Promise<Buffer>, size: number) => Promise<T>,
@@ -84,6 +102,7 @@ async function readFrom<T>(
   const path = join(await realpath(root), digest, name);
   // Never follow a link in the last component or block on a pipe.
   const flags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+  checkAbort(signal);
   const file = await open(path, flags);
   try {
     const stat = await file.stat();
@@ -97,8 +116,10 @@ async function readFrom<T>(
       throw new ReleaseUnavailableError("A release file is outside its release");
     }
     return await use(async (offset, bytes) => {
+      checkAbort(signal);
       const data = Buffer.alloc(bytes);
       const { bytesRead } = await file.read(data, 0, bytes, offset);
+      checkAbort(signal);
       if (bytesRead !== bytes) throw new ReleaseUnavailableError("A release file is truncated");
       return data;
     }, stat.size);
@@ -193,7 +214,13 @@ SELECT r.digest, c.* FROM new_release r, json_to_recordset($5::json) AS c(code_t
  * One release's manifest and complete, verified catalog, read in one statement so they share one
  * Postgres snapshot. `which` is the SQL for the digest.
  */
-async function readCatalog(client: CatalogClient, which: string, params?: unknown[]) {
+async function readCatalog(
+  client: CatalogClient,
+  which: string,
+  params?: unknown[],
+  signal?: AbortSignal,
+) {
+  checkAbort(signal);
   const [stored] = await ask(
     client,
     `SELECT r.digest, r.snapshot_id, r.manifest,
@@ -202,6 +229,7 @@ async function readCatalog(client: CatalogClient, which: string, params?: unknow
 FROM releases r WHERE r.digest = ${which}`,
     params,
   );
+  checkAbort(signal);
   if (!stored) throw new ReleaseUnavailableError("The catalog has no such release");
   const digest = String(stored.digest);
   const text = String(stored.manifest);
@@ -397,12 +425,14 @@ export function candidateReader(client: CatalogClient, root: string): ReleaseRea
   // to a connection, and each read has its own.
   let engine: Promise<DuckDBInstance> | undefined;
 
-  return async () => {
+  return async (signal) => {
     const { digest, manifest, blocks, codes } = await readCatalog(
       client,
       "(SELECT digest FROM active_release)",
+      undefined,
+      signal,
     );
-    return openRelease({ root, digest }, manifest, blocks, codes, () => {
+    return openRelease({ root, digest, signal }, manifest, blocks, codes, () => {
       engine ??= createDb().catch((error) => {
         engine = undefined;
         throw error;
@@ -421,6 +451,7 @@ function openRelease(
   codes: Catalog["codes"],
   engine: () => Promise<DuckDBInstance>,
 ): Release {
+  const { signal } = location;
   const byId = new Map(blocks.map((b) => [b.block_id, b]));
   const allOf = (kind: BlockKind) => blocks.filter((b) => b.kind === kind).map((b) => b.block_id);
 
@@ -462,18 +493,23 @@ function openRelease(
     fn: (conn: DuckDBConnection, files: PolicyFiles, path: (copy: Copy) => string) => Promise<T>,
   ) =>
     guard(async () => {
+      checkAbort(signal);
       const temporary = await mkdtemp(join(safeTmpdir(), "faircare-release-"));
       const path = (copy: Copy) => join(temporary, copy);
       try {
         await all(
-          copies.map(async (copy) =>
-            writeFile(path(copy), await readVerified(location, copy, manifest.copies[copy])),
-          ),
+          copies.map(async (copy) => {
+            const data = await readVerified(location, copy, manifest.copies[copy]);
+            checkAbort(signal);
+            await writeFile(path(copy), data);
+          }),
         );
+        checkAbort(signal);
         const tables = copies.filter(
           (c) => c.endsWith(".parquet") && c !== "catalog-lists.parquet",
         );
-        return await withConnection(await engine(), async (conn) => {
+        return await withConnection(await engine(), async (connection) => {
+          const conn = stoppable(connection, signal);
           for (const copy of tables) await loadCopy(conn, path(copy));
           const financial_aid_policies = path("financial_aid_policies.parquet");
           return fn(conn, { files: { financial_aid_policies } }, path);
@@ -481,6 +517,9 @@ function openRelease(
       } finally {
         await rm(temporary, { recursive: true, force: true });
       }
+    }).then((result) => {
+      checkAbort(signal);
+      return result;
     });
 
   return {

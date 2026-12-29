@@ -18,9 +18,10 @@ Add new requests in a lane's own test file and compare the readers live. Don't e
 
 ## Reader contract
 
-`src/server/release-reader.ts` defines `ReleaseReader = () => Promise<Release>`.
+`src/server/release-reader.ts` defines `ReleaseReader = (signal?: AbortSignal) => Promise<Release>`.
 
 - **One generation per request.** Each valid request resolves one `Release` and makes every read through it. A 400 or 429 never resolves one.
+- **Cancellation.** `createApp` passes each request's own `signal`. A reader may ignore it, as DuckDB's does. See [Cancellation](#cancellation).
 - **Rows only.** A reader returns `CatalogRows`, `ComparisonRows`, `ProvenanceRows` and source dates. `renderCatalog`, `renderComparison` and `renderProvenance` add the identity, policy review, ranking guards and response shape for every reader. Rows that name a different snapshot are a 503.
 - **Order.** Rows arrive in the order documented on each type. All text sorts by UTF-8 bytes: DuckDB's default, `compareText` in TypeScript, `COLLATE "C"` in Postgres. Never `localeCompare` or a bare `sort()`.
 - **Source dates.** `sourceDates` lists every file. `null` means the file reported no date. A compared file missing from the map is a 503.
@@ -32,13 +33,22 @@ Add new requests in a lane's own test file and compare the readers live. Don't e
 |---|---|
 | 400 | The request fails its schema. |
 | 409 | The request pins another snapshot. Checked before any read or policy check. |
-| 503 `Price data is unavailable.` | The reader throws `ReleaseUnavailableError`: missing, stale, damaged or unreachable data. Never a partial or older answer. |
+| 503 `Price data is unavailable.` | The reader throws `ReleaseUnavailableError`: missing, stale, damaged or unreachable data, or a cancelled request. Never a partial or older answer. |
 | 503 `Financial assistance policy configuration is unavailable.` | Review configuration is missing or changed during the request. |
 | 500 | Anything else, which is a bug. A reader wraps its own dependency failures and nothing else, so a bug never looks like an outage. |
 
 Compare, provenance and brief send `Cache-Control: no-store`, and `X-FairCare-Policy-Revision` on success only. Review configuration never comes from a release. The brief takes its prices and source dates from one `Release`. Interpretation makes all its catalog lookups on one `Release`.
 
 An expected 503 logs nothing, and its body is only the text above. `ReleaseUnavailableError` carries a fixed message, never a path, SQL, value or `cause`. An unexpected error answers `Internal Server Error` and logs only the route and a built-in error type.
+
+### Cancellation
+
+Once a request's `signal` aborts, for any reason including a timeout, the candidate starts no further step for it. The request ends as the usual 503 `Price data is unavailable.` with nothing logged and the signal's reason dropped. Without a signal nothing changes.
+
+- **Checked** before and after the catalog query, before each temporary folder, file open, file read, private copy and DuckDB call, after each file read, and before a read's rows are returned. A brief whose client has gone doesn't start its second read.
+- **A step already running finishes.** That is one catalog query, one file operation or one DuckDB call, which can hold several statements. Then open files, the connection and the private folder are cleaned up as after any failure. The shared engine keeps running and other requests are not affected.
+- **Other errors keep their meaning.** An invalid request is still a 400. If the running step hits a bug, the answer is still a 500.
+- **Not covered.** Nothing here sets a deadline. `CatalogClient.query` takes no signal, so a query that never returns holds its request, and stopping one needs a driver that can cancel. Model calls keep their own timeout and ignore the signal. Loading and publishing take no signal. Whether a hosted runtime aborts the signal when a client leaves is untested.
 
 **DuckDB failures.** `duckDbRelease` turns a missing, truncated or undecodable file into a 503. DuckDB reports these only as text, so the match is on its message prefixes, recorded from damaged copies of the fixture. SQL mistakes, a closed database and running out of memory stay 500. Damage that still decodes can go unnoticed, because no file is rehashed per request and startup checks vary:
 

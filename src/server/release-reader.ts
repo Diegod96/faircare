@@ -38,8 +38,11 @@ export type Release = {
   sourceDates(): Promise<ReadonlyMap<string, string | null>>;
 };
 
-/** Resolves the active generation. Called once per valid request. */
-export type ReleaseReader = () => Promise<Release>;
+/**
+ * Resolves the active generation. Called once per valid request, with that request's signal. A
+ * reader may ignore it, as DuckDB's does, or stop between steps with a `ReleaseUnavailableError`.
+ */
+export type ReleaseReader = (signal?: AbortSignal) => Promise<Release>;
 
 export { ReleaseUnavailableError };
 
