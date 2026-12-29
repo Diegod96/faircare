@@ -4,18 +4,15 @@ import {
   type CatalogQuery,
   CatalogQuerySchema,
   type CatalogResult,
-  CatalogResultSchema,
   type ShoppableCms70Config,
 } from "../shared/schemas.js";
 import { catalogListsPath } from "./catalog-lists.js";
-import {
-  createSnapshotViews,
-  rejectOtherSnapshot,
-  rows,
-  type SnapshotIdentity,
-} from "./compare.js";
+import { createSnapshotViews, rows } from "./compare.js";
 import { sqlString, withConnection } from "./db.js";
 import type { Snapshot } from "./manifest.js";
+import { type CatalogRows, renderCatalog } from "./render.js";
+
+export { type CatalogRows, renderCatalog } from "./render.js";
 
 export type CatalogQueryInput = z.input<typeof CatalogQuerySchema>;
 
@@ -173,9 +170,6 @@ function sharedCatalog(db: DuckDBInstance, snapshot: Snapshot) {
   return ready;
 }
 
-/** Everything the catalog reads from one release, each list in its query's order. */
-export type CatalogRows = { procedures: unknown[]; payers: unknown[]; measures: unknown[] };
-
 /**
  * Ranks procedures through `catalog_procedures` and `catalog_words` tables and a `catalog_lists`
  * view already on `conn`. The current CMS-70 labels are applied per request.
@@ -233,19 +227,6 @@ export async function readCatalogRows(
     );
     const pickers = shared ?? (await buildCatalog(conn, true));
     return { procedures: await searchProcedures(conn, query, cms70), ...pickers };
-  });
-}
-
-/** Turns one release's rows into the response. Every reader shares this step. */
-export function renderCatalog(snapshot: SnapshotIdentity, read: CatalogRows): CatalogResult {
-  rejectOtherSnapshot(snapshot, read);
-  const { procedures, payers, measures } = read;
-  return CatalogResultSchema.parse({
-    snapshot_id: snapshot.snapshot_id,
-    is_synthetic_demo: snapshot.is_synthetic_demo,
-    procedures,
-    payers,
-    measures,
   });
 }
 

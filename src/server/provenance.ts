@@ -1,24 +1,21 @@
 import type { DuckDBConnection, DuckDBInstance } from "@duckdb/node-api";
-import { compareText } from "../shared/compare-text.js";
-import {
-  type ProvenanceQuery,
-  type ProvenanceResult,
-  ProvenanceResultSchema,
-  parseAllowedPolicyUrl,
-  type VerifiedFinancialAidEntry,
+import type {
+  ProvenanceQuery,
+  ProvenanceResult,
+  VerifiedFinancialAidEntry,
 } from "../shared/schemas.js";
 import {
-  createFinancialAidResolver,
   createSnapshotViews,
-  type FinancialAidInputs,
   loadFinancialAidInputs,
   type PolicyFiles,
-  rejectOtherSnapshot,
   rows,
   type SnapshotIdentity,
 } from "./compare.js";
-import { toSafeNumber, withConnection } from "./db.js";
+import { withConnection } from "./db.js";
 import type { Snapshot } from "./manifest.js";
+import { type ProvenanceRows, renderProvenance } from "./render.js";
+
+export { type ProvenanceRows, renderProvenance } from "./render.js";
 
 const UNFILTERED_CODE_CAP = 100;
 
@@ -65,24 +62,6 @@ WHERE ($code_type::VARCHAR IS NULL OR c.code_type = $code_type)
 ORDER BY ALL NULLS FIRST
 ${capped ? `LIMIT ${UNFILTERED_CODE_CAP}` : ""}`;
 
-type SourceRow = Omit<
-  ProvenanceResult["mrf_sources"][number],
-  "ccn_mappings" | "financial_aid_policy_url"
-> & {
-  dropped_unmapped_code_rows: bigint;
-};
-type MappingRow = ProvenanceResult["mrf_sources"][number]["ccn_mappings"][number] & {
-  mrf_id: string;
-};
-
-/** Everything provenance reads from one release, each list in its query's order. */
-export type ProvenanceRows = {
-  sources: SourceRow[];
-  mappings: MappingRow[];
-  codes: unknown[];
-  aidInputs: FinancialAidInputs;
-};
-
 /** Reads provenance through the snapshot views already on `conn`. */
 export async function readProvenanceRows(
   conn: DuckDBConnection,
@@ -126,62 +105,4 @@ export async function runProvenanceQuery(
     allowedPolicyHosts,
     allowedHostsByCcn,
   );
-}
-
-/** Turns one release's rows into the response. Every reader shares this step. */
-export function renderProvenance(
-  snapshot: SnapshotIdentity,
-  query: ProvenanceQuery,
-  read: ProvenanceRows,
-  verifiedFinancialAid: readonly VerifiedFinancialAidEntry[],
-  allowedPolicyHosts: readonly string[],
-  allowedHostsByCcn?: ReadonlyMap<string, readonly string[]>,
-): ProvenanceResult {
-  rejectOtherSnapshot(snapshot, read);
-  const { sources, mappings, codes, aidInputs } = read;
-  const resolveAid = createFinancialAidResolver(
-    aidInputs,
-    verifiedFinancialAid,
-    allowedPolicyHosts,
-    allowedHostsByCcn,
-  );
-  const mrfsByCcn = new Map<string, string[]>();
-  if (query.ccn !== undefined) mrfsByCcn.set(query.ccn, []);
-  for (const m of mappings) {
-    const ids = mrfsByCcn.get(m.ccn) ?? [];
-    if (!ids.includes(m.mrf_id)) ids.push(m.mrf_id);
-    mrfsByCcn.set(m.ccn, ids);
-  }
-
-  // The raw field belongs to the entire file. A shared file must be safe for
-  // every mapped hospital, including mappings outside a scoped request.
-  const sourcePolicyUrl = (mrfId: string) => {
-    const url = aidInputs.mrfPolicyUrls.get(mrfId);
-    if (!url) return null;
-    const mapped = mappings.filter((m) => m.mrf_id === mrfId);
-    return mapped.length &&
-      mapped.every(
-        ({ ccn }) =>
-          parseAllowedPolicyUrl(url, allowedHostsByCcn?.get(ccn) ?? allowedPolicyHosts) !== null,
-      )
-      ? url
-      : null;
-  };
-
-  return ProvenanceResultSchema.parse({
-    snapshot_id: snapshot.snapshot_id,
-    is_synthetic_demo: snapshot.is_synthetic_demo,
-    normalizer_version: snapshot.normalizer_version,
-    created_at: snapshot.created_at,
-    mrf_sources: sources.map((s) => ({
-      ...s,
-      financial_aid_policy_url: sourcePolicyUrl(s.mrf_id),
-      dropped_unmapped_code_rows: toSafeNumber(s.dropped_unmapped_code_rows),
-      ccn_mappings: mappings.filter((m) => m.mrf_id === s.mrf_id).map(({ mrf_id: _, ...m }) => m),
-    })),
-    code_provenance: codes,
-    financial_aid: [...mrfsByCcn]
-      .sort(([a], [b]) => compareText(a, b))
-      .map(([ccn, mrfIds]) => ({ ccn, exposure: resolveAid(ccn, mrfIds) })),
-  });
 }

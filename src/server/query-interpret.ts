@@ -14,8 +14,8 @@ import {
   readAiConfig,
 } from "./ai-config.js";
 import { warnAiFallback } from "./ai-log.js";
-import { renderCatalog } from "./catalog.js";
 import type { Release } from "./release-reader.js";
+import { renderCatalog } from "./render.js";
 
 type Payer = CatalogResult["payers"][number];
 

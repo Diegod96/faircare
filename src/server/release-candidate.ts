@@ -2,8 +2,7 @@
  * Experimental reader: a Postgres catalog that names blocks in immutable release files. Only tests
  * pass it to `createApp`; DuckDB stays authoritative. Contract: docs/release-parity.md.
  */
-import { constants } from "node:fs";
-import { lstat, mkdtemp, open, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import type { DuckDBConnection, DuckDBInstance } from "@duckdb/node-api";
@@ -15,6 +14,18 @@ import { MEASURES_SQL, searchProcedures, WORD_INDEX_SQL } from "./catalog.js";
 import { type PolicyFiles, readComparisonRows, rows } from "./compare.js";
 import { createDb, literalDir, sqlString, toSafeNumber, withConnection } from "./db.js";
 import { readProvenanceRows } from "./provenance.js";
+import {
+  all,
+  ask,
+  type CatalogClient,
+  checkAbort,
+  checkIds,
+  type Location,
+  parseLines,
+  readFrom,
+  readVerified,
+  verified,
+} from "./release-files.js";
 import {
   BLOCK_COLUMNS,
   type BlockKind,
@@ -28,22 +39,7 @@ import {
 } from "./release-format.js";
 import type { Release, ReleaseReader } from "./release-reader.js";
 
-/**
- * Runs one SQL statement, which Postgres makes atomic. Calls may use different connections, so
- * nothing may depend on an earlier call: no BEGIN, temporary tables, SET or advisory locks.
- */
-export type CatalogClient = {
-  query(sql: string, params?: unknown[]): Promise<{ rows: Record<string, unknown>[] }>;
-};
-
-/** The driver's own error can hold SQL, values and connection details, so it goes no further. */
-async function ask(client: CatalogClient, sql: string, params?: unknown[]) {
-  try {
-    return (await client.query(sql, params)).rows;
-  } catch {
-    throw new ReleaseUnavailableError("The release catalog rejected a statement or is unreachable");
-  }
-}
+export type { CatalogClient } from "./release-files.js";
 
 /** DuckDB's file errors carry only text. The same prefixes as release-reader.ts. */
 const FILE_ERROR =
@@ -70,17 +66,6 @@ async function guard<T>(work: () => Promise<T>): Promise<T> {
   }
 }
 
-/** Kept apart from other failures so that `all` never reports it in place of one. */
-class CancelledError extends ReleaseUnavailableError {}
-
-/**
- * Called before each step of a read, so that no more work starts once the caller has gone. A step
- * already running finishes and is cleaned up. The signal's reason can be anything, so it is dropped.
- */
-function checkAbort(signal: AbortSignal | undefined) {
-  if (signal?.aborted) throw new CancelledError("The request was cancelled");
-}
-
 /**
  * The same connection, except that once the caller has gone it starts no statement and hands over no
  * rows. Other results pass, because a prepared statement must reach the code that destroys it.
@@ -100,98 +85,6 @@ const stoppable = (conn: DuckDBConnection, signal: AbortSignal) =>
       return typeof member === "function" ? member.bind(target) : member;
     },
   });
-
-type Location = { root: string; digest: string; signal?: AbortSignal };
-
-/** Opens a regular file that is really inside the release, and gives `use` its exact reads. */
-async function readFrom<T>(
-  { root, digest, signal }: Location,
-  name: string,
-  acceptsSize: (size: number) => boolean,
-  use: (read: (offset: number, bytes: number) => Promise<Buffer>, size: number) => Promise<T>,
-) {
-  checkAbort(signal);
-  const path = join(await realpath(root), digest, name);
-  // Never follow a link in the last component or block on a pipe.
-  const flags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
-  checkAbort(signal);
-  const file = await open(path, flags);
-  let result: T;
-  try {
-    checkAbort(signal);
-    const stat = await file.stat();
-    if (!stat.isFile() || !acceptsSize(stat.size)) {
-      throw new ReleaseUnavailableError("A release file has the wrong size or type");
-    }
-    // The directory can be a link too. Checked after opening, against the file that was opened, so
-    // swapping the directory around the open is caught.
-    checkAbort(signal);
-    const real = await realpath(path);
-    checkAbort(signal);
-    const inside = real === path && (await lstat(path));
-    if (!inside || inside.ino !== stat.ino || inside.dev !== stat.dev) {
-      throw new ReleaseUnavailableError("A release file is outside its release");
-    }
-    result = await use(async (offset, bytes) => {
-      checkAbort(signal);
-      // Before allocating for a length the file cannot hold.
-      if (bytes > stat.size - offset) {
-        throw new ReleaseUnavailableError("A release file is truncated");
-      }
-      const data = Buffer.alloc(bytes);
-      const { bytesRead } = await file.read(data, 0, bytes, offset);
-      checkAbort(signal);
-      if (bytesRead !== bytes) throw new ReleaseUnavailableError("A release file is truncated");
-      return data;
-    }, stat.size);
-  } finally {
-    await file.close();
-  }
-  checkAbort(signal);
-  return result;
-}
-
-function verified(data: Buffer, sha256: string) {
-  if (sha256Hex(data) !== sha256) {
-    throw new ReleaseUnavailableError("Release bytes do not match their digest");
-  }
-  return data;
-}
-
-/** A whole file with exactly the expected bytes. */
-const readVerified = (
-  release: Location,
-  name: string,
-  { bytes, sha256 }: { bytes: number; sha256: string },
-) =>
-  readFrom(
-    release,
-    name,
-    (size) => size === bytes,
-    async (read) => verified(await read(0, bytes), sha256),
-  );
-
-/**
- * `Promise.all`, except that a failure waits for the rest, so cleanup cannot race their work, and
- * that a cancellation is reported only if nothing else failed.
- */
-async function all<T extends readonly unknown[]>(work: T) {
-  for (const settled of await Promise.allSettled(work)) {
-    if (settled.status === "rejected" && !(settled.reason instanceof CancelledError)) {
-      throw settled.reason;
-    }
-  }
-  return Promise.all(work);
-}
-
-/** JSON escapes newlines inside strings, so every raw one ends a row. */
-function parseLines(data: Buffer): unknown[] {
-  try {
-    return JSON.parse(`[${data.toString("utf8").trimEnd().replaceAll("\n", ",")}]`);
-  } catch {
-    throw new ReleaseUnavailableError("Release rows are not valid JSON");
-  }
-}
 
 /**
  * Loads blocks.ndjson, codes.ndjson and the manifest in one statement. A digest that is already
@@ -287,20 +180,6 @@ const UNCHANGED_SQL = `(SELECT jsonb_build_array(r.snapshot_id, r.manifest,
         ORDER BY c.code_type COLLATE "C", c.billing_code COLLATE "C"), '[]')
       FROM (SELECT * FROM codes WHERE codes.digest = $1 FOR SHARE) c))
   FROM (SELECT * FROM releases WHERE digest = $1 FOR SHARE) r) = $2::jsonb`;
-
-/**
- * An ID that Postgres stores and returns unchanged: no lone surrogate, which UTF-8 replaces, no NUL
- * or other control character, and short enough for its index.
- */
-const PUBLICATION_ID = /^[^\p{Cc}\p{Cs}]{1,200}$/u;
-
-function checkIds(publication: string, expected: string | null) {
-  // A pattern alone would also accept a value that only reads like an ID, such as a number.
-  const usable = (id: unknown) => typeof id === "string" && PUBLICATION_ID.test(id);
-  if (!usable(publication) || (expected !== null && !usable(expected))) {
-    throw new Error("Invalid publication ID");
-  }
-}
 
 /**
  * Whether exactly this change was committed. Only reads its receipt, so it says nothing about what

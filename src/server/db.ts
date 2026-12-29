@@ -3,6 +3,8 @@ import { type DuckDBConnection, DuckDBInstance } from "@duckdb/node-api";
 import { verifyCatalogLists } from "./catalog-lists.js";
 import type { Snapshot } from "./manifest.js";
 
+export { toSafeNumber } from "./render.js";
+
 // Checked here because DuckDB reads "-1GB" as unlimited and "1.5" threads as 2, and its own errors
 // do not name the setting. The digit caps keep every accepted value within what DuckDB can parse.
 const SIZE = /^[1-9]\d{0,6} ?[MGT]i?B$/i;
@@ -76,15 +78,6 @@ export async function validateSnapshotParquet(
     for (const [table, file] of Object.entries(snapshot.files)) await readRow(table, file);
     await readRow("catalog lists", verifyCatalogLists(snapshot, options));
   });
-}
-
-/** BIGINT -> number, throwing instead of silently losing precision. */
-export function toSafeNumber(value: bigint | number): number {
-  if (typeof value === "number") return value;
-  if (value > BigInt(Number.MAX_SAFE_INTEGER) || value < BigInt(Number.MIN_SAFE_INTEGER)) {
-    throw new RangeError(`BigInt ${value} is outside the safe integer range`);
-  }
-  return Number(value);
 }
 
 export const sqlString = (value: string) => `'${value.replaceAll("'", "''")}'`;

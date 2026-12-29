@@ -26,9 +26,9 @@ import {
   readAiConfig,
 } from "./ai-config.js";
 import { warnAiFallback } from "./ai-log.js";
-import { renderComparison } from "./compare.js";
 import { ReleaseUnavailableError } from "./release-format.js";
 import type { Release } from "./release-reader.js";
+import { renderComparison } from "./render.js";
 
 const MAX_ATTEMPTS = 2;
 const GOOD_FAITH_ESTIMATE_ID = "script:self_pay:good_faith_estimate";
