@@ -19,6 +19,7 @@ import {
 } from "node:fs";
 import { basename, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { deflateSync } from "node:zlib";
 import type { DuckDBConnection } from "@duckdb/node-api";
 import { MEASURES_SQL } from "../server/catalog.js";
 import { CATALOG_LISTS_FILENAME, verifyCatalogLists } from "../server/catalog-lists.js";
@@ -51,8 +52,13 @@ import { COMPARABILITY_POLICY_V1 as POLICY } from "../shared/policy.js";
 import { verifyNative } from "./native-release.js";
 import { FAULTS, SETTINGS, SOURCES, snapshotDir, streamRows, sync } from "./release-packer.js";
 
-/** Large enough for real codes, small enough to read, hash and parse at once. */
-export const NATIVE_LIMITS = { block_rows: 4096, block_bytes: 512 * 1024 };
+/**
+ * Small enough to read, hash and parse at once. Large enough that the code with the most prices
+ * can name all its blocks in one catalog row: 9.5 million rows in December 2026.
+ */
+export const NATIVE_LIMITS = { block_rows: 16_384, block_bytes: 4 * 1024 * 1024 };
+/** Rates to group and sort at once. DuckDB needs more than its memory limit for all 64 million. */
+const PASS_RATES = 6_000_000;
 /** A search needs single rows from all over this file, so its blocks are smaller. */
 const LISTS_BLOCK_ROWS = 64;
 
@@ -134,8 +140,9 @@ async function checkColumns(conn: DuckDBConnection) {
 }
 
 /**
- * Streams rows to `<kind>.ndjson`, holding one block and one DuckDB chunk. A block ends at either
- * limit or when `group` changes, so a row larger than `block_bytes` gets a block of its own. `onBlock` gets each block with the rows as the query gave them.
+ * Streams rows to `<kind>.ndjson` in deflated blocks, holding one block and one DuckDB chunk. A block
+ * ends at either limit or when `group` changes, so a row larger than `block_bytes` gets a block of
+ * its own. `onBlock` gets each block with the rows as the query gave them.
  */
 async function writeBlocks(
   dir: string,
@@ -161,11 +168,11 @@ async function writeBlocks(
   const fd = openSync(join(dir, `${kind}.ndjson`), "wx");
   const close = () => {
     if (!lines.length) return;
-    const data = Buffer.concat(lines, size);
-    for (let done = 0; done < size; ) done += writeSync(fd, data, done);
+    const data = deflateSync(Buffer.concat(lines, size));
+    for (let done = 0; done < data.length; ) done += writeSync(fd, data, done);
     fileHash.update(data);
-    onBlock([offset, size, sha256Hex(data), lines.length], held);
-    offset += size;
+    onBlock([offset, data.length, sha256Hex(data), lines.length], held);
+    offset += data.length;
     lines = [];
     held = [];
     size = 0;
@@ -198,6 +205,24 @@ async function writeBlocks(
 
 const codeKey = (row: readonly unknown[]) => JSON.stringify([row[0], row[1]]);
 
+/** The first and last code of consecutive groups with about `size` rates. A code is never split. */
+function* passes(codes: Iterable<CodeEntry>, size: number) {
+  let first: CodeEntry | undefined;
+  let last: CodeEntry | undefined;
+  let rates = 0;
+  for (const code of codes) {
+    if (first && last && rates + code[2] > size) {
+      yield [first, last] as const;
+      first = undefined;
+      rates = 0;
+    }
+    first ??= code;
+    last = code;
+    rates += code[2];
+  }
+  if (first && last) yield [first, last] as const;
+}
+
 /**
  * Writes `<root>/<digest>/` atomically and returns the digest. An existing release is verified and
  * left alone. A killed run leaves only a `.native-*` directory, which no reader opens.
@@ -207,6 +232,7 @@ export async function packNative(
   snapshot: Snapshot,
   root: string,
   limits: NativeManifest["limits"] = NATIVE_LIMITS,
+  passRates = PASS_RATES,
 ): Promise<string> {
   NativeManifestSchema.shape.limits.parse(limits);
   root = literalDir(root);
@@ -276,9 +302,11 @@ export async function packNative(
 
         // First, because its rows come in code order and name every code.
         const codeTypes = new Map<string, Block[]>();
-        const packed = (kind: "eligibility" | "rights") =>
-          streamRows(conn, `SELECT * FROM (${SOURCES[kind].from}) ORDER BY ${SOURCES[kind].order}`);
-        files["rights.ndjson"] = await writeBlocks(dir, "rights", limits, packed("rights"), {
+        const rights = streamRows(
+          conn,
+          `SELECT * FROM (${SOURCES.rights.from}) ORDER BY ${SOURCES.rights.order}`,
+        );
+        files["rights.ndjson"] = await writeBlocks(dir, "rights", limits, rights, {
           group: ([type]) => String(type),
           line: (row) => row,
           onBlock: (block, held) => {
@@ -294,30 +322,39 @@ export async function packNative(
         });
         writeJson("code-types.json", [...codeTypes]);
 
-        files["eligibility.ndjson"] = await writeBlocks(
-          dir,
-          "eligibility",
-          limits,
-          packed("eligibility"),
-          {
-            group: codeKey,
-            line: (row) => row.slice(2),
-            onBlock: (block, held) => {
-              const code = entry(held[0] ?? []);
-              code[3].push(block);
-              for (const row of held) code[2] += Number(row.at(-1));
-            },
-          },
+        const eligibility = streamRows(
+          conn,
+          `SELECT * EXCLUDE (rate_count) REPLACE (CASE
+              WHEN code_set_signature = code_type || ':' || billing_code THEN code_set_signature
+            END AS code_set_signature), sum(rate_count)::BIGINT AS rate_count
+          FROM (${SOURCES.eligibility.from}) GROUP BY ALL ORDER BY ${SOURCES.eligibility.order}`,
         );
+        files["eligibility.ndjson"] = await writeBlocks(dir, "eligibility", limits, eligibility, {
+          group: codeKey,
+          line: (row) => row.slice(2),
+          onBlock: (block, held) => {
+            const code = entry(held[0] ?? []);
+            code[3].push(block);
+            for (const row of held) code[2] += Number(row.at(-1));
+          },
+        });
 
         const [business, ...rest] = NATIVE_COLUMNS.prices.slice(1, -2);
-        const prices = streamRows(
-          conn,
-          `SELECT c.code_type, c.billing_code, payer_canonical, ${[business, ...rest].join(", ")},
+        /** A query's rows, in passes over the codes. It must sort by code first. */
+        async function* inPasses(sql: (isInPass: string) => string) {
+          for (const pass of passes(entries.values(), passRates)) {
+            const [first, last] = pass.map((c) => `(${sqlString(c[0])}, ${sqlString(c[1])})`);
+            const code = "(code_type, billing_code)";
+            yield* streamRows(conn, sql(`${code} >= ${first} AND ${code} <= ${last}`));
+          }
+        }
+        const prices = inPasses(
+          (isInPass) => `SELECT code_type, billing_code, payer_canonical,
+            ${[business, ...rest].join(", ")},
             (r.amount_usd * 100)::BIGINT AS amount_cents, count(*) AS rate_count
           FROM ${RATES}
           WHERE CASE${HARD_EXCLUSIONS_SQL} END IS NULL
-            AND payer_canonical IS NOT NULL AND line_of_business IS NOT NULL
+            AND payer_canonical IS NOT NULL AND line_of_business IS NOT NULL AND ${isInPass}
           GROUP BY ALL ORDER BY ALL NULLS FIRST`,
         );
         files["prices.ndjson"] = await writeBlocks(dir, "prices", limits, prices, {
@@ -356,9 +393,11 @@ export async function packNative(
 
         const search: SearchRow[] = [];
         const { from, order } = SOURCES.search;
-        const procedures = `SELECT code_type, billing_code, description, available_mrf_count
-          FROM (${from}) ORDER BY ${order}`;
-        for await (const chunk of streamRows(conn, procedures)) {
+        const procedures = inPasses(
+          (isInPass) => `SELECT code_type, billing_code, description, available_mrf_count
+          FROM (${from}) WHERE ${isInPass} ORDER BY ${order}`,
+        );
+        for await (const chunk of procedures) {
           for (const row of chunk) {
             const block = listed.get(codeKey(row));
             if (block === undefined) throw new Error("A searchable code has no billing choices");

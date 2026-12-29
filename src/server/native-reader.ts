@@ -185,8 +185,11 @@ WHERE octet_length(r.manifest) <= ${MAX_MANIFEST_BYTES}
       named: readonly (Block | PriceBlock)[],
       use: Parameters<typeof readBlocks>[3],
     ) => {
-      for (const [, bytes] of named) spend(bytes);
-      await readBlocks(files, kind, named, use);
+      for (const [, stored] of named) spend(stored);
+      await readBlocks(files, kind, named, (rows, i, bytes) => {
+        spend(Math.max(0, bytes - Number(named[i]?.[1])));
+        use(rows, i, bytes);
+      });
     };
     const codes = (keys: [type: string, code: string][]) =>
       findCodes(query, digest, manifest, keys, spend);

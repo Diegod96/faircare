@@ -1,8 +1,9 @@
 /**
- * Native release format 1: what a reader without DuckDB needs, as one immutable directory named by
+ * Native release format 2: what a reader without DuckDB needs, as one immutable directory named by
  * the SHA-256 of its manifest.json, plus a Postgres catalog. Separate from release format v1 in
  * release-format.ts, which it never reads or changes. Rules: docs/native-reader.md.
  */
+import { inflateSync } from "node:zlib";
 import { z } from "zod";
 import { compareText } from "../shared/compare-text.js";
 import { COMPARABILITY_POLICY_V1 as POLICY } from "../shared/policy.js";
@@ -20,13 +21,14 @@ import {
   sha256Hex,
 } from "./release-format.js";
 
-export const NATIVE_FORMAT = "faircare-native-1";
+export const NATIVE_FORMAT = "faircare-native-2";
 
-// ponytail: fixed bounds, generous for the fixtures. Set them from a measured Philadelphia pack.
+// ponytail: fixed bounds, tried on the December 2026 Philadelphia snapshot. See docs/native-reader.md.
 const MiB = 1024 * 1024;
+/** Of a block as stored, and again of what it inflates to. */
 export const MAX_BLOCK_BYTES = 8 * MiB;
 export const MAX_FILE_BYTES = 128 * MiB;
-/** Everything one request may read from files and the catalog. */
+/** Everything one request may read from files and the catalog. Blocks count as inflated. */
 export const MAX_REQUEST_BYTES = 256 * MiB;
 /**
  * One stored catalog row, and all rows that one request may get. The largest row of a generated
@@ -53,7 +55,10 @@ export const NATIVE_COLUMNS = {
     ...["amount_basis", "methodology", "modifiers", "drug_unit", "drug_type", "mrf_id"],
     ...["amount_cents", "rate_count"],
   ],
-  /** All rates of one code, across all payers, by hard exclusion and policy fields. */
+  /**
+   * All rates of one code, across all payers, by hard exclusion and policy fields. A request can
+   * only ask for the code's own signature, so any other is stored as null: neither can match.
+   */
   eligibility: Object.keys(BLOCK_COLUMNS.eligibility).slice(2),
   /** Distinct code provenance per file, for one code type. */
   rights: Object.keys(BLOCK_COLUMNS.rights),
@@ -110,7 +115,7 @@ const blockParts = [
   sha256,
   count.positive(),
 ] as const;
-/** [byte offset, byte length, SHA-256, rows]. */
+/** [byte offset, byte length, SHA-256, rows]. The first three are of the deflated block. */
 export const BlockSchema = z.tuple([...blockParts]);
 export type Block = z.infer<typeof BlockSchema>;
 /** A block, then the payer and line of business of its first and last row. */
@@ -387,16 +392,25 @@ export async function readJson<K extends keyof NativeJson>(
   return value as NativeJson[K];
 }
 
+/** Stops at the limit, whatever the block claims to hold. */
+function inflate(data: Buffer, maxOutputLength: number) {
+  try {
+    return inflateSync(data, { maxOutputLength });
+  } catch {
+    throw new ReleaseUnavailableError("A block does not inflate within the release limits");
+  }
+}
+
 /**
  * Reads the named blocks in order from one opened file and verifies each in full. `use` gets one
- * block's rows, and they are dropped before the next is read. Nothing may be answered until this
- * returns: a later block can fail.
+ * block's rows and inflated size, and they are dropped before the next is read. Nothing may be
+ * answered until this returns: a later block can fail.
  */
 export async function readBlocks(
   { location, manifest }: Files,
   kind: BlockFile,
   blocks: readonly (Block | PriceBlock)[],
-  use: (rows: unknown[][], block: number) => void,
+  use: (rows: unknown[][], block: number, bytes: number) => void,
 ) {
   if (!blocks.length) return;
   const name = `${kind}.ndjson` as const;
@@ -404,16 +418,20 @@ export async function readBlocks(
   const isWhole = (size: number) => size === manifest.files[name].bytes;
   await readFrom(location, name, isWhole, async (read) => {
     for (const [i, [offset, bytes, sha256, rows]] of blocks.entries()) {
-      // A row cannot be split, so one alone may be larger. BlockSchema bounds that too.
-      if ((bytes > block_bytes && rows > 1) || rows > block_rows) {
+      if (rows > block_rows) {
         throw new ReleaseUnavailableError("A block exceeds the release limits");
       }
-      const lines = parseLines(verified(await read(offset, bytes), sha256));
+      // A row cannot be split, so one alone may be larger.
+      const data = inflate(
+        verified(await read(offset, bytes), sha256),
+        rows > 1 ? block_bytes : MAX_BLOCK_BYTES,
+      );
+      const lines = parseLines(data);
       const types = COLUMN_TYPES[kind];
       if (lines.length !== rows || !lines.every((line) => isRow(line, types))) {
         throw new ReleaseUnavailableError("A block has the wrong rows");
       }
-      use(lines as unknown[][], i);
+      use(lines as unknown[][], i, data.length);
     }
   });
 }

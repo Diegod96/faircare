@@ -174,6 +174,7 @@ export async function verifyNative(root: string, digest: string): Promise<Native
   const priceFields = NATIVE_COLUMNS.eligibility
     .slice(1, -1)
     .map((name) => (NATIVE_COLUMNS.prices as readonly string[]).indexOf(name));
+  const signature = NATIVE_COLUMNS.prices.indexOf("code_set_signature");
   const available = new Set<string>();
   let memberships = 0;
   for (const [type, code, rateCount, eligibility, codeRights, prices] of entries) {
@@ -209,7 +210,10 @@ export async function verifyNative(root: string, digest: string): Promise<Native
         ) {
           fail("a price is outside its block's payers");
         }
-        const fields = priceFields.map((column) => row[column]);
+        // As eligibility stores it.
+        const fields = priceFields.map((column) =>
+          column === signature && row[column] !== `${type}:${code}` ? null : row[column],
+        );
         add(priced, fields, row.at(-1));
       }
     });

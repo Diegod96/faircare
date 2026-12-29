@@ -34,18 +34,18 @@ The [reader contract](release-parity.md#reader-contract) applies in full: one ge
 
 **Bounds.** Whatever is too large is refused before it is read or sent, with the usual 503.
 
-| What | Limit | Largest seen (150,942 codes) |
+| What | Limit | Largest in the December 2026 Philadelphia snapshot |
 |---|---|---|
-| Block | 4,096 rows or 512 KiB. A larger row gets a block of its own, up to 8 MiB. | |
-| JSON file | 128 MiB | 8.5 MB |
+| Block, inflated | 16,384 rows or 4 MiB. A larger row gets a block of its own, up to 8 MiB. | 4.2 MB |
+| JSON file | 128 MiB | 13.9 MB, `search.json` |
 | Manifest | 64 KiB | 3.6 kB |
-| One catalog row | 256 KiB | 28.7 kB |
-| All catalog rows of a request | 1 MiB | 57.5 kB, for one code of every type |
+| One catalog row | 256 KiB | 123.8 kB, the one with RC 250 |
+| All catalog rows of a request | 1 MiB | |
 | Code types in a release | 64 | 6 |
-| Files and catalog rows of a request | 256 MiB | |
+| Files, inflated, and catalog rows of a request | 256 MiB | 114 MB, RC 250 for its most listed payer |
 | One catalog statement | 15 seconds | |
 
-Postgres checks the sizes of the manifest and the catalog rows inside the statement, so text over the limit never leaves it. Packing, loading and publishing keep to the limits on single files, blocks, rows and types, so a release over those isn't admitted. The limits are guesses that suit generated data; set them from a measured pack.
+Postgres checks the sizes of the manifest and the catalog rows inside the statement, so text over the limit never leaves it. Packing, loading and publishing keep to the limits on single files, blocks, rows and types, so a release over those isn't admitted. A block is as large as it is so that RC 250, with 9.5 million prices, can name all of its blocks in one catalog row.
 
 **Cancellation.** After the client leaves, no further statement or file read starts, and the answer is the usual 503. The signal is also passed to the catalog client, so a driver that can cancel a statement should. If it can't, the request still ends, but the statement may run on.
 
@@ -68,21 +68,23 @@ Postgres checks the sizes of the manifest and the catalog rows inside the statem
 
 These rules are pinned to DuckDB 2.0.1. `tests/native-reference.test.ts` fails on another DuckDB version, and on a Node version that lowercases any character differently. Run it on the Node version that will serve.
 
-## Format `faircare-native-1`
+## Format `faircare-native-2`
 
-A release is `<root>/<digest>/`, where the digest is the SHA-256 of `manifest.json`. Column lists, schemas and tables are in `native-format.ts`. Every `.ndjson` file holds one JSON array per line and is read in blocks.
+A release is `<root>/<digest>/`, where the digest is the SHA-256 of `manifest.json`. Column lists, schemas and tables are in `native-format.ts`. Every `.ndjson` file holds one JSON array per line. All but `codes.ndjson` are stored in blocks, each compressed on its own (zlib), so a request reads and inflates only the blocks it needs. Another zlib version may compress differently, so the same snapshot can get another digest there.
 
 | File | Contents |
 |---|---|
 | `codes.ndjson` | One entry per code with its block references. Loaded into Postgres and not read by requests. |
 | `prices.ndjson` | Rates that no hard rule excludes, counted by price, for each code. Rates without a payer or line of business are left out, as no request can name them. |
-| `eligibility.ndjson` | Every rate of a code, counted by hard exclusion and policy fields |
+| `eligibility.ndjson` | Every rate of a code, counted by hard exclusion and policy fields. A request can only ask for the code's own signature, so any other is stored as null. For RC 250 that leaves 57,944 of 3.2 million rows. |
 | `rights.ndjson`, `code-types.json` | Code provenance per file, and where each code type is |
 | `lists.ndjson`, `search.json` | Billing choices, and the searchable procedures |
 | `first-codes.json` | Each file's first 100 codes, which is enough for the capped list of any set of files |
 | `pickers.json`, `sources.json`, `quality.json` | Payers and measures; files, campuses and assistance policies; quality rows |
 
 The packer refuses a snapshot it could not reproduce exactly: other column types, repeated IDs, rates or codes without an item, codes with a NUL character, values that a response cannot show, a missing lookups file, or a row larger than 8 MiB. It also refuses a snapshot that changes while it is packed. Nothing is left behind.
+
+DuckDB keeps to 768 MB while packing. Prices and the search list need more than that for all of Philadelphia, so they are read in passes of about 6 million rates over the codes, and a code is never split. The process itself is larger: Philadelphia took 9.6 minutes, 4.1 GB of memory and 12.5 GB of disk to make a release of 0.73 GB, and checking it took 2.3 minutes and 2.1 GB. A host that packs needs that much.
 
 It refuses text that starts with a byte order mark (U+FEFF) in any column that an answer depends on. DuckDB compares such text with the mark, but its JavaScript driver drops the mark, so the release would match it where the reference doesn't. A mark elsewhere in the text is kept.
 
@@ -142,6 +144,5 @@ Pack beforehand in another process: `pnpm tsx src/cli/native-packer.ts <data dir
 
 - **Real size.** The largest snapshot tried is generated: 426,076 rates and 150,942 codes. It packs, loads and answered 13 requests like DuckDB. Commit `452b9b7` was compared with the DuckDB reader on it, four requests at once: the highest memory was 1.13 GB against 1.80 GB, and five of the six heaviest requests were slower, strict comparisons five to six times. Later changes have not been compared yet. The packer keeps every code's entry in memory.
 - **Hosted services.** Neon, R2 and Vercel are untested. There is no Postgres driver or object store client. Files are read from a local directory by byte range, which an object store can also do. Statements were run through `psql`.
-- **Compression.** Blocks are plain text, as in v1.
 - **Work on the main thread.** Search takes turns, but parsing a block or `search.json`, and writing a large answer, each hold the thread until they are done.
 - **Memory.** The search index stays in memory for each reader.

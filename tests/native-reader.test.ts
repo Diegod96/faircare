@@ -17,7 +17,9 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { deflateSync, inflateSync } from "node:zlib";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { packNative } from "../src/cli/native-packer.js";
 import {
   activateNative,
   admitNative,
@@ -48,7 +50,14 @@ import type { ReleaseReader } from "../src/server/release-reader.js";
 import type { CatalogResult, ComparisonResult } from "../src/shared/schemas.js";
 import { buildWorkedFixture } from "./fixtures/worked-comparison/build-fixture.js";
 import { memoryCatalog, postgresCatalog, type TestCatalog } from "./native-catalog.js";
-import { deriveNative, editFile, editJson, packSmall, readEntries } from "./native-fixture.js";
+import {
+  deriveNative,
+  editFile,
+  editJson,
+  NATIVE_TEST_LIMITS,
+  packSmall,
+  readEntries,
+} from "./native-fixture.js";
 import {
   answerCase,
   comparePath,
@@ -102,10 +111,36 @@ describe("pack", () => {
     }
   });
 
+  it("packs the same bytes in many passes as in one", async () => {
+    const root = mkdtempSync(join(packed, "passes-"));
+    expect(await packNative(loadManifest(SNAPSHOT_DIR), root, NATIVE_TEST_LIMITS, 1)).toBe(DIGEST);
+  });
+
+  it("stores only a code's own signature with its eligibility", () => {
+    const data = readFileSync(join(packed, DIGEST, "eligibility.ndjson"));
+    const stored = readEntries(join(packed, DIGEST)).flatMap(([type, code, , blocks]) =>
+      blocks.flatMap(([offset, bytes]) =>
+        inflateSync(data.subarray(offset, offset + bytes))
+          .toString()
+          .trimEnd()
+          .split("\n")
+          .map((line) => [JSON.parse(line)[1], `${type}:${code}`]),
+      ),
+    );
+    const others = stored.filter(([signature, own]) => signature !== own);
+    expect(others.length).toBeGreaterThan(0);
+    expect(others.length).toBeLessThan(stored.length);
+    expect(new Set(others.map(([signature]) => signature))).toEqual(new Set([null]));
+  });
+
   it("gives a row that is larger than a block one of its own", async () => {
     const { limits } = await verifyNative(packed, DIGEST);
     const { blocks } = JSON.parse(readFileSync(join(packed, DIGEST, "search.json"), "utf8"));
-    const large = blocks.filter(([, bytes]: number[]) => Number(bytes) > limits.block_bytes);
+    const data = readFileSync(join(packed, DIGEST, "lists.ndjson"));
+    const large = blocks.filter(
+      ([offset, bytes]: [number, number]) =>
+        inflateSync(data.subarray(offset, offset + bytes)).length > limits.block_bytes,
+    );
     expect(large.map((block: unknown[]) => block[3])).toEqual([1]);
   });
 
@@ -386,6 +421,21 @@ describe("verification", () => {
     expect({ status, body }).toEqual(UNAVAILABLE);
   });
 
+  it.each([
+    ["inflates past the release limits", 100, undefined],
+    ["is not deflated", NATIVE_TEST_LIMITS.block_bytes, (data: Buffer) => data],
+  ])("rejects a block that %s", async (_, block_bytes, deflate) => {
+    const damaged = deriveNative(
+      root,
+      DIGEST,
+      (_, manifest) => {
+        manifest.limits.block_bytes = block_bytes;
+      },
+      deflate,
+    );
+    await expect(verifyNative(root, damaged)).rejects.toThrow("does not inflate within");
+  });
+
   it("rejects a code entry too large for a catalog row", async () => {
     const large = deriveNative(root, DIGEST, (dir) => {
       const path = join(dir, "codes.ndjson");
@@ -532,8 +582,8 @@ describe.each([
           for (const [name, [needing, other]] of Object.entries(needs)) {
             const path = release.file(name);
             const intact = readFileSync(path);
-            // Same size, every byte wrong somewhere in each block.
-            writeFileSync(path, Buffer.from(intact.map((byte) => (byte === 48 ? 49 : byte))));
+            // Same size, every byte wrong.
+            writeFileSync(path, Buffer.from(intact.map((byte) => byte ^ 1)));
             reader = nativeReader(release.catalog, release.root);
             await unavailable(needing);
             expect(await status(reader, other), name).toBe(200);
@@ -564,7 +614,8 @@ describe.each([
         expect(before).toMatchObject({ status: 200, body: { hospitals: [] } });
         const damage = (name: string, blocks: readonly (readonly unknown[])[]) => {
           const data = readFileSync(release.file(name));
-          for (const [offset] of blocks) data[Number(offset) + 2] = 0;
+          for (const [offset] of blocks)
+            data[Number(offset) + 2] = ~Number(data[Number(offset) + 2]);
           writeFileSync(release.file(name), data);
         };
         // The last block holds only payers that sort after the drug's.
@@ -928,7 +979,7 @@ describe.each([
           const { root, catalog } = release;
           const path = join(root, V2, "prices.ndjson");
           const intact = readFileSync(path);
-          writeFileSync(path, intact.toString().replace("100000", "100001"));
+          writeFileSync(path, Buffer.from(intact.map((byte) => byte ^ 1)));
           await expect(admitNative(catalog, root, V2, DIGEST)).rejects.toThrow();
           writeFileSync(path, intact);
 
@@ -991,7 +1042,10 @@ describe.each([
   });
 });
 
-it("refuses a request whose blocks exceed the memory budget before reading them", async () => {
+it.each([
+  { name: "before reading them", stored: false },
+  { name: "however small they are stored", stored: true },
+])("refuses a request whose blocks exceed the memory budget, $name", async ({ stored }) => {
   const root = mkdtempSync(join(packed, "budget-"));
   const huge = deriveNative(packed, DIGEST, (dir, manifest) => {
     manifest.limits.block_bytes = MAX_BLOCK_BYTES;
@@ -999,16 +1053,22 @@ it("refuses a request whose blocks exceed the memory budget before reading them"
   });
   renameSync(join(packed, huge), join(root, huge));
   const entries = readEntries(join(root, huge));
-  const hash = "0".repeat(64);
+  const row = [null, "x".repeat(MAX_BLOCK_BYTES - 100), ...Array(9).fill(null), 1];
+  const data = deflateSync(`${JSON.stringify(row)}\n`);
+  const bytes = stored ? data.length : MAX_BLOCK_BYTES;
   for (const entry of entries) {
     if (entry[1] !== "00100") continue;
-    entry[3] = Array.from({ length: 40 }, () => [0, MAX_BLOCK_BYTES, hash, 1]);
+    entry[3] = Array.from({ length: 40 }, () => [0, bytes, sha256Hex(data), 1]);
   }
   const { nodes, catalog } = buildTree(entries);
   const manifest = parseNativeManifest(
     readFileSync(join(root, huge, "manifest.json"), "utf8"),
     huge,
   );
+  if (stored) {
+    writeFileSync(join(root, huge, "eligibility.ndjson"), data);
+    manifest.files["eligibility.ndjson"].bytes = data.length;
+  }
   const text = JSON.stringify({ ...manifest, catalog });
   const digest = sha256Hex(text);
   renameSync(join(root, huge), join(root, digest));
