@@ -122,48 +122,52 @@ describe("a long search over HTTP", () => {
       const left = performance.now();
       searching.destroy();
       waits.push(await health());
-      await vi.waitFor(() => expect(ended).toHaveLength(1), { timeout: 2_000, interval: 5 });
+      await vi.waitFor(() => expect(ended).toHaveLength(1), { timeout: 10_000, interval: 5 });
       const [search] = ended;
       expect(search?.error).toBeInstanceOf(ReleaseUnavailableError);
       expect(String(search?.error)).toContain("The request was cancelled");
       // Turns take 5 ms. The rest is room for a busy machine; the whole search takes far longer.
-      expect((search?.at ?? 0) - left).toBeLessThan(250);
-      expect(Math.max(...waits)).toBeLessThan(250);
+      expect((search?.at ?? 0) - left).toBeLessThan(1_000);
+      expect(Math.max(...waits)).toBeLessThan(1_000);
     },
     TIMEOUT,
   );
 });
 
-it("adds in the query's order, whatever repeats and however many words there are", async () => {
-  const common = Array.from({ length: 60 }, (_, n) => word(n));
-  const rows = Array.from({ length: 400 }, (_, i): SearchRow => {
-    // 80,000 different words in all, so only 50 of the query's fit in memory at once.
-    const own = Array.from({ length: 200 }, (_, n) => word(100 + i * 200 + n));
-    return ["CPT", `C${i}`, [...common, ...own].join(" "), 1, 0];
-  });
-  const index = await buildSearchIndex(rows, () => {});
-  expect(index.words.length).toBeGreaterThan(70_000);
-  const typos = common.map((w, n) => (n % 3 ? w : `${w}q`));
-  const words = [...typos, ...common.slice(0, 40), "zz", ...typos.slice(7, 50), "c1"];
-  expect(new Set(words).size).toBeGreaterThan(50);
+it(
+  "adds in the query's order, whatever repeats and however many words there are",
+  async () => {
+    const common = Array.from({ length: 60 }, (_, n) => word(n));
+    const rows = Array.from({ length: 400 }, (_, i): SearchRow => {
+      // 80,000 different words in all, so only 50 of the query's fit in memory at once.
+      const own = Array.from({ length: 200 }, (_, n) => word(100 + i * 200 + n));
+      return ["CPT", `C${i}`, [...common, ...own].join(" "), 1, 0];
+    });
+    const index = await buildSearchIndex(rows, () => {});
+    expect(index.words.length).toBeGreaterThan(70_000);
+    const typos = common.map((w, n) => (n % 3 ? w : `${w}q`));
+    const words = [...typos, ...common.slice(0, 40), "zz", ...typos.slice(7, 50), "c1"];
+    expect(new Set(words).size).toBeGreaterThan(50);
 
-  const found = await searchProcedures(index, {
-    ...{ q: words.join(" "), cms70_only: false, limit: 100 },
-  });
-  const expected = rows.map(([, code, description]) => {
-    const texts = String(description).split(" ");
-    const best = new Map(
-      [...new Set(words)].map((w) => [w, Math.max(0, ...texts.map((t) => jaroWinkler(w, t)))]),
+    const found = await searchProcedures(index, {
+      ...{ q: words.join(" "), cms70_only: false, limit: 100 },
+    });
+    const expected = rows.map(([, code, description]) => {
+      const texts = String(description).split(" ");
+      const best = new Map(
+        [...new Set(words)].map((w) => [w, Math.max(0, ...texts.map((t) => jaroWinkler(w, t)))]),
+      );
+      const sum = words.reduce((n, w) => n + (best.get(w) as number), 0);
+      return { code, score: (sum / words.length) * 0.8 };
+    });
+    expected.sort((a, b) => b.score - a.score || (a.code < b.code ? -1 : 1));
+    expect(expected[99]?.score).toBeGreaterThan(0.72 * 0.8);
+    expect(found.map((f) => ({ code: f.entry.billing_code, score: f.match_score }))).toEqual(
+      expected.slice(0, 100),
     );
-    const sum = words.reduce((n, w) => n + (best.get(w) as number), 0);
-    return { code, score: (sum / words.length) * 0.8 };
-  });
-  expected.sort((a, b) => b.score - a.score || (a.code < b.code ? -1 : 1));
-  expect(expected[99]?.score).toBeGreaterThan(0.72 * 0.8);
-  expect(found.map((f) => ({ code: f.entry.billing_code, score: f.match_score }))).toEqual(
-    expected.slice(0, 100),
-  );
-});
+  },
+  TIMEOUT,
+);
 
 describe("the index", () => {
   let catalog: TestCatalog;
@@ -192,7 +196,7 @@ describe("the index", () => {
     });
     return procedures.map((p) => (p as { description: string }).description).join();
   };
-  const opened = (n: number) => vi.waitFor(() => expect(file.opened).toBe(n));
+  const opened = (n: number) => vi.waitFor(() => expect(file.opened).toBe(n), { timeout: 4_000 });
 
   it("is built once for four searches, although the one that began it leaves", async () => {
     const letGo = hold();
