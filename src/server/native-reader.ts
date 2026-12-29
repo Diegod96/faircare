@@ -495,8 +495,9 @@ export function quantile(sorted: readonly number[], q: number) {
 function createCohort(query: CompareQuery) {
   const failing = createGate(query, PRICE_GATES);
   const relaxed = relaxedDimensions(query).map((dim) => ({ dim, at: column("prices", dim) }));
-  const files = new Map<string, { runs: [number, number][]; badges: Map<string, Badge> }>();
   type Badge = ComparisonRows["badges"][number];
+  /** Per file: how many rates have each amount, and the values its relaxed fields took. */
+  const files = new Map<string, { counts: Map<number, number>; values: Set<string | null>[] }>();
 
   return {
     add(rows: unknown[][]) {
@@ -505,21 +506,25 @@ function createCohort(query: CompareQuery) {
         const mrf_id = String(row[FILE]);
         let file = files.get(mrf_id);
         if (!file) {
-          file = { runs: [], badges: new Map() };
+          file = { counts: new Map(), values: relaxed.map(() => new Set()) };
           files.set(mrf_id, file);
         }
-        file.runs.push([Number(row[CENTS]), Number(row[PRICE_COUNT])]);
-        for (const { dim, at } of relaxed) {
-          const value = row[at] as string | null;
-          file.badges.set(JSON.stringify([dim, value]), { mrf_id, dim, value });
+        const cents = Number(row[CENTS]);
+        file.counts.set(cents, (file.counts.get(cents) ?? 0) + Number(row[PRICE_COUNT]));
+        for (const [i, { at }] of relaxed.entries()) {
+          file.values[i]?.add(row[at] as string | null);
         }
       }
     },
 
     rows(campuses: NativeJson["sources.json"]["campuses"]) {
       let eligible = 0;
-      const priced = [...files].map(([mrf_id, { runs }]) => {
-        runs.sort(([a], [b]) => a - b);
+      const priced = [...files].map(([mrf_id, { counts }]) => {
+        // A typed array sorts its numbers without calling back for each pair.
+        const runs = Array.from(
+          Float64Array.from(counts.keys()).sort(),
+          (cents): [number, number] => [cents, counts.get(cents) as number],
+        );
         const count = runs.reduce((sum, [, n]) => sum + n, 0);
         eligible += count;
         const middle =
@@ -558,7 +563,11 @@ function createCohort(query: CompareQuery) {
       return {
         eligible,
         prices,
-        badges: [...files.values()].flatMap((f) => [...f.badges.values()]),
+        badges: [...files].flatMap(([mrf_id, { values }]) =>
+          relaxed.flatMap(({ dim }, i) =>
+            Array.from(values[i] ?? [], (value): Badge => ({ mrf_id, dim, value })),
+          ),
+        ),
       };
     },
   };

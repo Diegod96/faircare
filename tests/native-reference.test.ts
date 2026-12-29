@@ -418,6 +418,74 @@ describe("text after a byte order mark", () => {
   );
 });
 
+describe("a cohort with repeated prices", () => {
+  it(
+    "counts them like DuckDB, over even and odd counts and a null in a relaxed field",
+    async () => {
+      const [items, itemCodes, rates]: unknown[][][] = [[], [], []];
+      // Per file, its amounts. Each repeats across settings, classes, methods and modifiers.
+      const files = {
+        M1: [300, 100, 100, 200, 300, 100],
+        M2: [100, 200, 200, 100, 300, 200, 200],
+      };
+      for (const [mrf, amounts] of Object.entries(files)) {
+        for (const [n, amount] of amounts.entries()) {
+          const id = `${mrf}-repeat-${n}`;
+          const setting = SETTINGS[n % 2];
+          items?.push([id, mrf, "repeated", setting, null, "CPT:55555", null, null]);
+          itemCodes?.push([id, "CPT", "55555", "CPT", "2026", "public_domain"]);
+          rates?.push([
+            ...[`${id}-r`, id, BILLING_CLASSES[n % 3 ? 0 : 1], "negotiated_dollar"],
+            ...[n % 3 === 1 ? null : "fee_schedule", n % 4 === 2 ? "26" : null],
+            ...["synthetic_payer_a", "commercial", `${amount}.00`, null, null, null],
+          ]);
+        }
+      }
+      const add = <T extends { rows: unknown[][] }>(table: T, more: unknown[][] = []) => ({
+        ...table,
+        rows: [...table.rows, ...more],
+      });
+      const dir = mkdtempSync(join(tmpdir(), "faircare-native-repeat-"));
+      const db = await createDb();
+      try {
+        await buildWorkedFixture(dir, {
+          tableOverrides: {
+            ...PARITY_TABLES,
+            items: add(PARITY_TABLES.items, items),
+            item_codes: add(PARITY_TABLES.item_codes, itemCodes),
+            rates: add(PARITY_TABLES.rates, rates),
+          } as typeof PARITY_TABLES,
+        });
+        const snapshot = loadManifest(dir);
+        writeFileSync(join(dirname(snapshot.files.rates), POLICY_LOOKUPS_FILENAME), "{}");
+        const root = join(dir, "releases");
+        const catalog = memoryCatalog();
+        await admitNative(catalog, root, await packSmall(snapshot, root), null);
+        const readers = [duckDbReader(db, snapshot), nativeReader(catalog, root)];
+        const path = comparePath({
+          ...CPT_00200,
+          billing_code: "55555",
+          tier: "relaxed",
+          relaxed_dimensions: [...POLICY.relaxable_fields],
+        });
+        const [expected, actual] = await Promise.all(
+          readers.map((reader) => answerCase({ reader }, { name: "repeated", path })),
+        );
+        expect(JSON.stringify(actual)).toBe(JSON.stringify(expected));
+        const { hospitals } = (expected as { body: ComparisonResult }).body;
+        const counts = new Map(hospitals.map((h) => [h.mrf_id, h.eligible_row_count]));
+        expect([counts.get("M1"), counts.get("M2")]).toEqual([6, 7]);
+        const badges = hospitals.find((h) => h.mrf_id === "M1")?.relaxed_badges ?? [];
+        expect(badges.some((badge) => badge.includes("methodology"))).toBe(true);
+      } finally {
+        db.closeSync();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+});
+
 describe.each(SEEDS)("generated snapshot %i", (seed) => {
   let scratch: string;
   let db: DuckDBInstance;
