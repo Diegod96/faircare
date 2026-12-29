@@ -84,14 +84,34 @@ FAIRCARE_PARITY_PG=<container> pnpm vitest run tests/native --maxWorkers=1
 
 Start the container as described in [Release parity](release-parity.md#candidate-reader). With it, every seventh hand-worked case runs on Postgres and the rest on the stand-in only.
 
-To open the app in a browser on this reader, pack in one process and serve in another. The packer prints the digest. The snapshot needs a `financial-aid-lookups.json`, which can be `{}`.
+The process test blocks every DuckDB module and also lists the libraries that the process really loaded. Its positive controls show that the block stops each kind of import, that the list names DuckDB when the block is off and DuckDB is loaded, and that the server alone loads none.
+
+`FAIRCARE_PARITY_READER=native`, together with `FAIRCARE_PARITY_PG`, runs the [browser suite](browser-tests.md) on this reader. Only tests read it.
 
 ```sh
-pnpm build
-pnpm tsx src/cli/native-packer.ts <data directory> <release root>
-FAIRCARE_NATIVE_ROOT=<release root> FAIRCARE_NATIVE_DIGEST=<digest> FAIRCARE_PARITY_PG=<container> \
-  PORT=<free port> node --import tsx --import ./tests/native-block-duckdb.mjs e2e/serve-native.ts
+FAIRCARE_PARITY_READER=native FAIRCARE_PARITY_PG=<container> FAIRCARE_BROWSER_PORT=<free port> \
+  pnpm test:browser --workers=1
 ```
+
+`e2e/build-native.ts` packs the fixture and deletes the snapshot. `e2e/serve-native.ts` then serves the release in another process with DuckDB blocked, and prints how many DuckDB libraries it loaded when it stops. The separate apps that two specs open use the native reader as well, but inside the test process, which has DuckDB loaded because it builds their snapshots.
+
+## Use in code
+
+```ts
+import { admitNative } from "../src/cli/native-release.js";
+import { NATIVE_CATALOG_DDL } from "../src/server/native-format.js";
+import { nativeReader } from "../src/server/native-reader.js";
+import { createReaderApp } from "../src/server/routes.js";
+
+// One statement per call, any connection. `rows` are objects by column name.
+const client = { query: async (sql: string, params?: unknown[], signal?: AbortSignal) => ({ rows }) };
+// Once per database, with whatever runs a script of several statements: NATIVE_CATALOG_DDL
+await admitNative(client, root, digest, null); // `null`: nothing is active yet
+const app = createReaderApp({ reader: nativeReader(client, root), loadPolicyConfig, cms70 });
+await app.request("/api/health");
+```
+
+Pack beforehand in another process: `pnpm tsx src/cli/native-packer.ts <data directory> <release root>` prints the digest. The snapshot needs a `financial-aid-lookups.json`, which can be `{}`. For the next release pass the active publication ID instead of `null`. For a rollback also pass a new ID as the fifth argument.
 
 ## Not shown yet
 

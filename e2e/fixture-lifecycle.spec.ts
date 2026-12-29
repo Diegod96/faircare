@@ -8,6 +8,7 @@ import { createInterface } from "node:readline";
 import { expect, test } from "@playwright/test";
 import { loadManifest } from "../src/server/manifest.js";
 import { buildWorkedFixture } from "../tests/fixtures/worked-comparison/build-fixture.js";
+import { NATIVE } from "../tests/native-catalog.js";
 import { PG_CONTAINER } from "../tests/release-candidate-pg.js";
 import { closeLoopback, listenOnLoopback } from "./fixtures/loopback";
 import { openReader } from "./fixtures/reader";
@@ -313,6 +314,7 @@ const serverTest = test.extend<{
 
 serverTest.describe("the candidate server started directly", () => {
   serverTest.skip(!PG_CONTAINER, "Needs the disposable Postgres container");
+  serverTest.skip(NATIVE, "Tests format v1's server, which this run does not use");
   serverTest.skip(process.platform === "win32", "Uses POSIX signals and a shell script");
 
   serverTest(

@@ -8,7 +8,15 @@ import {
 } from "../src/server/native-format.js";
 import type { CatalogClient } from "../src/server/release-files.js";
 import { sha256Hex } from "../src/server/release-format.js";
-import { createTestDatabase } from "./release-candidate-pg.js";
+import { createTestDatabase, PG_CONTAINER } from "./release-candidate-pg.js";
+
+const { FAIRCARE_PARITY_READER } = process.env;
+if (FAIRCARE_PARITY_READER && (FAIRCARE_PARITY_READER !== "native" || !PG_CONTAINER)) {
+  // Never quietly test another reader than the one that was asked for.
+  throw new Error("FAIRCARE_PARITY_READER can only be native, and needs FAIRCARE_PARITY_PG");
+}
+/** Points the browser suite at the native reader instead of format v1's. */
+export const NATIVE = Boolean(FAIRCARE_PARITY_READER);
 
 /** A catalog, and the faults that tests cause in it. Every edit replaces plain text. */
 export type TestCatalog = CatalogClient & {
