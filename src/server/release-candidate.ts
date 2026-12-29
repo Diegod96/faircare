@@ -69,19 +69,32 @@ async function guard<T>(work: () => Promise<T>): Promise<T> {
   }
 }
 
+/** Kept apart from other failures so that `all` never reports it in place of one. */
+class CancelledError extends ReleaseUnavailableError {}
+
 /**
  * Called before each step of a read, so that no more work starts once the caller has gone. A step
  * already running finishes and is cleaned up. The signal's reason can be anything, so it is dropped.
  */
 function checkAbort(signal: AbortSignal | undefined) {
-  if (signal?.aborted) throw new ReleaseUnavailableError("The request was cancelled");
+  if (signal?.aborted) throw new CancelledError("The request was cancelled");
 }
 
-/** The same connection, except that it starts no statement once the caller has gone. */
-const stoppable = (conn: DuckDBConnection, signal: AbortSignal | undefined) =>
+/**
+ * The same connection, except that once the caller has gone it starts no statement and hands over no
+ * rows. Other results pass, because a prepared statement must reach the code that destroys it.
+ */
+const stoppable = (conn: DuckDBConnection, signal: AbortSignal) =>
   new Proxy(conn, {
     get(target, name) {
       checkAbort(signal);
+      if (name === "runAndReadAll") {
+        return async (...args: Parameters<DuckDBConnection["runAndReadAll"]>) => {
+          const result = await target.runAndReadAll(...args);
+          checkAbort(signal);
+          return result;
+        };
+      }
       const member = Reflect.get(target, name);
       return typeof member === "function" ? member.bind(target) : member;
     },
@@ -99,23 +112,29 @@ async function readFrom<T>(
   acceptsSize: (size: number) => boolean,
   use: (read: (offset: number, bytes: number) => Promise<Buffer>, size: number) => Promise<T>,
 ) {
+  checkAbort(signal);
   const path = join(await realpath(root), digest, name);
   // Never follow a link in the last component or block on a pipe.
   const flags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
   checkAbort(signal);
   const file = await open(path, flags);
+  let result: T;
   try {
+    checkAbort(signal);
     const stat = await file.stat();
     if (!stat.isFile() || !acceptsSize(stat.size)) {
       throw new ReleaseUnavailableError("A release file has the wrong size or type");
     }
     // The directory can be a link too. Checked after opening, against the file that was opened, so
     // swapping the directory around the open is caught.
-    const inside = (await realpath(path)) === path && (await lstat(path));
+    checkAbort(signal);
+    const real = await realpath(path);
+    checkAbort(signal);
+    const inside = real === path && (await lstat(path));
     if (!inside || inside.ino !== stat.ino || inside.dev !== stat.dev) {
       throw new ReleaseUnavailableError("A release file is outside its release");
     }
-    return await use(async (offset, bytes) => {
+    result = await use(async (offset, bytes) => {
       checkAbort(signal);
       const data = Buffer.alloc(bytes);
       const { bytesRead } = await file.read(data, 0, bytes, offset);
@@ -126,6 +145,8 @@ async function readFrom<T>(
   } finally {
     await file.close();
   }
+  checkAbort(signal);
+  return result;
 }
 
 function verified(data: Buffer, sha256: string) {
@@ -148,9 +169,16 @@ const readVerified = (
     async (read) => verified(await read(0, bytes), sha256),
   );
 
-/** `Promise.all`, except that a failure waits for the rest, so cleanup cannot race their work. */
+/**
+ * `Promise.all`, except that a failure waits for the rest, so cleanup cannot race their work, and
+ * that a cancellation is reported only if nothing else failed.
+ */
 async function all<T extends readonly unknown[]>(work: T) {
-  await Promise.allSettled(work);
+  for (const settled of await Promise.allSettled(work)) {
+    if (settled.status === "rejected" && !(settled.reason instanceof CancelledError)) {
+      throw settled.reason;
+    }
+  }
   return Promise.all(work);
 }
 
@@ -498,18 +526,18 @@ function openRelease(
       const path = (copy: Copy) => join(temporary, copy);
       try {
         await all(
-          copies.map(async (copy) => {
-            const data = await readVerified(location, copy, manifest.copies[copy]);
-            checkAbort(signal);
-            await writeFile(path(copy), data);
-          }),
+          copies.map(async (copy) =>
+            writeFile(path(copy), await readVerified(location, copy, manifest.copies[copy])),
+          ),
         );
         checkAbort(signal);
         const tables = copies.filter(
           (c) => c.endsWith(".parquet") && c !== "catalog-lists.parquet",
         );
-        return await withConnection(await engine(), async (connection) => {
-          const conn = stoppable(connection, signal);
+        const db = await engine();
+        checkAbort(signal);
+        return await withConnection(db, async (connection) => {
+          const conn = signal ? stoppable(connection, signal) : connection;
           for (const copy of tables) await loadCopy(conn, path(copy));
           const financial_aid_policies = path("financial_aid_policies.parquet");
           return fn(conn, { files: { financial_aid_policies } }, path);

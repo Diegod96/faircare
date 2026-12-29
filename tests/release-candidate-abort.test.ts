@@ -32,6 +32,7 @@ const work = vi.hoisted(() => {
     nothing,
     at: nothing,
     open: 0,
+    closed: 0,
     async start(name: string) {
       steps.push(name);
       await work.at(name, steps.length - 1);
@@ -42,9 +43,21 @@ vi.mock("node:fs/promises", async (original) => {
   const fs = await original<typeof import("node:fs/promises")>();
   return {
     ...fs,
+    realpath: async (path: string) => {
+      await work.start(`realpath ${basename(path)}`);
+      return fs.realpath(path);
+    },
+    lstat: async (path: string) => {
+      await work.start(`lstat ${basename(path)}`);
+      return fs.lstat(path);
+    },
     mkdtemp: async (prefix: string) => {
       await work.start("mkdtemp");
       return fs.mkdtemp(prefix);
+    },
+    rm: async (...args: Parameters<typeof fs.rm>) => {
+      await work.start("clean up");
+      return fs.rm(...args);
     },
     writeFile: async (...args: Parameters<typeof fs.writeFile>) => {
       await work.start("copy");
@@ -56,14 +69,34 @@ vi.mock("node:fs/promises", async (original) => {
       const file = await fs.open(...args);
       work.open++;
       const close = file.close.bind(file);
+      const stat = file.stat.bind(file);
       const read = file.read.bind(file) as (...args: unknown[]) => Promise<unknown>;
       return Object.assign(file, {
-        close: () => close().finally(() => work.open--),
+        close: async () => {
+          await work.start(`close ${name}`);
+          await close();
+          work.open--;
+          work.closed++;
+        },
+        stat: async () => {
+          await work.start(`stat ${name}`);
+          return stat();
+        },
         read: async (...args: unknown[]) => {
           await work.start(`read ${name}`);
           return read(...args);
         },
       });
+    },
+  };
+});
+vi.mock("../src/server/policy-lookups.js", async (original) => {
+  const lookups = await original<typeof import("../src/server/policy-lookups.js")>();
+  return {
+    ...lookups,
+    loadPolicyLookupFailures: (...args: Parameters<typeof lookups.loadPolicyLookupFailures>) => {
+      void work.start("sidecar");
+      return lookups.loadPolicyLookupFailures(...args);
     },
   };
 });
@@ -125,7 +158,10 @@ beforeAll(async () => {
 let scratch: string;
 let temporary: string;
 let app: App;
+let coldApp: () => App;
 let connections: number;
+/** Statements still prepared when their connection closed, which would destroy them unseen. */
+let undestroyed: number;
 beforeEach(async () => {
   let root: string;
   ({ scratch, temporary, root } = releaseRoot());
@@ -139,9 +175,17 @@ beforeEach(async () => {
       return catalog.query(...args);
     },
   };
-  app = appOn({ reader: candidateReader(client, root) });
+  // Each new reader starts its own engine on its first read.
+  coldApp = () => appOn({ reader: candidateReader(client, root) });
+  app = coldApp();
 
   connections = 0;
+  undestroyed = 0;
+  const create = DuckDBInstance.create.bind(DuckDBInstance);
+  vi.spyOn(DuckDBInstance, "create").mockImplementation(async (...args) => {
+    await work.start("engine");
+    return create(...args);
+  });
   const { connect } = DuckDBInstance.prototype;
   vi.spyOn(DuckDBInstance.prototype, "connect").mockImplementation(async function (
     this: DuckDBInstance,
@@ -149,18 +193,38 @@ beforeEach(async () => {
     await work.start("connect");
     const conn = await connect.call(this);
     connections++;
-    const statement =
-      (name: "prepare" | "run" | "runAndReadAll") =>
-      async (...args: [string]) => {
-        await work.start(name);
-        return conn[name](...args);
-      };
+    const prepared = new Set<unknown>();
     return {
-      prepare: statement("prepare"),
-      run: statement("run"),
-      runAndReadAll: statement("runAndReadAll"),
+      async prepare(sql: string) {
+        await work.start("prepare");
+        const statement = await conn.prepare(sql);
+        prepared.add(statement);
+        const destroy = statement.destroySync.bind(statement);
+        return Object.assign(statement, {
+          destroySync() {
+            prepared.delete(statement);
+            destroy();
+          },
+        });
+      },
+      async run(sql: string) {
+        await work.start("run");
+        return conn.run(sql);
+      },
+      async runAndReadAll(...args: Parameters<typeof conn.runAndReadAll>) {
+        await work.start("runAndReadAll");
+        const result = await conn.runAndReadAll(...args);
+        const convert = result.getRowObjectsJS.bind(result);
+        return Object.assign(result, {
+          getRowObjectsJS() {
+            void work.start("convert");
+            return convert();
+          },
+        });
+      },
       closeSync() {
         connections--;
+        undestroyed += prepared.size;
         conn.closeSync();
       },
     } as unknown as typeof conn;
@@ -186,7 +250,7 @@ function deferred() {
 }
 
 const expectClosed = () =>
-  expect([work.open, connections, readdirSync(temporary)]).toEqual([0, 0, []]);
+  expect([work.open, connections, undestroyed, readdirSync(temporary)]).toEqual([0, 0, 0, []]);
 
 /** Answers a connected request exactly and returns how many steps it took. */
 async function expectExact(route: Route) {
@@ -196,24 +260,43 @@ async function expectExact(route: Route) {
   return work.steps.length - before;
 }
 
+/** What `steps` starts besides cleaning up, which always happens. */
+const started = (steps: string[]) => steps.filter((step) => !/^(close |clean up$)/.test(step));
+
 describe("a client that has gone", () => {
-  it.each(routes)("starts no step of %s after the one it left at", async (route) => {
-    const total = await expectExact(route);
-    expect(work.steps.filter((step) => step === "query")).toHaveLength(1);
-    for (let last = 0; last < total; last++) {
-      const client = new AbortController();
-      work.steps.length = 0;
-      work.at = (_, index) => {
-        if (index === last) client.abort();
-      };
-      const at = `step ${last} of ${total}`;
-      expect(await send(app, route, client.signal), at).toEqual(UNAVAILABLE);
-      expect(work.steps, at).toHaveLength(last + 1);
-      expectClosed();
-    }
-    work.at = work.nothing;
-    expect(await expectExact(route)).toBe(total);
-  });
+  it.each(routes)(
+    "starts no step of %s after the one it left at",
+    async (route) => {
+      const total = await expectExact(route);
+      expect(work.steps.filter((step) => step === "query")).toHaveLength(1);
+      for (let last = 0; last < total; last++) {
+        const client = new AbortController();
+        let left = "";
+        work.steps.length = 0;
+        work.at = (name, index) => {
+          // A conversion runs in one go with what follows it, so no abort can arrive in between.
+          if (index !== last || name === "convert") return;
+          left = name;
+          client.abort();
+        };
+        app = coldApp();
+        const answer = await send(app, route, client.signal);
+        expectClosed();
+        if (!left) {
+          expect(answer).toEqual(expected[route]);
+          continue;
+        }
+        const at = `left at ${left}, step ${last} of ${total}`;
+        expect(answer, at).toEqual(UNAVAILABLE);
+        expect(started(work.steps.slice(last + 1)), at).toEqual([]);
+      }
+      work.at = work.nothing;
+      app = coldApp();
+      expect(await expectExact(route)).toBe(total);
+      await expectExact(route);
+    },
+    60_000,
+  );
 
   it.each([
     ["no reason", () => AbortSignal.abort()],
@@ -261,27 +344,98 @@ describe("a client that has gone", () => {
       const before = work.steps.length;
       go.resolve();
       expect(await leaving).toEqual(UNAVAILABLE);
-      expect(work.steps).toHaveLength(before);
+      expect(started(work.steps.slice(before))).toEqual([]);
       expect(work.steps.filter((step) => step === "query")).toHaveLength(2);
       expectClosed();
       await expectExact("brief");
     },
   );
 
-  it("does not hide a bug in the step that was running", async () => {
+  it("connects neither half of a catalog read that waits for the engine another request shares", async () => {
     const client = new AbortController();
-    const printed = captureOutput();
+    const reached = deferred();
+    const go = deferred();
     work.at = (name) => {
-      if (name !== "connect") return;
-      client.abort();
-      throw new TypeError("canary");
+      if (name !== "engine") return;
+      reached.resolve();
+      return go.promise;
     };
-    expect(await send(app, "compare", client.signal)).toEqual({
-      status: 500,
-      body: "Internal Server Error",
-    });
-    expect(printed()).toEqual([["[faircare] Unexpected TypeError in /api/compare"]]);
+    const leaving = send(app, "catalog", client.signal);
+    await reached.promise;
+    const staying = send(app, "catalog");
+    // Both halves of both requests have their copies and wait for the one engine.
+    await vi.waitFor(() => expect(work.steps.filter((s) => s === "copy")).toHaveLength(6));
+    client.abort();
+    go.resolve();
+    expect(await leaving).toEqual(UNAVAILABLE);
+    expect(await staying).toEqual(expected.catalog);
+    expect(work.steps.filter((step) => step === "engine")).toHaveLength(1);
+    expect(work.steps.filter((step) => step === "connect")).toHaveLength(2);
     expectClosed();
+    await expectExact("catalog");
+  });
+
+  const canary = () => new TypeError("canary /private/path");
+  const BUG = { status: 500, body: "Internal Server Error" };
+
+  it.each(["engine", "connect", "prepare", "run", "runAndReadAll", "stat hospitals.parquet"])(
+    "does not hide a bug in the %s that was running",
+    async (running) => {
+      const client = new AbortController();
+      const printed = captureOutput();
+      work.at = (name) => {
+        if (name !== running) return;
+        client.abort();
+        throw canary();
+      };
+      expect(await send(app, "compare", client.signal)).toEqual(BUG);
+      expect(printed()).toEqual([["[faircare] Unexpected TypeError in /api/compare"]]);
+      expectClosed();
+    },
+  );
+
+  // The catalog reads two files in one half and one in the other, so these cover both levels.
+  describe.each([
+    ["catalog", "mrf_to_ccn.parquet", 3],
+    ["catalog", "quality_measures.parquet", 3],
+    ["catalog", "catalog-lists.parquet", 3],
+    ["compare", "mrf_sources.parquet", 6],
+    ["compare", "quality_measures.parquet", 6],
+  ] as const)("while %s opens %s beside its other files", (route, failing, files) => {
+    it.each([
+      ["a bug", "before", canary, BUG],
+      ["a bug", "after", canary, BUG],
+      ["a missing file", "before", undefined, UNAVAILABLE],
+      ["a missing file", "after", undefined, UNAVAILABLE],
+    ] as const)("reports %s there %s the others stop", async (_, when, error, answer) => {
+      const client = new AbortController();
+      const printed = captureOutput();
+      const opened = deferred();
+      const failed = deferred();
+      const closed = work.closed;
+      let opening = 0;
+      work.at = async (name) => {
+        if (!name.startsWith("open ")) return;
+        if (++opening === files) {
+          client.abort();
+          opened.resolve();
+        }
+        await opened.promise;
+        if (name === `open ${failing}`) {
+          while (when === "after" && work.closed < closed + files - 1) {
+            await new Promise((next) => setImmediate(next));
+          }
+          failed.resolve();
+          throw error?.() ?? Object.assign(new Error("canary"), { syscall: "open" });
+        }
+        if (when === "before") await failed.promise;
+      };
+      expect(await send(app, route, client.signal)).toEqual(answer);
+      const bug = [`[faircare] Unexpected TypeError in /api/${route}`];
+      expect(printed()).toEqual(error ? [bug] : []);
+      expect(work.steps.filter((step) => /^(copy|engine|connect)$/.test(step))).toEqual([]);
+      expectClosed();
+    });
   });
 
   it("still gets 400 for a request that fails its schema", async () => {
