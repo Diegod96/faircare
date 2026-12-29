@@ -9,6 +9,7 @@ import type {
   HospitalResult,
   InsuranceMode,
   QualityMeasure,
+  RelaxableField,
 } from "./schemas.js";
 
 const BASIS_LABEL: Record<AmountBasis, string> = {
@@ -20,6 +21,93 @@ const BASIS_LABEL: Record<AmountBasis, string> = {
   deidentified_min: "de-identified minimum negotiated rate",
   deidentified_max: "de-identified maximum negotiated rate",
 };
+
+/** The comparison policy's overlap note, in plain words. The policy value itself never changes. */
+export const qualityNoteText = (note: string) =>
+  note === POLICY.quality_overlap_note ? "These scores are too close to tell apart" : note;
+
+/** Plain names for the fields a relaxed comparison may let differ. */
+export const RELAXABLE_WORDS: Record<RelaxableField, string> = {
+  setting: "care setting",
+  billing_class: "which fees are included",
+  methodology: "how the rate was set",
+  modifiers: "billing modifiers",
+  drug_unit: "drug unit",
+  drug_type: "drug unit type",
+  code_set_signature: "what is bundled in",
+};
+
+/** Server badges look like `methodology: case rate (requested fee schedule)`. */
+export function plainBadge(badge: string): string {
+  const m = /^(\w+): (.*) \(requested (.*)\)$/.exec(badge);
+  if (!m) return badge;
+  const [, dim = "", value = "", requested = ""] = m;
+  const name = Object.hasOwn(RELAXABLE_WORDS, dim) ? RELAXABLE_WORDS[dim as RelaxableField] : dim;
+  const show = (v: string) => (v === "null" ? "not specified" : v);
+  if ((dim === "drug_unit" || dim === "drug_type") && requested === "null") {
+    return `${name}: ${show(value)}`;
+  }
+  return `${name}: ${show(value)} (you asked for ${show(requested)})`;
+}
+
+const listWords = (words: readonly string[]) =>
+  words.length < 2 ? words.join("") : `${words.slice(0, -1).join(", ")} and ${words.at(-1)}`;
+
+const MONTHS = [
+  "January",
+  "February",
+  "March",
+  "April",
+  "May",
+  "June",
+  "July",
+  "August",
+  "September",
+  "October",
+  "November",
+  "December",
+];
+const ISO_DAY = /^(\d{4})-(0[1-9]|1[0-2])-(\d{2})/;
+
+/** "Nov 1, 2026", read from the text so no time zone can move the day. The spaces never wrap. */
+export function formatDay(value: string): string {
+  const [, year, month, day] = ISO_DAY.exec(value) ?? [];
+  if (!year) return value;
+  return `${MONTHS[Number(month) - 1]?.slice(0, 3)}\u00a0${Number(day)},\u00a0${year}`;
+}
+
+/** "July 2023 to June 2025". A month and its year never wrap apart. */
+export function formatReportingPeriod(period: string): string {
+  return period
+    .split(/\.\.|\//)
+    .map((part) => {
+      const [, year, month] = ISO_DAY.exec(part) ?? [];
+      return year ? `${MONTHS[Number(month) - 1]}\u00a0${year}` : part;
+    })
+    .join(" to ");
+}
+
+const ordinal = (n: number) => {
+  const s = ["th", "st", "nd", "rd"];
+  const v = n % 100;
+  return `${n}${s[(v - 20) % 10] ?? s[v] ?? s[0]}`;
+};
+
+/** "2nd lowest of 5 price files". The server's rank is (position − 1) ÷ (files − 1). */
+export function priceRankText(rank: number, files: number, tied: boolean): string {
+  const position = Math.round(rank * (files - 1)) + 1;
+  const place =
+    position === 1
+      ? "Lowest"
+      : position === files && !tied
+        ? "Highest"
+        : `${ordinal(position)} lowest`;
+  return `${place} of ${files} price files${tied ? " (tied)" : ""}`;
+}
+
+/** Whether another price file has the same rank, which the server gives to equal prices. */
+export const rankTied = (h: HospitalResult, all: readonly HospitalResult[]) =>
+  all.some((o) => o.mrf_id !== h.mrf_id && o.price_percentile_rank === h.price_percentile_rank);
 
 const usdFormat = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
 const usd = (n: number) => usdFormat.format(n);
@@ -49,7 +137,7 @@ function describeScore(q: QualityMeasure): string {
   const suffix = {
     stars_1_to_5: " of 5 stars",
     percent: "%",
-    ratio: " (ratio)",
+    ratio: "",
     rate_per_1000: " per 1,000",
     linear_mean_0_100: " of 100",
   }[q.score_unit];
@@ -57,7 +145,7 @@ function describeScore(q: QualityMeasure): string {
   const score = `${raw && Number(raw) === q.score_numeric ? raw : q.score_numeric}${suffix}`;
   const ci =
     q.lower_estimate !== null && q.higher_estimate !== null
-      ? ` (interval ${q.lower_estimate}${suffix}–${q.higher_estimate}${suffix})`
+      ? ` (likely range ${q.lower_estimate}${suffix} to ${q.higher_estimate}${suffix})`
       : "";
   return `${score}${ci}, ${q.direction === "lower_is_better" ? "lower" : "higher"} is better`;
 }
@@ -141,8 +229,8 @@ export function buildBriefClaims(
       pinned(
         ID.relaxedTier,
         "caveat",
-        "Relaxed comparability: these fields were not required to match exactly: " +
-          `${comparison.relaxed_dimensions.join(", ")}. Some rates may not be like-for-like.`,
+        `Prices may differ in ${listWords(comparison.relaxed_dimensions.map((d) => RELAXABLE_WORDS[d]))}. ` +
+          "Some rates may not be like-for-like.",
       ),
     );
   }
@@ -190,8 +278,8 @@ export function buildBriefClaims(
       pinned(
         ID.singlePriceSource,
         "cohort_notice",
-        `Only one hospital price file had a comparable ${basis} for ${code}, so there is no ` +
-          "comparison or percentile rank.",
+        `Only one hospital price file had a comparable ${basis} for ${code}, so there is ` +
+          "nothing to compare it with.",
       ),
     );
   } else if (!unranked) {
@@ -223,7 +311,7 @@ export function buildBriefClaims(
 
     const rated = comparison.hospitals.filter((h) => h.quality?.score_numeric != null);
     const scope = rated[0]?.quality?.scope;
-    const period = `${label}, ${query.reporting_period} (CMS${scope ? `, ${scope.replace("_", "-")}` : ""})`;
+    const period = `${label}, ${formatReportingPeriod(query.reporting_period)} (CMS${scope ? `, ${scope.replace("_", "-")}` : ""})`;
     if (comparison.rated_ccn_count >= 2 && comparison.quality_distinguishable) {
       const byQuality = [...rated].sort(
         (a, b) =>
@@ -286,7 +374,7 @@ export function buildBriefClaims(
         claim({
           id: ID.qualityIndistinguishable,
           kind: "quality_indistinguishable",
-          text: `${period}: ${POLICY.quality_overlap_note}; confidence intervals overlap for ${joinNames(flagged)}.`,
+          text: `${period}: ${qualityNoteText(POLICY.quality_overlap_note)}. The likely ranges overlap for ${joinNames(flagged)}.`,
           required_comparison_fact: true,
           pinned: true,
           requires: caveatIds,
@@ -327,7 +415,16 @@ export function buildBriefClaims(
       claim({
         id: ID.hospital(h.ccn),
         kind: "hospital_summary",
-        text: describeHospital(h, basis, label, siblings, query.reporting_period, unranked),
+        text: describeHospital(
+          h,
+          basis,
+          label,
+          siblings,
+          query.reporting_period,
+          unranked,
+          comparison,
+          all,
+        ),
         ccn: h.ccn,
         mrf_id: h.mrf_id,
         required_comparison_fact: false,
@@ -349,6 +446,8 @@ function describeHospital(
   siblings: readonly HospitalResult[],
   period: string,
   unranked: boolean,
+  comparison: ComparisonResult,
+  all: readonly HospitalResult[],
 ): string {
   const parts = [
     (unranked
@@ -356,25 +455,29 @@ function describeHospital(
       : `${h.hospital_name}: median ${basis} ${usd(h.mrf_median_usd)} `) +
       `(range ${usd(h.mrf_min_usd)}–${usd(h.mrf_max_usd)} across ${h.eligible_row_count} eligible rate${h.eligible_row_count === 1 ? "" : "s"})`,
   ];
-  if (!unranked && h.price_percentile_rank !== null) {
-    parts.push(
-      `price percentile rank ${Math.round(h.price_percentile_rank * 100)}% (0% is lowest)`,
-    );
+  if (!unranked && h.price_percentile_rank !== null && comparison.price_cohort_n >= 2) {
+    const tied = rankTied(h, all);
+    const rank = priceRankText(h.price_percentile_rank, comparison.price_cohort_n, tied);
+    parts.push(rank.replace(/^(Lowest|Highest)/, (word) => word.toLowerCase()));
   }
   parts.push(
     h.quality && h.quality.score_numeric != null
-      ? `CMS ${measureLabel}, ${period} (${h.quality.scope === "hospital_wide" ? "hospital-wide" : "procedure-specific"}): ${describeScore(h.quality)}`
-      : `no ${measureLabel} rating for this hospital in CMS data for ${period}`,
+      ? `CMS ${measureLabel}, ${formatReportingPeriod(period)} (${h.quality.scope === "hospital_wide" ? "hospital-wide" : "procedure-specific"}): ${describeScore(h.quality)}`
+      : `no ${measureLabel} rating for this hospital in CMS data for ${formatReportingPeriod(period)}`,
   );
-  if (!unranked && h.pareto_nondominated === true) parts.push("on the price–quality frontier");
+  if (!unranked && comparison.quality_distinguishable && h.pareto_nondominated === true) {
+    parts.push("not beaten on both price and quality");
+  }
   if (!unranked && h.pareto_nondominated === false) {
     parts.push(
       "another hospital has a lower price for the same rating or a better rating at no higher price",
     );
   }
-  if (h.quality_note) parts.push(h.quality_note);
+  if (h.quality_note) parts.push(qualityNoteText(h.quality_note).replace("These", "these"));
   if (siblings.length > 0) parts.push(`shares one price file with ${joinNames(siblings)}`);
-  if (h.relaxed_badges.length > 0) parts.push(`relaxed match: ${h.relaxed_badges.join(", ")}`);
+  if (h.relaxed_badges.length > 0) {
+    parts.push(`may differ: ${h.relaxed_badges.map(plainBadge).join(", ")}`);
+  }
   return `${parts.join("; ")}.`;
 }
 
@@ -427,7 +530,7 @@ export function buildApprovedScriptPrompts(
       prompt(
         "network_status",
         "In-network status",
-        "Is this hospital facility (its NPI/CCN) in-network for my exact plan name?",
+        "Is this hospital in-network for my exact plan name?",
         "Out-of-network facilities can bill far more than the negotiated rates shown here.",
       ),
       prompt(
@@ -467,7 +570,7 @@ export function buildApprovedScriptPrompts(
             prompt(
               `charity_care:${ccn}`,
               `Financial assistance at ${name}`,
-              `Am I eligible for ${name}'s financial assistance (charity care), and how do I apply?`,
+              "Am I eligible for financial assistance (charity care), and how do I apply?",
               charityWhy,
               url,
             ),
@@ -476,7 +579,7 @@ export function buildApprovedScriptPrompts(
           prompt(
             "charity_care",
             "Financial assistance",
-            "Am I eligible for the hospital's financial assistance (charity care), and how do I apply?",
+            "Am I eligible for financial assistance (charity care), and how do I apply?",
             charityWhy,
           ),
         ];

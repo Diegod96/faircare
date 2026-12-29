@@ -116,7 +116,9 @@ test("opens another link in the same tab, including one the first catalog page o
   await follow(page, linkTo(cash));
   await expect(heading).toBeFocused();
   await expect(insurance).toHaveValue("self_pay|self_pay");
-  await expect(summary).toContainText("Discounted cash price");
+  await expect(page.getByLabel("Comparison choices")).toContainText(
+    "Price type: Discounted cash price",
+  );
 
   const drg = {
     ...cpt,
@@ -225,7 +227,9 @@ test("saves, reopens and deletes comparisons by keyboard", async ({ page }) => {
   await save.press("Enter");
   await expect(page.getByText("already saved")).toBeVisible();
   await insurance.selectOption({ label: "Self-Pay / Uninsured" });
-  await expect(summary).toContainText("Discounted cash price");
+  await expect(page.getByLabel("Comparison choices")).toContainText(
+    "Price type: Discounted cash price",
+  );
   await save.press("Enter");
   await expect(saved).toHaveText("Saved comparisons (2)");
   const stored = await page.evaluate((key) => localStorage.getItem(key), SAVED_KEY);
@@ -243,7 +247,9 @@ test("saves, reopens and deletes comparisons by keyboard", async ({ page }) => {
   const cashItem = list.getByRole("listitem").filter({ hasText: "Self-Pay" });
   await cashItem.getByRole("link").press("Enter");
   await expect(heading).toBeFocused();
-  await expect(summary).toContainText("Discounted cash price");
+  await expect(page.getByLabel("Comparison choices")).toContainText(
+    "Price type: Discounted cash price",
+  );
   // Choosing the comparison that is already open still goes to it.
   await cashItem.getByRole("link").press("Enter");
   await expect(heading).toBeFocused();
@@ -328,7 +334,9 @@ for (const [problem, damaged] of [
     await expect(saved).toHaveText("Saved comparisons (1)");
     await saved.click();
     await list.getByRole("link", { name: "Good entry" }).click();
-    await expect(summary).toContainText("Discounted cash price");
+    await expect(page.getByLabel("Comparison choices")).toContainText(
+      "Price type: Discounted cash price",
+    );
   });
 }
 
@@ -394,7 +402,7 @@ test("treats reordered relaxed fields as the same comparison", async ({ page }) 
   for (const hash of [link, reordered]) {
     await page.goto("about:blank");
     await page.goto(`/${hash}`);
-    await expect(summary).toContainText("Relaxed: Care setting");
+    await expect(summary).toContainText("May differ: care setting");
     await save.click();
     await expect(page.getByText("already saved")).toBeVisible();
     await expect(saved).toHaveText("Saved comparisons (1)");
@@ -520,7 +528,9 @@ test("keeps hospital rows whole across printed pages", async ({
   await page.getByRole("button", { name: "Print", exact: true }).click();
   await expect.poll(() => prints(page)).toBe(1);
   await page.emulateMedia({ media: "print" });
-  await expect(page.getByText("On frontier", { exact: true }).first()).toBeAttached();
+  await expect(
+    page.getByText("Not beaten on both price and quality", { exact: true }).first(),
+  ).toBeAttached();
   // Ties and overlapping intervals make a one-line definition of the frontier wrong.
   await expect(
     page.getByText("both cheaper and better rated").filter({ visible: true }),
@@ -623,7 +633,7 @@ test("ignores repeated Print clicks while the sources load", async ({ page, base
 
 test("cancels a pending print when a choice changes", async ({ page, baseURL }) => {
   await stubPrint(page);
-  const { summary, insurance } = parts(page);
+  const { insurance } = parts(page);
   const sources = await hold(page, isProvenance(baseURL));
   const comparison = await hold(
     page,
@@ -644,7 +654,9 @@ test("cancels a pending print when a choice changes", async ({ page, baseURL }) 
   expect(await prints(page)).toBe(0);
   await expect(page.getByText("Loading price sources to print")).toHaveCount(0);
   comparison.release();
-  await expect(summary).toContainText("Discounted cash price");
+  await expect(page.getByLabel("Comparison choices")).toContainText(
+    "Price type: Discounted cash price",
+  );
   await expect(page.locator("[inert]")).toHaveCount(0);
   expect(await prints(page)).toBe(0);
   await button.click();

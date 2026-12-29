@@ -18,6 +18,7 @@ import {
   fetchComparison,
   fetchHealth,
   friendlyError,
+  loadError,
   SNAPSHOT_UPDATED_MESSAGE,
 } from "./api.js";
 import { BriefAndScripts } from "./components/BriefAndScripts.js";
@@ -30,11 +31,10 @@ import { ProvenancePanel } from "./components/ProvenancePanel.js";
 import { SavedComparisons, useSavedComparisons } from "./components/SavedComparisons.js";
 import { SearchControls } from "./components/SearchControls.js";
 import {
-  compareContextLabel,
+  contextFacts,
   deriveInitialParams,
   drugBillingKey,
   drugBillingOptions,
-  formatAmountBasis,
   formatPayer,
   formatRelaxableField,
   formatUsd,
@@ -50,7 +50,7 @@ import {
   syncParamsForProcedure,
   unrankedPrices,
 } from "./format.js";
-import { decodeComparison, isOffered } from "./saved.js";
+import { decodeComparison, isOffered, readTab, writeTab } from "./saved.js";
 
 // ---- Theme (System / Light / Dark) ----
 
@@ -82,7 +82,7 @@ function useTheme() {
 
 function ThemeSwitcher({ theme, onChange }: { theme: Theme; onChange: (t: Theme) => void }) {
   return (
-    <fieldset className="ml-auto inline-flex rounded-lg border border-slate-300 p-0.5 text-xs dark:border-slate-700 print:hidden">
+    <fieldset className="segmented ml-auto print:hidden">
       <legend className="sr-only">Color theme</legend>
       {(["system", "light", "dark"] as const).map((t) => (
         <button
@@ -90,11 +90,7 @@ function ThemeSwitcher({ theme, onChange }: { theme: Theme; onChange: (t: Theme)
           type="button"
           aria-pressed={theme === t}
           onClick={() => onChange(t)}
-          className={`min-h-8 rounded-md px-2.5 py-1 capitalize focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 ${
-            theme === t
-              ? "bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900"
-              : "text-slate-600 dark:text-slate-300"
-          }`}
+          className="segment capitalize"
         >
           {t}
         </button>
@@ -117,86 +113,85 @@ export function SyntheticDemoBanner() {
   );
 }
 
-/** State 4: always names the payer of the results still on screen, never the requested one. */
+/** State 4: always names what the results still on screen are, never only what was asked for. */
 export function PayerSwitchBanner(props: {
   displayedQuery: CompareParams;
   requestedQuery: CompareParams;
+  displayedName?: string;
+  requestedName?: string;
   paused?: boolean;
 }) {
-  const shown = formatPayer(
-    props.displayedQuery.payer_canonical,
-    props.displayedQuery.line_of_business,
-  );
-  const next = formatPayer(
-    props.requestedQuery.payer_canonical,
-    props.requestedQuery.line_of_business,
-  );
-  const previous = shown === next ? compareContextLabel(props.displayedQuery) : shown;
-  const label = props.paused
-    ? `Showing previous results for ${previous}. Comparison paused until you’re back online.`
-    : `Showing previous results for ${previous} while loading ${shown === next ? "your updated search" : next}…`;
+  const { displayedQuery: was, requestedQuery: asked } = props;
+  const shown = formatPayer(was.payer_canonical, was.line_of_business);
+  const next = formatPayer(asked.payer_canonical, asked.line_of_business);
+  const procedureChanged = !sameProcedure(was, asked);
+  const previous = procedureChanged
+    ? `Still showing ${props.displayedName ?? `${was.code_type} ${was.billing_code}`}.`
+    : shown === next
+      ? "Still showing your previous results."
+      : `Showing previous results for ${shown}`;
+  const loading = procedureChanged
+    ? (props.requestedName ?? `${asked.code_type} ${asked.billing_code}`)
+    : shown === next
+      ? "your updated search"
+      : next;
+  const label =
+    procedureChanged || shown === next
+      ? `${previous} ${
+          props.paused
+            ? `Loading ${loading} is paused until you’re back online.`
+            : `Loading ${loading}…`
+        }`
+      : props.paused
+        ? `${previous}. Comparison paused until you’re back online.`
+        : `${previous} while loading ${loading}…`;
   return (
     <p
       role="status"
       aria-live="polite"
-      className="sticky top-2 z-10 rounded-lg border border-sky-300 bg-sky-50 p-3 text-sm text-sky-900 shadow-sm dark:border-sky-700 dark:bg-sky-950 dark:text-sky-100"
+      className="sticky top-2 z-10 rounded-lg border border-sky-300 bg-sky-50 p-3 text-sm text-slate-900 shadow-sm dark:border-sky-700 dark:bg-sky-950 dark:text-slate-100"
     >
       {label}
     </p>
   );
 }
 
-export function SummaryChips({
-  comparison: c,
-  query,
-}: {
-  comparison: ComparisonResult;
-  query: CompareParams;
-}) {
+export function SummaryChips({ comparison: c }: { comparison: ComparisonResult }) {
   const sole = c.price_cohort_n === 1 ? (c.hospitals[0] ?? c.unrated_hospitals[0]) : undefined;
+  const hospitals = new Set([...c.hospitals, ...c.unrated_hospitals].map((h) => h.ccn)).size;
   return (
     <ul
-      className="flex flex-wrap items-center gap-x-4 gap-y-2 text-sm text-slate-700 dark:text-slate-200"
+      className="flex flex-wrap items-center gap-x-4 gap-y-2 text-sm text-slate-900 dark:text-slate-100"
       aria-label="Comparison summary"
     >
-      <li className="w-full">
-        {formatPayer(query.payer_canonical, query.line_of_business)} ·{" "}
-        {formatAmountBasis(query.amount_basis)}
-      </li>
-      <li className="font-semibold text-lg tabular-nums text-teal-800 dark:text-teal-200">
-        {sole && !unrankedPrices(c) && (
-          <span className="block">
-            {sole.mrf_min_usd === sole.mrf_max_usd
-              ? formatUsd(sole.mrf_min_usd)
-              : `${formatUsd(sole.mrf_min_usd)}–${formatUsd(sole.mrf_max_usd)}`}{" "}
-            · {sole.hospital_name}
-          </span>
-        )}
-        {unrankedPrices(c) ? (
-          "Prices not ranked"
-        ) : c.price_cohort_n >= 2 && c.cohort_p50 !== null ? (
-          `Median ${formatUsd(c.cohort_p50)}`
-        ) : c.price_cohort_n === 1 ? (
-          <span className="text-sm font-normal">Median N/A (single source)</span>
-        ) : (
-          "Median N/A"
-        )}
+      {(sole || unrankedPrices(c) || c.cohort_p50 !== null) && (
+        <li className="font-semibold text-xl tabular-nums text-teal-700 dark:text-teal-300">
+          {unrankedPrices(c)
+            ? "Prices not ranked"
+            : sole
+              ? `${
+                  sole.mrf_min_usd === sole.mrf_max_usd
+                    ? formatUsd(sole.mrf_min_usd)
+                    : `${formatUsd(sole.mrf_min_usd)} to ${formatUsd(sole.mrf_max_usd)}`
+                } at ${sole.hospital_name}`
+              : `Median ${formatUsd(c.cohort_p50)}`}
+        </li>
+      )}
+      <li>
+        {hospitals} hospital{hospitals === 1 ? "" : "s"}, {c.rated_ccn_count} with a quality rating,
+        from {c.price_cohort_n} price file{c.price_cohort_n === 1 ? "" : "s"}
       </li>
       <li>
-        {c.price_cohort_n} price file{c.price_cohort_n === 1 ? "" : "s"}
-      </li>
-      <li>
-        {c.rated_ccn_count} rated hospital{c.rated_ccn_count === 1 ? "" : "s"}
-      </li>
-      <li className="chip">
-        {c.policy_tier === "relaxed" ? "Relaxed comparability" : "Strict comparability"}
+        {c.policy_tier === "relaxed"
+          ? "Includes prices that don't match exactly"
+          : "Like-for-like prices only"}
       </li>
       {c.relaxed_dimensions.map((d) => (
         <li
           key={d}
           className="chip border-amber-300 bg-amber-50 text-amber-900 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-100"
         >
-          Relaxed: {formatRelaxableField(d)}
+          May differ: {formatRelaxableField(d).toLowerCase()}
         </li>
       ))}
     </ul>
@@ -215,7 +210,7 @@ export function CohortStateNotice(props: {
   if (c.price_cohort_n === 0) {
     return (
       <section role="status" data-state="zero-results" className={`${box} space-y-3`}>
-        <h2 className="text-base font-semibold">No comparable prices found</h2>
+        <h2 className="section-heading">No comparable prices found</h2>
         <p>
           No hospital price file published a rate for this exact combination of procedure,
           insurance, price type, setting, and billing class. Try another option, or widen the match.
@@ -228,7 +223,7 @@ export function CohortStateNotice(props: {
           )}
           {c.policy_tier === "strict" && props.onTryRelaxed && (
             <button type="button" className="btn-secondary" onClick={props.onTryRelaxed}>
-              Explore relaxed comparability
+              Include prices that don't match exactly
             </button>
           )}
         </div>
@@ -247,7 +242,7 @@ export function CohortStateNotice(props: {
       <p role="status" data-state="single-rated-hospital" className={box}>
         Only one hospital has a quality rating for this measure, so the price–quality chart is N/A.
         {!unrankedPrices(c) && (
-          <>Price percentiles still compare all {c.price_cohort_n} price files.</>
+          <> Price positions still compare all {c.price_cohort_n} price files.</>
         )}
       </p>
     );
@@ -287,7 +282,7 @@ export function ComparisonView(props: {
   useEffect(() => {
     if (sourceFor) {
       sourceRef.current?.focus({ preventScroll: true });
-      sourceRef.current?.scrollIntoView({ block: "start" });
+      sourceRef.current?.scrollIntoView({ block: "nearest" });
     }
   }, [sourceFor]);
 
@@ -310,25 +305,24 @@ export function ComparisonView(props: {
             >
               {props.procedureName || "Comparison results"}
             </h2>
-            <p className="text-sm text-slate-600 dark:text-slate-300">
-              {compareContextLabel(query, false)}
-            </p>
-            <SummaryChips comparison={c} query={query} />
-          </div>
-          {c.price_cohort_n > 0 && (
-            <button
-              type="button"
-              className="btn-primary justify-center gap-3 max-sm:w-full"
-              onClick={() => jumpTo("hospitals-heading")}
+            <dl
+              aria-label="Comparison choices"
+              className="flex flex-wrap gap-x-4 gap-y-1 text-sm text-slate-600 dark:text-slate-300"
             >
-              View hospitals <span aria-hidden="true">↓</span>
-            </button>
-          )}
+              {contextFacts(query).map(([label, value]) => (
+                <div key={label}>
+                  <dt className="inline font-semibold">{label}: </dt>
+                  <dd className="inline">{value}</dd>
+                </div>
+              ))}
+            </dl>
+            {c.price_cohort_n > 0 && <SummaryChips comparison={c} />}
+          </div>
         </div>
         {props.actions}
         {c.price_cohort_n > 0 &&
           c.relaxed_dimensions.some((d) => d === "drug_unit" || d === "drug_type") && (
-            <p role="note" className="text-sm text-amber-800 dark:text-amber-200">
+            <p role="note" className="text-sm text-amber-900 dark:text-amber-100">
               This comparison can include different drug billing units. Prices are shown as
               published, without converting them to a common unit.
             </p>
@@ -337,6 +331,76 @@ export function ComparisonView(props: {
       <CohortStateNotice comparison={c} onReset={props.onReset} onTryRelaxed={props.onTryRelaxed} />
       {c.price_cohort_n > 0 && (
         <>
+          <section aria-labelledby="hospitals-heading" className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <h2
+                id="hospitals-heading"
+                ref={hospitalsHeadingRef}
+                tabIndex={-1}
+                className="section-heading"
+              >
+                Hospitals
+              </h2>
+              <button
+                type="button"
+                className="link tap text-sm"
+                onClick={() => jumpTo("search-heading")}
+              >
+                Back to filters
+              </button>
+            </div>
+            <HospitalList
+              comparison={c}
+              billingClass={query.billing_class}
+              selectedKey={props.selectedKey}
+              sourceKey={sourceFor ? hospitalKey(sourceFor) : null}
+              sourcePanelId={sourcePanelId}
+              sourceTriggerRef={sourceTriggerRef}
+              onSelect={props.onSelect}
+              onViewSource={props.onViewSource ?? (() => {})}
+              sourcePanel={
+                sourceFor && (
+                  <section
+                    id={sourcePanelId}
+                    ref={sourceRef}
+                    aria-label="Price source"
+                    tabIndex={-1}
+                    data-source-panel
+                    className="card space-y-2 scroll-mt-4 print:hidden"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <h3 className="min-w-0 font-semibold">
+                        Source for {sourceFor.hospital_name}
+                      </h3>
+                      <button
+                        type="button"
+                        className="btn-secondary shrink-0 whitespace-nowrap"
+                        onClick={closeSource}
+                      >
+                        Close
+                      </button>
+                    </div>
+                    <p className="text-sm">
+                      Prices come from the hospital’s published file.{" "}
+                      {sourceQuality
+                        ? `Quality data: ${qualityContext(sourceQuality)}.`
+                        : "No CMS rating is available for this measure and period."}
+                    </p>
+                    <ProvenancePanel
+                      onRefreshSnapshot={props.onRefreshSnapshot}
+                      params={{
+                        snapshot_id: c.snapshot_id,
+                        mrf_id: sourceFor.mrf_id,
+                        ccn: sourceFor.ccn,
+                        code_type: query.code_type,
+                        billing_code: query.billing_code,
+                      }}
+                    />
+                  </section>
+                )
+              }
+            />
+          </section>
           <div
             className={
               c.price_cohort_n === 1 ? "print:hidden" : "grid gap-6 lg:grid-cols-3 print:hidden"
@@ -344,7 +408,7 @@ export function ComparisonView(props: {
           >
             {c.price_cohort_n > 1 && (
               <section aria-labelledby="chart-heading" className="card space-y-3 lg:col-span-2">
-                <h2 id="chart-heading" className="text-lg font-semibold">
+                <h2 id="chart-heading" className="section-heading">
                   Price vs. quality
                 </h2>
                 <ParetoChart
@@ -361,71 +425,6 @@ export function ComparisonView(props: {
               initialStatus={props.mapInitialStatus}
             />
           </div>
-          <section aria-labelledby="hospitals-heading" className="space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <h2
-                id="hospitals-heading"
-                ref={hospitalsHeadingRef}
-                tabIndex={-1}
-                className="section-heading"
-              >
-                Hospitals
-              </h2>
-              <button
-                type="button"
-                className="link min-h-10 text-sm"
-                onClick={() => jumpTo("search-heading")}
-              >
-                Back to filters <span aria-hidden="true">↑</span>
-              </button>
-            </div>
-            <HospitalList
-              comparison={c}
-              billingClass={query.billing_class}
-              selectedKey={props.selectedKey}
-              sourceKey={sourceFor ? hospitalKey(sourceFor) : null}
-              sourcePanelId={sourcePanelId}
-              sourceTriggerRef={sourceTriggerRef}
-              onSelect={props.onSelect}
-              onViewSource={props.onViewSource ?? (() => {})}
-            />
-            {sourceFor && (
-              <section
-                id={sourcePanelId}
-                ref={sourceRef}
-                aria-label="Price source"
-                tabIndex={-1}
-                className="card space-y-2 scroll-mt-4 print:hidden"
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <h3 className="min-w-0 font-semibold">Source for {sourceFor.hospital_name}</h3>
-                  <button
-                    type="button"
-                    className="btn-secondary shrink-0 whitespace-nowrap"
-                    onClick={closeSource}
-                  >
-                    Close
-                  </button>
-                </div>
-                <p className="text-sm">
-                  Prices come from the hospital’s published file.{" "}
-                  {sourceQuality
-                    ? `Quality data: ${qualityContext(sourceQuality)}.`
-                    : "No CMS rating is available for this measure and period."}
-                </p>
-                <ProvenancePanel
-                  onRefreshSnapshot={props.onRefreshSnapshot}
-                  params={{
-                    snapshot_id: c.snapshot_id,
-                    mrf_id: sourceFor.mrf_id,
-                    ccn: sourceFor.ccn,
-                    code_type: query.code_type,
-                    billing_code: query.billing_code,
-                  }}
-                />
-              </section>
-            )}
-          </section>
         </>
       )}
       <BriefAndScripts
@@ -460,7 +459,7 @@ function LoadingLayout({ controls = false }: { controls?: boolean }) {
   return (
     <div aria-hidden="true" className="space-y-5 print:hidden">
       {controls ? (
-        <div className="card grid gap-6 md:grid-cols-2">
+        <div className="card grid min-h-[56.375rem] content-start gap-6 md:min-h-[27.0625rem] md:grid-cols-2 lg:min-h-[23.1875rem]">
           {["procedure", "coverage"].map((part) => (
             <div key={part} className="space-y-4">
               <div className="placeholder-block h-6 w-1/2" />
@@ -581,9 +580,10 @@ export function App() {
   const [theme, setTheme] = useTheme();
   const [searchVersion, setSearchVersion] = useState(0);
   const searchInputRef = useRef<HTMLInputElement>(null);
-  const [searchInput, setSearchInput] = useState("");
-  const [search, setSearch] = useState("");
-  const [cms70Only, setCms70Only] = useState(false);
+  const [tab] = useState(readTab);
+  const [searchInput, setSearchInput] = useState(tab.search);
+  const [search, setSearch] = useState(tab.search.trim());
+  const [cms70Only, setCms70Only] = useState(tab.cms70Only);
   const [selection, setSelection] = useState<SearchSelection | null>(null);
   const [resultSelection, setResultSelection] = useState<ResultSelection>({
     key: null,
@@ -592,6 +592,8 @@ export function App() {
   });
   // A shared or saved comparison, pinned to its snapshot until the user changes a choice.
   const [link, setLink] = useState(readLink);
+  // The choices this tab had before a reload. An opened link wins over them.
+  const [kept, setKept] = useState(() => (readLink() ? null : tab.comparison));
   const saved = useSavedComparisons();
   const focusNext = useRef<"results-heading" | "search-heading" | null>(null);
   const [prevDerivedCoverage, setPrevDerivedCoverage] = useState<InsuranceMode | null>(null);
@@ -633,10 +635,12 @@ export function App() {
   const linked = link === "invalid" ? null : link;
   const linkServed = !!linked && linked.snapshot_id === snapshotId;
   const openingLink = linkServed && selection?.params !== linked.params ? linked : null;
+  const restoring = !link && kept && kept.snapshot_id === snapshotId ? kept : null;
+  const opening = openingLink ?? restoring;
   const linkBlocked = !!link && (!linkServed || !!openingLink);
   const previousSelection =
     catalog && !link && selection?.snapshotId !== snapshotId ? selection : null;
-  const previousProc = openingLink?.params ?? previousSelection?.procedure;
+  const previousProc = opening?.params ?? previousSelection?.procedure;
   const listedProc =
     previousProc && catalog?.procedures.find((p) => sameProcedure(p, previousProc));
   // The unfiltered catalog is limited, so a link or prior search selection may need an exact lookup.
@@ -689,9 +693,21 @@ export function App() {
       setSelection(restoredSelection(catalog.snapshot_id, procedure, linkParams));
     } else setLink("invalid");
   }
+  if (catalog && kept) {
+    if (!restoring) setKept(null);
+    else if (!lookupProc || revalidation.isSuccess || revalidation.isError) {
+      const { params: wanted } = restoring;
+      const procedure =
+        listedProc ?? revalidation.data?.data.procedures.find((p) => sameProcedure(p, wanted));
+      if (procedure && hasSupportedBasis(procedure) && isOffered(wanted, procedure, catalog)) {
+        setSelection(restoredSelection(catalog.snapshot_id, procedure, wanted));
+      }
+      setKept(null);
+    }
+  }
   const currentSelection = selection?.snapshotId === snapshotId ? selection : null;
   const params =
-    !catalog || previousSelection || linkBlocked
+    !catalog || previousSelection || linkBlocked || restoring
       ? null
       : (currentSelection?.params ?? deriveInitialParams(catalog));
   const proc = currentSelection?.procedure ?? (catalog ? pickInitialProcedure(catalog) : undefined);
@@ -780,6 +796,7 @@ export function App() {
     setCms70Only(false);
   };
   const resetSearch = () => {
+    setKept(null);
     clearFilters();
     leaveLink();
     setSelection(null);
@@ -794,6 +811,7 @@ export function App() {
     if (!next && !link) return;
     // The server may have moved on since this tab loaded its catalog.
     if (next && next !== "invalid" && next.snapshot_id !== snapshotId) refresh();
+    setKept(null);
     clearFilters();
     setLink(next);
     setSelection(null);
@@ -805,6 +823,21 @@ export function App() {
     window.addEventListener("hashchange", onHashChange);
     return () => window.removeEventListener("hashchange", onHashChange);
   });
+  // Keep this tab's choices for a reload. Insurance stays in storage, never in the address.
+  const tabSnapshot = currentSelection?.snapshotId;
+  const tabParams = currentSelection?.params;
+  useEffect(() => {
+    // Until the data has loaded and any earlier choices are back, there is nothing newer to keep.
+    if (!snapshotId || kept || link) return;
+    writeTab({
+      search: searchInput,
+      cms70Only,
+      comparison:
+        tabSnapshot && tabParams && isReadyToCompare(tabParams)
+          ? { snapshot_id: tabSnapshot, params: tabParams }
+          : null,
+    });
+  }, [snapshotId, kept, link, searchInput, cms70Only, tabSnapshot, tabParams]);
   // After opening a comparison or starting over, move focus once its destination has rendered.
   useEffect(() => {
     if (!focusNext.current || (focusNext.current === "results-heading" && !linkNotice && !canAct))
@@ -814,10 +847,13 @@ export function App() {
     focusNext.current = null;
     jumpTo(target);
   });
-  const procedureName =
-    displayed && proc && sameProcedure(proc, displayed.query)
-      ? (proc.consumer_label ?? proc.description)
-      : null;
+  // Names seen so far, so results still on screen keep theirs while another procedure loads.
+  const names = useRef(new Map<string, string>());
+  const codeOf = (p: Pick<Procedure, "code_type" | "billing_code">) =>
+    `${p.code_type} ${p.billing_code}`;
+  const selectedName = proc && (proc.consumer_label ?? proc.description);
+  if (proc && selectedName) names.current.set(codeOf(proc), selectedName);
+  const procedureName = displayed ? (names.current.get(codeOf(displayed.query)) ?? null) : null;
   const update = (next: SearchParams, nextProc = proc, explicitBilling = false) => {
     if (snapshotId && nextProc && sameProcedure(nextProc, next) && hasSupportedBasis(nextProc)) {
       leaveLink();
@@ -852,7 +888,7 @@ export function App() {
       <main className="mx-auto max-w-6xl space-y-5 px-4 py-4">
         {isSynthetic && <SyntheticDemoBanner />}
         {base.isPending && (
-          <p role="status" className="text-sm">
+          <p role="status" className={base.isPaused ? "text-sm" : "sr-only"}>
             {base.isPaused
               ? "Loading procedures is paused until you’re back online."
               : "Loading procedures…"}
@@ -861,7 +897,7 @@ export function App() {
         {base.isLoading && !linkNotice && <LoadingLayout controls />}
         {base.isError && (
           <ErrorCard
-            message={friendlyError(base.error)}
+            message={loadError(base.error, "The procedure list didn't load.")}
             action="Retry"
             onAction={() => base.refetch()}
           />
@@ -911,18 +947,13 @@ export function App() {
             onRefreshSnapshot={refresh}
           />
         )}
-        {currentSelection && !link && (
-          <p className="text-sm text-slate-600 dark:text-slate-300 print:hidden">
-            Refreshing this page resets your choices. Use Save or copy a link to reopen them.
-          </p>
-        )}
         <SavedComparisons
           items={saved.items}
           snapshotId={snapshotId}
           onOpen={(savedLink) => openLink(decodeComparison(savedLink))}
           onRemove={saved.remove}
         />
-        {lookupProc && (revalidation.isFetching || revalidation.isPaused) && (
+        {lookupProc && !restoring && (revalidation.isFetching || revalidation.isPaused) && (
           <p role="status" className="text-sm">
             {openingLink
               ? revalidation.isPaused
@@ -951,7 +982,7 @@ export function App() {
         )}
         {searchFailed && !linkNotice && (
           <ErrorCard
-            message={`Procedure search failed: ${friendlyError(results.error)}`}
+            message={`Procedure search failed: ${loadError(results.error, "The procedure list didn't load.")}`}
             action={friendlyError(results.error) === SNAPSHOT_UPDATED_MESSAGE ? "Refresh" : "Retry"}
             onAction={() =>
               friendlyError(results.error) === SNAPSHOT_UPDATED_MESSAGE
@@ -962,13 +993,16 @@ export function App() {
         )}
         {compareError && !linkNotice && (
           <ErrorCard
-            message={compareError}
+            message={loadError(
+              compare.error,
+              "Hospital prices didn't load. Your choices are still here.",
+            )}
             action={
               invalidRequest
                 ? "Review filters"
                 : compareError === SNAPSHOT_UPDATED_MESSAGE
                   ? "Refresh"
-                  : "Retry"
+                  : "Load prices again"
             }
             onAction={() =>
               invalidRequest
@@ -981,13 +1015,15 @@ export function App() {
         )}
         {switching && readyParams && (
           <PayerSwitchBanner
+            displayedName={procedureName ?? codeOf(displayed.query)}
+            requestedName={selectedName ?? codeOf(readyParams)}
             displayedQuery={displayed.query}
             requestedQuery={readyParams}
             paused={compare.isPaused}
           />
         )}
         {!displayed && readyParams && (compare.isFetching || compare.isPaused) && (
-          <p role="status" className="text-sm">
+          <p role="status" className={compare.isPaused ? "text-sm" : "sr-only"}>
             {compare.isPaused
               ? "Comparison paused until you’re back online."
               : "Loading hospital prices…"}
@@ -1072,7 +1108,7 @@ export function App() {
           coverageMode={activeCoverage}
         />
         {displayed && <PrintDetails comparison={displayed.data} query={displayed.query} />}
-        <p className="text-xs text-slate-500 dark:text-slate-400">
+        <p className="text-xs text-slate-600 dark:text-slate-300">
           FairCare shows hospital-published prices and public CMS quality data. It is not medical,
           billing, or insurance advice; confirm costs with the hospital and your insurer.
         </p>

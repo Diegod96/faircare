@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { compareContextLabel } from "../format.js";
+import { compareContextLabel, formatAmountBasis, formatPayer } from "../format.js";
 import {
   describeChoices,
   parseSaved,
@@ -63,7 +63,7 @@ export function SavedComparisons(props: {
           Saved only in this browser. Your choices are stored, not the prices.
         </p>
         {failed && (
-          <p role="alert" className="text-rose-700 dark:text-rose-300">
+          <p role="alert" className="text-rose-900 dark:text-rose-100">
             Couldn't delete it. Your browser may be blocking storage.
           </p>
         )}
@@ -78,13 +78,15 @@ export function SavedComparisons(props: {
               const repeatedName =
                 entry && entries.some((other, index) => index !== i && other?.name === entry.name);
               const context = entry && compareContextLabel(entry.comparison.params);
+              const { payer_canonical, line_of_business, amount_basis } =
+                entry?.comparison.params ?? {};
               const choices = entry ? describeChoices(entry.comparison) : [];
               const details = choices
                 .filter(([label]) =>
-                  ["Quality measure", "Rate methodology", "Comparability"].includes(label),
+                  ["Quality measure", "How the rate was set", "Price matching"].includes(label),
                 )
                 .map(([label, value]) => `${label}: ${value}`)
-                .join(" · ");
+                .join(", ");
               const label =
                 entry &&
                 `${entry.name}, ${context}, ${details}, snapshot ${entry.comparison.snapshot_id}, item ${i + 1}`;
@@ -108,14 +110,16 @@ export function SavedComparisons(props: {
                         >
                           {entry.name}
                         </a>
-                        <p className="text-slate-600 dark:text-slate-300">{context}</p>
-                        <p>{details}</p>
+                        <p className="text-slate-600 dark:text-slate-300">
+                          {formatPayer(payer_canonical ?? "", line_of_business)},{" "}
+                          {formatAmountBasis(amount_basis ?? "")}
+                        </p>
                         <details>
                           <summary className="filter-toggle">All saved choices</summary>
                           <dl>
                             {choices.map(([field, value]) => (
                               <div key={field}>
-                                <dt className="inline font-medium">{field}: </dt>
+                                <dt className="inline font-semibold">{field}: </dt>
                                 <dd className="inline">{value}</dd>
                               </div>
                             ))}

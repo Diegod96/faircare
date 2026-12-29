@@ -29,9 +29,9 @@ export type ProvenanceParams = {
   billing_code?: string | null;
 };
 
-export const SNAPSHOT_UPDATED_MESSAGE =
-  "Data snapshot updated — click Refresh to load the latest hospital rates.";
-const GENERIC_MESSAGE = "Something went wrong loading this information. Please try again.";
+export const SNAPSHOT_UPDATED_MESSAGE = "Newer prices are available. Refresh to see them.";
+const GENERIC_MESSAGE = "This information didn't load. Please try again.";
+const SERVER_MESSAGE = "The FairCare server had a problem. Please try again in a moment.";
 
 /** A patient-safe error: `message` is always plain language, never internals. */
 export class ApiError extends Error {
@@ -55,12 +55,18 @@ export function friendlyError(err: unknown): string {
   return msg && msg.length < 160 && !INTERNAL_PATTERN.test(msg) ? msg : GENERIC_MESSAGE;
 }
 
+/** Names what failed where the message alone would not; specific messages stay as they are. */
+export function loadError(err: unknown, what: string): string {
+  const message = friendlyError(err);
+  return message === SERVER_MESSAGE || message === GENERIC_MESSAGE ? what : message;
+}
+
 function statusMessage(status: number): string {
   if (status === 409) return SNAPSHOT_UPDATED_MESSAGE;
   if (status === 400) return "These search options can't be compared together. Try adjusting them.";
   if (status === 404) return "That information isn't available.";
   if (status === 429) return "Too many requests right now. Please wait a minute and try again.";
-  return "The FairCare server had a problem. Please try again in a moment.";
+  return SERVER_MESSAGE;
 }
 
 async function getJson<T>(

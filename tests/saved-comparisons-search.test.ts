@@ -142,7 +142,7 @@ it("distinguishes saved measures, methodologies and matching rules in both actio
     );
     expect(labels).toHaveLength(2);
     expect(labels[0]).toContain("PSI_90");
-    for (const value of ["OTHER", "2023", "Case Rate", "Relaxed"])
+    for (const value of ["OTHER", "2023", "Case Rate", "May differ"])
       expect(labels[1]).toContain(value);
   }
 });

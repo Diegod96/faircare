@@ -26,8 +26,12 @@ import {
   isOffered,
   parseSaved,
   readSaved,
+  readTab,
   SAVED_KEY,
+  TAB_KEY,
+  type TabChoices,
   writeSaved,
+  writeTab,
 } from "../src/web/saved.js";
 import { CPT_00100_QUERY } from "./fixtures/worked-comparison/build-fixture.js";
 
@@ -415,5 +419,74 @@ describe("saved comparisons", () => {
     });
     expect(readSaved()).toEqual([]);
     expect(writeSaved([])).toBe(false);
+  });
+});
+
+describe("this tab's choices", () => {
+  const comparison = {
+    snapshot_id: "demo",
+    params: {
+      code_type: "CPT",
+      billing_code: "00100",
+      setting: "outpatient",
+      billing_class: "facility",
+      amount_basis: "negotiated_dollar",
+      methodology: null,
+      modifiers: null,
+      drug_unit: null,
+      drug_type: null,
+      payer_canonical: "ibx",
+      line_of_business: "commercial",
+      measure_id: "PSI_90",
+      reporting_period: "2023-07-01/2025-06-30",
+      tier: "strict",
+      relaxed_dimensions: [],
+    },
+  } as const;
+  const empty = { search: "", cms70Only: false, comparison: null };
+  const store = (initial?: string) => {
+    const data = new Map(initial === undefined ? [] : [[TAB_KEY, initial]]);
+    vi.stubGlobal("sessionStorage", {
+      getItem: (key: string) => data.get(key) ?? null,
+      setItem: (key: string, value: string) => data.set(key, value),
+    });
+    return data;
+  };
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("comes back as it was written", () => {
+    store();
+    const choices = { search: "stay", cms70Only: true, comparison: { ...comparison } };
+    writeTab(choices as unknown as TabChoices);
+    expect(readTab()).toEqual(choices);
+  });
+
+  it.each([
+    "not json",
+    "null",
+    "[]",
+    '{"search":1,"cms70Only":false}',
+    '{"search":"x","cms70Only":"no"}',
+  ])("ignores damaged storage: %s", (value) => {
+    store(value);
+    expect(readTab()).toEqual(empty);
+  });
+
+  it("drops a comparison saved by another version and keeps the search", () => {
+    store('{"search":"x","cms70Only":false,"link":"#compare=0&billing_code=00100"}');
+    expect(readTab()).toEqual({ ...empty, search: "x" });
+  });
+
+  it("does not break when storage is unavailable", () => {
+    vi.stubGlobal("sessionStorage", {
+      getItem: () => {
+        throw new Error("blocked");
+      },
+      setItem: () => {
+        throw new Error("blocked");
+      },
+    });
+    expect(readTab()).toEqual(empty);
+    expect(() => writeTab(empty)).not.toThrow();
   });
 });

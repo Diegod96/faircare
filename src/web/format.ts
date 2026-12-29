@@ -1,3 +1,4 @@
+import { formatReportingPeriod, plainBadge, RELAXABLE_WORDS } from "../shared/brief-claims.js";
 import type { AmountBasis } from "../shared/ingest-schemas.js";
 import { AMOUNT_BASES, BILLING_CLASSES, SETTINGS } from "../shared/policy.js";
 import type {
@@ -18,29 +19,22 @@ export type SearchParams = CompareContext &
   (DrugBillingPair | { drug_unit: undefined; drug_type: undefined });
 
 const usdFormat = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
+export const formatUsd = (n: number | null | undefined) =>
+  n === null || n === undefined ? "N/A" : usdFormat.format(n);
+const usdWhole = new Intl.NumberFormat("en-US", {
+  style: "currency",
+  currency: "USD",
+  maximumFractionDigits: 0,
+});
 const usdCompact = new Intl.NumberFormat("en-US", {
   style: "currency",
   currency: "USD",
   notation: "compact",
   maximumFractionDigits: 1,
 });
-
-export const formatUsd = (n: number | null | undefined) =>
-  n === null || n === undefined ? "N/A" : usdFormat.format(n);
-export const formatUsdCompact = (n: number) => usdCompact.format(n);
-
-const ordinal = (n: number) => {
-  const s = ["th", "st", "nd", "rd"];
-  const v = n % 100;
-  return `${n}${s[(v - 20) % 10] ?? s[v] ?? s[0]}`;
-};
-
-/** 0 = cheapest file in the cohort. N/A without a rank or with fewer than two price files. */
-export function formatPercentileRank(rank: number | null, priceCohortN: number): string {
-  if (rank === null || priceCohortN < 2) return "N/A";
-  const pct = Math.round(rank * 100);
-  return pct === 0 ? "0th percentile (lowest)" : `${ordinal(pct)} percentile`;
-}
+/** Axis labels: written in full below $10,000, so a mark never looks rounder than its place. */
+export const formatUsdAxis = (n: number) =>
+  n >= 10_000 ? usdCompact.format(n) : (Number.isInteger(n) ? usdWhole : usdFormat).format(n);
 
 const humanize = (s: string) =>
   s
@@ -111,41 +105,24 @@ const BILLING_CLASS_LABEL: Record<string, string> = {
 };
 export const formatBillingClass = (c: string) => labelFor(BILLING_CLASS_LABEL, c);
 
-const RELAXABLE_LABEL: Record<RelaxableField, string> = {
-  setting: "Care setting",
-  billing_class: "Billing class",
-  methodology: "Rate methodology",
-  modifiers: "Billing modifiers",
-  drug_unit: "Drug unit",
-  drug_type: "Drug unit type",
-  code_set_signature: "Code bundle",
-};
-export const formatRelaxableField = (f: string) => labelFor(RELAXABLE_LABEL, f);
+const capital = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
+export const formatRelaxableField = (f: string) =>
+  Object.hasOwn(RELAXABLE_WORDS, f) ? capital(RELAXABLE_WORDS[f as RelaxableField]) : humanize(f);
 
 export const formatMethodology = (m: string | null) => (m === null ? "Not specified" : humanize(m));
 
-/** Server badges look like `methodology: case rate (requested fee schedule)`. */
-export function formatRelaxedBadge(badge: string): string {
-  const m = /^(\w+): (.*) \(requested (.*)\)$/.exec(badge);
-  if (!m) return badge;
-  const [, dim = "", value = "", requested = ""] = m;
-  const show = (v: string) => (v === "null" ? "not specified" : v);
-  if ((dim === "drug_unit" || dim === "drug_type") && requested === "null") {
-    return `${formatRelaxableField(dim)}: ${show(value)}`;
-  }
-  return `${formatRelaxableField(dim)}: ${show(value)} (you asked for ${show(requested)})`;
-}
+export const formatRelaxedBadge = (badge: string) => capital(plainBadge(badge));
 
 export const qualityUnits = {
   stars_1_to_5: "of 5 stars",
   percent: "%",
   rate_per_1000: "per 1,000",
   linear_mean_0_100: "of 100",
-  ratio: "(ratio)",
+  ratio: "",
 } as const;
 
 export function formatQualityValue(value: string, unit: QualityMeasure["score_unit"]) {
-  return value + (unit === "percent" ? "" : " ") + qualityUnits[unit];
+  return value + (unit === "percent" || unit === "ratio" ? "" : " ") + qualityUnits[unit];
 }
 
 export function formatQualityScore(q: QualityMeasure | null): string {
@@ -156,7 +133,7 @@ export function formatQualityScore(q: QualityMeasure | null): string {
 }
 
 export function qualityContext(q: QualityMeasure) {
-  return `CMS · ${q.measure_label} · ${q.scope === "hospital_wide" ? "Hospital-wide" : "Procedure-specific"} · ${formatReportingPeriod(q.reporting_period)}`;
+  return `${q.measure_label}, from CMS, ${q.scope === "hospital_wide" ? "whole hospital" : "this procedure only"}, ${formatReportingPeriod(q.reporting_period)}`;
 }
 
 export function unrankedPrices(c: ComparisonResult) {
@@ -164,7 +141,10 @@ export function unrankedPrices(c: ComparisonResult) {
 }
 
 export function publishedAmount(h: HospitalResult, unranked: boolean) {
-  if (!unranked) return `Median published rate: ${formatUsd(h.mrf_median_usd)}`;
+  if (!unranked) {
+    const label = h.eligible_row_count === 1 ? "Only published rate" : "Median published rate";
+    return `${label}: ${formatUsd(h.mrf_median_usd)}`;
+  }
   const range =
     h.mrf_min_usd === h.mrf_max_usd
       ? formatUsd(h.mrf_min_usd)
@@ -175,7 +155,12 @@ export function publishedAmount(h: HospitalResult, unranked: boolean) {
 export const formatDirection = (q: Pick<QualityMeasure, "direction">) =>
   q.direction === "lower_is_better" ? "lower is better" : "higher is better";
 
-export const formatReportingPeriod = (p: string) => p.replace(/\.\.|\//, " to ");
+export {
+  formatDay,
+  formatReportingPeriod,
+  priceRankText,
+  rankTied,
+} from "../shared/brief-claims.js";
 
 export function formatDrugBilling(
   { drug_unit: unit, drug_type: type }: DrugBillingPair,
@@ -194,27 +179,37 @@ export function formatDrugBilling(
   return `${unit} ${type}`;
 }
 
-export function compareContextLabel(p: CompareParams, includeCoverage = true): string {
-  return [
-    `${p.code_type} ${p.billing_code}`,
-    ...(includeCoverage
-      ? [formatPayer(p.payer_canonical, p.line_of_business), formatAmountBasis(p.amount_basis)]
-      : []),
-    formatSetting(p.setting),
-    p.relaxed_dimensions.includes("billing_class")
-      ? "Billing classes may vary"
-      : formatBillingClass(p.billing_class),
-    ...(p.modifiers !== null && !p.relaxed_dimensions.includes("modifiers")
-      ? [`Billing modifiers: ${p.modifiers}`]
-      : []),
-    ...(p.code_type === "NDC" ||
+/** The choices behind a comparison, each with its name. */
+export function contextFacts(p: CompareParams): [label: string, value: string][] {
+  const drug =
+    p.code_type === "NDC" ||
     p.drug_unit !== null ||
     p.drug_type !== null ||
-    p.relaxed_dimensions.some((d) => d === "drug_unit" || d === "drug_type")
-      ? [formatDrugBilling(p, p.relaxed_dimensions)]
+    p.relaxed_dimensions.some((d) => d === "drug_unit" || d === "drug_type");
+  return [
+    ["Code", `${p.code_type} ${p.billing_code}`],
+    ["Insurance", formatPayer(p.payer_canonical, p.line_of_business)],
+    ["Price type", formatAmountBasis(p.amount_basis)],
+    ["Setting", formatSetting(p.setting)],
+    [
+      "Fee",
+      p.relaxed_dimensions.includes("billing_class")
+        ? "Billing classes may vary"
+        : formatBillingClass(p.billing_class),
+    ],
+    ...(p.modifiers !== null && !p.relaxed_dimensions.includes("modifiers")
+      ? [["Billing modifiers", p.modifiers] as [string, string]]
       : []),
-  ].join(" · ");
+    ...(drug
+      ? [["Drug billing", formatDrugBilling(p, p.relaxed_dimensions)] as [string, string]]
+      : []),
+  ];
 }
+
+export const compareContextLabel = (p: CompareParams) =>
+  contextFacts(p)
+    .map(([, value]) => value)
+    .join(", ");
 
 // ---- Deriving and syncing comparison parameters from the catalog ----
 

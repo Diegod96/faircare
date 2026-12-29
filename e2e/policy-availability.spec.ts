@@ -27,7 +27,9 @@ for (const endpoint of ["compare", "brief", "provenance"]) {
       );
     if (endpoint === "provenance") {
       await failNext();
-      await page.getByRole("button", { name: /View source for Synthetic Riverside/ }).click();
+      await page
+        .getByRole("button", { name: /Where this price comes from: Synthetic Riverside/ })
+        .click();
     } else if (endpoint === "brief") {
       await failNext();
       await page.getByRole("button", { name: "Self-Pay / Uninsured", exact: true }).click();
@@ -97,7 +99,9 @@ test("a successful source response with a revoked host invalidates the compariso
       },
     );
     const source = page.waitForResponse((r) => new URL(r.url()).pathname === "/api/provenance");
-    await page.getByRole("button", { name: /View source for Synthetic Riverside/ }).click();
+    await page
+      .getByRole("button", { name: /Where this price comes from: Synthetic Riverside/ })
+      .click();
     expect((await source).status()).toBe(200);
     const alert = page.getByRole("alert").filter({ hasText: "verify financial assistance" });
     await expect(alert).toBeVisible();
