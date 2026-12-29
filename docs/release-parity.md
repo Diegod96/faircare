@@ -153,6 +153,22 @@ Each lane adds files only. Shared types, `src/server/{app,compare,catalog,proven
 - **Run** `FAIRCARE_PARITY_PG=<name> pnpm vitest run tests/release-candidate`
 - **Receipt** corpus differences by route, each fault with its status, generations seen per request, container removed.
 
+## Integration
+
+`admitRelease` in `tests/parity/pipeline.ts` is the only path to a readable release: `verifyRelease`, then `loadRelease`, then `activateRelease`. Loading alone never reads price blocks, so skipping the first step would admit a damaged one. Rollback is `verifyRelease` on the previous digest, then `activateRelease`.
+
+`tests/parity/integration.test.ts` packs, admits and serves the frozen snapshot, deletes the source, then compares both live readers on every recorded and hand-worked answer. It also rehearses a refused release, damage to the active one, rollback, and recovery on DuckDB with no database and no release files.
+
+`FAIRCARE_PARITY_PG=<container>` is the one switch, and only tests read it. Set, it adds the Postgres suites and points the browser suite at the candidate. Unset, everything runs on DuckDB. Start the container as described under Candidate reader, then:
+
+```sh
+FAIRCARE_PARITY_PG=<container> pnpm test
+FAIRCARE_BROWSER_PORT=<free port> pnpm test:browser
+FAIRCARE_PARITY_PG=<container> FAIRCARE_BROWSER_PORT=<free port> pnpm test:browser
+```
+
+`labelledApp` adds the header `x-faircare-parity-reader`, so a test can prove which release answered. The built server never sends it.
+
 ## Foundation checks
 
 `pnpm vitest run tests/parity/foundation` replays the corpus on DuckDB, checks the contract with stub readers, damages copies of the snapshot, tests catalog verification and the byte limit, and reconciles the frozen release.

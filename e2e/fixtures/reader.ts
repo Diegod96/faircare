@@ -1,0 +1,81 @@
+import { existsSync } from "node:fs";
+import { cp, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, dirname, join } from "node:path";
+import { expect, test } from "@playwright/test";
+import type { createApp } from "../../src/server/app.js";
+import { createDb } from "../../src/server/db.js";
+import type { Snapshot } from "../../src/server/manifest.js";
+import { POLICY_LOOKUPS_FILENAME } from "../../src/server/policy-lookups.js";
+import { candidateReader } from "../../src/server/release-candidate.js";
+import {
+  admitRelease,
+  labelledApp,
+  packSnapshot,
+  READER_HEADER,
+} from "../../tests/parity/pipeline.js";
+import { createTestDatabase, PG_CONTAINER } from "../../tests/release-candidate-pg.js";
+
+type Options<T> = T extends unknown ? Omit<T, "db" | "snapshot" | "reader"> : never;
+export type AppOptions = Options<Parameters<typeof createApp>[0]>;
+
+/**
+ * Opens the reader under test: DuckDB, or the candidate when FAIRCARE_PARITY_PG names a disposable
+ * Postgres container. The caller's snapshot must be synthetic and is only read: the candidate's
+ * release is packed from a copy, which is deleted before the reader opens.
+ */
+export async function openReader(snapshot: Snapshot) {
+  if (!snapshot.is_synthetic_demo) throw new Error("The test readers serve synthetic data only");
+  if (!PG_CONTAINER) {
+    const db = await createDb();
+    return { source: { db, snapshot }, label: "duckdb", close: async () => db.closeSync() };
+  }
+  const db = await createTestDatabase(PG_CONTAINER);
+  const scratch = await mkdtemp(join(tmpdir(), "faircare-browser-release-"));
+  const close = async () => {
+    await Promise.all([db.drop(), rm(scratch, { recursive: true, force: true })]);
+  };
+  try {
+    const copy = join(scratch, "source");
+    await cp(dirname(snapshot.files.rates), copy, { recursive: true });
+    // A release needs the lookups file. Without one a snapshot has no recorded failures.
+    const lookups = join(copy, POLICY_LOOKUPS_FILENAME);
+    // "wx" never follows a copied link back to the caller's files.
+    if (!existsSync(lookups)) await writeFile(lookups, "{}\n", { flag: "wx" });
+    const files = Object.fromEntries(
+      Object.entries(snapshot.files).map(([table, file]) => [table, join(copy, basename(file))]),
+    ) as Snapshot["files"];
+    const root = join(scratch, "releases");
+    const digest = await packSnapshot({ ...snapshot, files }, root);
+    await admitRelease(db, root, digest, null);
+    await rm(copy, { recursive: true });
+    return { source: { reader: candidateReader(db, root) }, label: digest, close };
+  } catch (error) {
+    await close();
+    throw error;
+  }
+}
+
+/** A separate in-process app on the reader under test. Fails if another reader answers. */
+export async function openTestApp(snapshot: Snapshot, options: AppOptions) {
+  const { source, label, close } = await openReader(snapshot);
+  const app = labelledApp({ ...source, ...options } as Parameters<typeof createApp>[0]);
+  let answered = 0;
+  return {
+    async request(url: string, init: RequestInit) {
+      const response = await app.fetch(new Request(url, init));
+      if (response.status === 200) {
+        expect(response.headers.get(READER_HEADER)).toBe(label);
+        answered++;
+      }
+      return response;
+    },
+    async close() {
+      test.info().annotations.push({
+        type: "separate app answered by",
+        description: `${label} x${answered}`,
+      });
+      await close();
+    },
+  };
+}

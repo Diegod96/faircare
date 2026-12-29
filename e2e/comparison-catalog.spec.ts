@@ -2,8 +2,6 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Page } from "@playwright/test";
-import { createApp } from "../src/server/app.js";
-import { createDb } from "../src/server/db.js";
 import { loadManifest } from "../src/server/manifest.js";
 import type { CatalogResult } from "../src/shared/schemas.js";
 import {
@@ -12,6 +10,7 @@ import {
   TABLES,
 } from "../tests/fixtures/worked-comparison/build-fixture.js";
 import { expect, isolatedTest } from "./fixtures/faircare";
+import { openTestApp } from "./fixtures/reader";
 
 const ndc = "00002-0800-01";
 const summit = "Synthetic Summit Regional Hospital";
@@ -23,27 +22,27 @@ const apiTest = isolatedTest.extend<{
   buildSnapshot: (
     snapshotId: string,
     overrides: Parameters<typeof buildWorkedFixture>[1],
-  ) => Promise<ReturnType<typeof createApp>>;
+  ) => ReturnType<typeof openTestApp>;
 }>({
   failOnBlockedBrowserRequests: true,
   buildSnapshot: async ({ browserName, page }, use) => {
     const dir = await mkdtemp(join(tmpdir(), `faircare-${browserName}-comparison-`));
-    const db = await createDb();
+    const apps: Awaited<ReturnType<typeof openTestApp>>[] = [];
     const errors: string[] = [];
     page.on("pageerror", (error) => errors.push(error.message));
     try {
       await use(async (snapshotId, options) => {
         await buildWorkedFixture(dir, { ...options, snapshotId });
-        return createApp({
-          db,
-          snapshot: loadManifest(dir),
+        const app = await openTestApp(loadManifest(dir), {
           financialAid: { allowed_policy_hosts: [], entries: [] },
           ai: { env: { FAIRCARE_AI_MODEL: "", FAIRCARE_ENABLE_TRACING: "false" } },
         });
+        apps.push(app);
+        return app;
       });
     } finally {
       await page.unrouteAll({ behavior: "wait" });
-      db.closeSync();
+      await Promise.all(apps.map((app) => app.close()));
       await rm(dir, { recursive: true, force: true });
       expect(errors, "uncaught browser exceptions").toEqual([]);
     }

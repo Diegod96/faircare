@@ -3,6 +3,7 @@ import { once } from "node:events";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { PG_CONTAINER } from "../tests/release-candidate-pg.js";
 
 export async function serveBrowserFixture({
   raw,
@@ -72,6 +73,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   process.exitCode = await serveBrowserFixture({
     raw: resolve("data/raw"),
     build: ["--import", "tsx", fileURLToPath(new URL("./build-fixture.ts", import.meta.url))],
-    serve: ["dist/server/server/index.js"],
+    // The built server has no way to select the candidate, so that one has its own test-only entry.
+    serve: PG_CONTAINER
+      ? ["--import", "tsx", fileURLToPath(new URL("./serve-candidate.ts", import.meta.url))]
+      : ["dist/server/server/index.js"],
   });
 }

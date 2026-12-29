@@ -1,10 +1,13 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { expect, test } from "@playwright/test";
+import { loadManifest } from "../src/server/manifest.js";
+import { buildWorkedFixture } from "../tests/fixtures/worked-comparison/build-fixture.js";
+import { openReader } from "./fixtures/reader";
 
 const readyBuilder = `
   import { writeFileSync } from "node:fs";
@@ -94,3 +97,32 @@ for (const stage of ["construction", "serving"] as const) {
     }
   });
 }
+
+test("the reader under test never changes the snapshot it is given", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "faircare-browser-input-"));
+  const contents = async () => {
+    const entries = await readdir(dir, { recursive: true, withFileTypes: true });
+    const files = entries.filter((entry) => entry.isFile()).map((e) => join(e.parentPath, e.name));
+    return Promise.all(
+      files.sort().map(async (path) => {
+        const { mtimeMs } = await stat(path);
+        return [path, mtimeMs, (await readFile(path)).toString("base64")];
+      }),
+    );
+  };
+  try {
+    await buildWorkedFixture(dir); // Has no lookups file, which a release needs.
+    const before = await contents();
+    const snapshot = loadManifest(dir);
+    const { close } = await openReader(snapshot);
+    await close();
+    expect(await contents()).toEqual(before);
+
+    await expect(openReader({ ...snapshot, is_synthetic_demo: false })).rejects.toThrow(
+      "synthetic data only",
+    );
+    expect(await contents()).toEqual(before);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

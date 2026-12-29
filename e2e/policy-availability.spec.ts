@@ -1,14 +1,13 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createApp } from "../src/server/app.js";
-import { createDb } from "../src/server/db.js";
 import { loadManifest } from "../src/server/manifest.js";
 import {
   buildWorkedFixture,
   WORKED_SNAPSHOT_ID,
 } from "../tests/fixtures/worked-comparison/build-fixture.js";
 import { expect, test } from "./fixtures/faircare";
+import { openTestApp } from "./fixtures/reader";
 
 for (const endpoint of ["compare", "brief", "provenance"]) {
   test(`hides cached policy content after a ${endpoint} authorization failure until retry`, async ({
@@ -70,24 +69,23 @@ test("a successful source response with a revoked host invalidates the compariso
   expect((await brief).status()).toBe(200);
   await expect(scripts.getByRole("link").first()).toBeVisible();
   const dir = await mkdtemp(join(tmpdir(), "faircare-revoked-"));
-  const db = await createDb();
+  let app: Awaited<ReturnType<typeof openTestApp>> | undefined;
   try {
     await buildWorkedFixture(dir, { snapshotId: WORKED_SNAPSHOT_ID });
-    const app = createApp({
-      db,
-      snapshot: loadManifest(dir),
+    const opened = await openTestApp(loadManifest(dir), {
       loadPolicyConfig: () => ({
         financialAid: { allowed_policy_hosts: ["replacement.example"], entries: [] },
       }),
       ai: { env: { FAIRCARE_AI_MODEL: "", FAIRCARE_ENABLE_TRACING: "false" } },
     });
+    app = opened;
     await page.route(
       (url) =>
         url.origin === baseURL &&
         ["/api/compare", "/api/brief", "/api/provenance"].includes(url.pathname),
       async (route) => {
         const req = route.request();
-        const response = await app.request(req.url(), {
+        const response = await opened.request(req.url(), {
           method: req.method(),
           body: req.postData(),
         });
@@ -119,7 +117,7 @@ test("a successful source response with a revoked host invalidates the compariso
     await expect(excerpt).toHaveCount(0);
   } finally {
     await page.unrouteAll({ behavior: "wait" });
-    db.closeSync();
+    await app?.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
