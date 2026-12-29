@@ -41,7 +41,24 @@ Plan for at least 10 GB free on the data disk. The December 2026 run for 26 hosp
 
 See [deployment](deployment.md) for `FAIRCARE_DUCKDB_MEMORY_LIMIT`, `FAIRCARE_DUCKDB_THREADS` and `FAIRCARE_DUCKDB_MAX_TEMP_SIZE`. Pass them with `--env`. The price step always sets its own memory limit of 2 GB and four threads, so the first two variables affect only the other steps. The [catalog lists](#catalog-lists) step sets its own limits too: 768 MB and two threads. Node.js and DuckDB use memory beyond these limits, so the whole process peaks higher. On the December 2026 snapshot, the lists step peaked at just under 2 GB, and also finished in a container limited to 1 GB.
 
-`docker stop` sends SIGTERM, which ends the refresh at once with exit code 143. The live manifest is unchanged unless activation had already finished, but the lock files and any `.refresh-stage/.ingest-tmp` downloads stay behind. Follow [writer lock and recovery](#writer-lock-and-recovery) before the next run.
+`docker stop` sends SIGTERM, which ends the refresh at once with exit code 143. The live manifest is unchanged unless activation had already replaced it, but the lock files and any `.refresh-stage/.ingest-tmp` downloads stay behind. Follow [writer lock and recovery](#writer-lock-and-recovery) before the next run.
+
+## Configuration files
+
+The refresh reads four configuration files once, at the start. Without an option it uses the default path under the directory it runs in.
+
+| File | Option | Default | Use during the run |
+|---|---|---|---|
+| Hospitals | `--config` | `config/hospitals.phl.json` | Private copy for the price and policy steps |
+| Reviewed policies | `--verified` | `config/financial-aid-verified.json` | Private copy for the policy step |
+| Payer aliases | `--aliases` | `config/payer-aliases.json` | Private copy for the price step |
+| CMS-70 services | `--cms70` | `config/shoppable-cms70.json` | Parsed at the start for the CMS-70 gate |
+
+The private copies sit in `.refresh-stage/snapshots/.refresh-config` while the run lasts. The payer alias rules are part of the MRF cache key, so changed rules parse the hospital files again instead of reusing prices cached under the old rules. A missing file fails the run before any download. `--cms70` and `--aliases` paths are opened exactly as given. `--config` and `--verified` paths are made absolute first, which removes `..` without following a symlink before it.
+
+The refresh compares all four original files with the bytes it read at the start. It does this before the policy step and once more during activation, after it has verified the catalog lists and found the rollback backup. If a file has changed or is gone, the run fails with an error naming it. The live manifest and the rollback pointer, `.rollback-snapshot`, stay as they were. Retry when the files are final. The comparison only detects a change since the start. It does not show that a file's contents are right or who wrote them.
+
+After that last check, activation writes the rollback pointer if it changed, moves the staged snapshot into `snapshots/`, checks its paths and replaces `manifest.json`. These steps always run in this order, but they are not one atomic change. A configuration edit made during them goes unnoticed. An interruption can leave the new pointer or snapshot directory in place with the old manifest still live. Only the final rename of `manifest.json` switches the live snapshot.
 
 ## Catalog lists
 
@@ -57,7 +74,7 @@ It works on the snapshot that `manifest.json` points to and leaves the price fil
 
 ## Verified policy coverage
 
-The policy step downloads public policies from the configured hosts and matches PDF hashes to the existing reviewed entries. It runs without OCR, an API key or an OCR cache. The refresh stages copies of the hospital and review configurations so every step uses the same inputs. Changes to either original file during the run prevent activation if the staged inputs no longer match. Retry using the updated files.
+The policy step downloads public policies from the configured hosts and matches PDF hashes to the existing reviewed entries. It runs without OCR, an API key or an OCR cache. Every step uses the [configuration files](#configuration-files) as they were at the start of the run.
 
 Candidate policy coverage uses the API's exact CCN, PDF hash and page check and its host rules. It includes MRF-declared links and policies for CCNs outside the hospital inventory. Price, health system and CMS quality counts use the hospital inventory.
 
@@ -98,7 +115,19 @@ A PID written by a container has no meaning on the host or in another container,
 docker ps --filter volume=/app/data/raw/phl
 ```
 
-Remove only the lock files whose owners you confirmed have stopped. For a legacy directory lock, remove its `owner.json` and use `rmdir` on the lock directory. Then delete any leftover `.refresh-stage/.ingest-tmp` directory to free its disk space. Retry the refresh while the schedule is paused. It cleans the staged snapshots once it holds both locks.
+Remove only the lock files whose owners you confirmed have stopped. For a legacy directory lock, remove its `owner.json` and use `rmdir` on the lock directory. Then delete any leftover `.refresh-stage/.ingest-tmp` directory to free its disk space. Check the [result of the interrupted run](#unknown-result) before you retry the refresh, and keep the schedule paused while you do. The retry cleans the staged snapshots once it holds both locks.
+
+### Unknown result
+
+A final JSON record with `failed` means that run did not replace the live manifest. If the run was killed or its record was lost, it may have activated. The refresh does not retry by itself, and every run gets a new ID. Running it again after an activation you missed publishes another snapshot, whose `previous-manifest.json` points to the one you missed instead of the snapshot before it.
+
+These steps assume that a person supervises the retry, the schedule is paused and no writer is running:
+
+1. Find the run ID in the log. Progress lines have the form `[refresh] <time> <run-id> <stage>`.
+2. Run the `--status` command above and compare its `snapshot_id` with the run ID.
+3. If they match, the run activated, so do not repeat it. Unless it was the first activation, check that `snapshots/<run-id>/previous-manifest.json` names the earlier snapshot. Then [restart the server](#restart-and-rollback).
+4. If the earlier snapshot is still live, the run did not activate. A `snapshots/<run-id>/` directory can remain, but the live manifest does not use it. If `.rollback-snapshot` exists and is not empty, check that the snapshot directory it names has a `previous-manifest.json`. Then retry.
+5. If any other snapshot is live, find out what published it before you retry.
 
 ## Restart and rollback
 
@@ -124,4 +153,4 @@ console.log(snapshot.snapshot_id);
 JS
 ```
 
-The restore first builds the [catalog lists](#catalog-lists) if that snapshot lacks them, which takes about a minute. Restart FairCare and confirm `/api/health` shows the restored ID before resuming the schedule. After a failed attempt the live manifest remains on the previous snapshot, so review the failure log and retry once the cause is resolved.
+The restore first builds the [catalog lists](#catalog-lists) if that snapshot lacks them, which takes about a minute. Restart FairCare and confirm `/api/health` shows the restored ID before resuming the schedule. After a refresh reports `failed`, the live manifest remains on the previous snapshot, so review the failure log and retry once the cause is resolved. If you have no report, see [unknown result](#unknown-result).
