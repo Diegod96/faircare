@@ -14,6 +14,7 @@ import {
   type CodeEntry,
   CodeEntrySchema,
   compareCodes,
+  compareRanked,
   MAX_BLOCK_BYTES,
   MAX_NODE_BYTES,
   NATIVE_COLUMNS,
@@ -25,6 +26,7 @@ import {
   readBlocks,
   readJson,
 } from "../server/native-format.js";
+import type { SearchRow } from "../server/native-search.js";
 import {
   ask,
   type CatalogClient,
@@ -250,6 +252,10 @@ export async function verifyNative(root: string, digest: string): Promise<Native
     available.delete(key);
   }
   if (available.size > 0) fail("a code with real amounts is not searchable");
+  for (let i = 1; i < search.rows.length; i++) {
+    const [before, after] = [search.rows[i - 1], search.rows[i]] as [SearchRow, SearchRow];
+    if (compareRanked(before, after) >= 0) fail("the searchable codes are out of order");
+  }
   return manifest;
 }
 

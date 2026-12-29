@@ -68,7 +68,7 @@ Postgres checks the sizes of the manifest and the catalog rows inside the statem
 
 These rules are pinned to DuckDB 2.0.1. `tests/native-reference.test.ts` fails on another DuckDB version, and on a Node version that lowercases any character differently. Run it on the Node version that will serve.
 
-## Format `faircare-native-2`
+## Format `faircare-native-3`
 
 A release is `<root>/<digest>/`, where the digest is the SHA-256 of `manifest.json`. Column lists, schemas and tables are in `native-format.ts`. Every `.ndjson` file holds one JSON array per line. All but `codes.ndjson` are stored in blocks, each compressed on its own (zlib), so a request reads and inflates only the blocks it needs. Another zlib version may compress differently, so the same snapshot can get another digest there.
 
@@ -78,7 +78,7 @@ A release is `<root>/<digest>/`, where the digest is the SHA-256 of `manifest.js
 | `prices.ndjson` | Rates that no hard rule excludes, counted by price, for each code. Rates without a payer or line of business are left out, as no request can name them. |
 | `eligibility.ndjson` | Every rate of a code, counted by hard exclusion and policy fields. A request can only ask for the code's own signature, so any other is stored as null. For RC 250 that leaves 57,944 of 3.2 million rows. |
 | `rights.ndjson`, `code-types.json` | Code provenance per file, and where each code type is |
-| `lists.ndjson`, `search.json` | Billing choices, and the searchable procedures |
+| `lists.ndjson`, `search.json` | Billing choices, and the searchable procedures, ranked: listed by the most files first, then by billing code and code type |
 | `first-codes.json` | Each file's first 100 codes, which is enough for the capped list of any set of files |
 | `pickers.json`, `sources.json`, `quality.json` | Payers and measures; files, campuses and assistance policies; quality rows |
 
@@ -92,7 +92,7 @@ It refuses text that starts with a byte order mark (U+FEFF) in any column that a
 
 `admitNative` verifies the files, loads the catalog and moves the pointer, in that order. Publication IDs, receipts, lost acknowledgements and rollback work [as in v1](release-parity.md#publication), and so do the checks to make by hand first. The statement that moves the pointer hashes the stored rows inside Postgres, so a release damaged in the database can't become active. It takes the previous release from the receipts and not from the pointer, so publishing the right release again repairs a pointer whose digest was changed. Its tables start with `native_`, so one database can hold both formats. Rolling back needs no DuckDB.
 
-`verifyNative` rechecks every hash, of whole files and of blocks, and that each code's prices are exactly the eligible rates counted for it. Search and billing choices must match one to one, in the block that search names, and include every code with a real amount. The values of descriptions, billing choices, quality and sources are covered by hashes and shape only, because they are copies.
+`verifyNative` rechecks every hash, of whole files and of blocks, and that each code's prices are exactly the eligible rates counted for it. Search and billing choices must match one to one, in the block that search names, and include every code with a real amount. Search rows must be in strictly their ranked order. The values of descriptions, billing choices, quality and sources are covered by hashes and shape only, because they are copies.
 
 ## Tests
 

@@ -12,6 +12,7 @@ import {
   ProvenanceResultSchema,
   QualityMeasureSchema,
 } from "../shared/schemas.js";
+import type { SearchRow } from "./native-search.js";
 import { PolicyLookupFailureSchema } from "./policy-lookups.js";
 import { type Location, parseLines, readFrom, readVerified, verified } from "./release-files.js";
 import {
@@ -21,7 +22,7 @@ import {
   sha256Hex,
 } from "./release-format.js";
 
-export const NATIVE_FORMAT = "faircare-native-2";
+export const NATIVE_FORMAT = "faircare-native-3";
 
 // ponytail: fixed bounds, tried on the December 2026 Philadelphia snapshot. See docs/native-reader.md.
 const MiB = 1024 * 1024;
@@ -283,6 +284,10 @@ const FANOUT = 32;
 
 export const compareCodes = (a: Keyed, b: Keyed) =>
   compareText(a[0], b[0]) || compareText(a[1], b[1]);
+
+/** The order of search rows: most listed first, then by code. Search ranks ties by it. */
+export const compareRanked = (a: SearchRow, b: SearchRow) =>
+  b[3] - a[3] || compareText(a[1], b[1]) || compareText(a[0], b[0]);
 
 /** Builds the catalog of entries that are already in code order. */
 export function buildTree(entries: readonly CodeEntry[]) {

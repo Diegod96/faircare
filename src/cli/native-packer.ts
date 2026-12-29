@@ -31,6 +31,7 @@ import {
   type BlockFile,
   buildTree,
   type CodeEntry,
+  compareRanked,
   MAX_BLOCK_BYTES,
   MAX_FILE_BYTES,
   NATIVE_COLUMNS,
@@ -404,6 +405,8 @@ export async function packNative(
             search.push([...row, block] as SearchRow);
           }
         }
+        // Ranked, so that the reader can take the first procedures without sorting.
+        search.sort(compareRanked);
         writeJson("search.json", { blocks: listBlocks, rows: search });
 
         writeJson("pickers.json", {

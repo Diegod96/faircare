@@ -301,6 +301,14 @@ describe("verification", () => {
         editFile(join(dir, "search.json"), '["CPT","00200"', '["CPT","00400"');
       },
     ],
+    [
+      "procedures out of their ranked order",
+      "the searchable codes are out of order",
+      (dir) =>
+        editJson(dir, "search.json", ({ rows }) => {
+          rows.push(...rows.splice(0, 1));
+        }),
+    ],
   ])("rejects %s", async (_, message, edit) => {
     const damaged = deriveNative(root, DIGEST, edit);
     await expect(verifyNative(root, damaged)).rejects.toThrow(message);
