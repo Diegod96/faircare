@@ -142,13 +142,25 @@ Pack beforehand in another process: `pnpm tsx src/cli/native-packer.ts <data dir
 
 ## Philadelphia, measured
 
-Commit `62c337d` on the December 2026 snapshot (24,340,345 rates, 26 hospitals, 209,276 codes), locally on a Mac with Postgres 18.7 and the `pg` driver over TCP:
+Commit `ce1ad5b` on the December 2026 snapshot (24,340,345 rates, 26 hospitals, 209,276 codes), locally on a Mac with Postgres 18.7 and the `pg` driver over TCP:
 
 - **Same answers.** All 2,646 requests had the same status, headers and body from both readers: every one of the 546 cohorts that pass the policy, strict and with one field relaxed; RC 250 for all 114 pairs of payer and line of business, strict and fully relaxed; 300 other pairs of code and payer; catalog, sources, briefs and errors. Every code's counts, and each file's count, sum, lowest and highest price for it, were also compared in SQL.
 - **Size.** 731 MB of files and 46 MB of Postgres, so three copies take 2.2 GB and about 0.14 GB.
-- **Memory.** At most 1.02 GB with four requests at once, RC 250 fully relaxed.
-- **Speed.** Faster than DuckDB for one request at a time, except health and RC 250 fully relaxed (743 against 609 ms). Four at once are slower for health, the catalog, search and RC 250 fully relaxed (2.9 against 1.8 s).
-- **Rollback.** 127 seconds, of which 0.7 to move the pointer and the rest to verify the files first.
+- **Memory.** At most 0.74 GB with four requests at once, RC 250 fully relaxed, and 0.81 GB while answering all 2,646.
+- **Speed.** Medians in ms, DuckDB with its default settings first. No answer is cached; "different" means that no request in a round repeats another.
+
+  | Request | One at a time | Four at once |
+  |---|---|---|
+  | Catalog | 29 and 4 | 30 and 9 |
+  | Search, same query | 36 and 6 | 39 and 19 |
+  | Search, different queries | 61 and 36 | **98 and 130** |
+  | One code, strict | 92 and 8 | 244 and 25 |
+  | RC 250 strict | 118 and 84 | **277 and 359** |
+  | RC 250 fully relaxed, same payer | 609 and 385 | 1,686 and 1,556 |
+  | RC 250 fully relaxed, different payers | 442 and 143 | 910 and 600 |
+
+  Bold is slower than DuckDB, and so is health (0.5 against 0.2 ms). DuckDB spreads one request over several cores and this reader uses one, so going further would take worker threads. RC 250 fully relaxed, four at once, is level: over five runs DuckDB took 1.4 to 1.9 s and this reader 1.5 to 1.6 s. The first catalog request of a new process takes 215 against 411 ms.
+- **Rollback.** About 2.2 minutes, of which 0.7 seconds to move the pointer and the rest to verify the files first.
 
 ## Not shown yet
 
