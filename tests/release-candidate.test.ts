@@ -187,14 +187,15 @@ describe("file faults", () => {
     const expected = await release.catalog(query, PARITY_CMS70);
     const cms70 = {
       ...PARITY_CMS70,
-      // Read after the files were verified and before the lists are queried.
+      // Read after this file was verified and before its lists are queried. The other half of the
+      // catalog may still be opening its own files, so they stay.
       get services() {
-        rmSync(join(root, DIGEST), { recursive: true, force: true });
+        rmSync(file("catalog-lists.parquet"));
         return PARITY_CMS70.services;
       },
     };
     expect(await release.catalog(query, cms70)).toEqual(expected);
-    expect(readdirSync(root)).toEqual([]);
+    expect(readdirSync(join(root, DIGEST))).not.toContain("catalog-lists.parquet");
     await expect(release.catalog(query)).rejects.toBeInstanceOf(ReleaseUnavailableError);
   });
 });
