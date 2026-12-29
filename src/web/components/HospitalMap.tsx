@@ -56,9 +56,14 @@ export function isMapLoadError(event: { error?: unknown; tile?: unknown } | null
 type MarkerKind = "rated" | "unrated";
 const markerKind = (h: HospitalResult): MarkerKind =>
   h.quality?.score_numeric == null ? "unrated" : "rated";
+// Pins sit on the map, which is light in both themes; the key's dots sit on the themed card.
+const KIND_PIN: Record<MarkerKind, string> = {
+  rated: "border-white bg-slate-600",
+  unrated: "border-slate-600 bg-white",
+};
 const KIND_DOT: Record<MarkerKind, string> = {
-  rated: "bg-slate-500",
-  unrated: "bg-amber-500",
+  rated: "border-slate-600 bg-slate-600 dark:border-slate-300 dark:bg-slate-300",
+  unrated: "border-slate-600 dark:border-slate-300",
 };
 
 function hasWebGL(): boolean {
@@ -180,7 +185,7 @@ export function HospitalMap({
       className="card min-w-0 space-y-3"
       data-map-status={status}
     >
-      <h2 id="map-heading" className="text-lg font-semibold">
+      <h2 id="map-heading" className="section-heading">
         Hospital map
       </h2>
       {status === "offline" ? (
@@ -235,7 +240,7 @@ export function HospitalMap({
                         tabIndex={-1}
                         aria-label={`${h.hospital_name}, ${publishedAmount(h, unranked)}`}
                         onClick={() => onSelect(key)}
-                        className={`block size-6 rounded-full border-2 border-white shadow focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 ${KIND_DOT[markerKind(h)]} ${
+                        className={`block size-6 rounded-full border-2 shadow ${KIND_PIN[markerKind(h)]} ${
                           isSelected ? "ring-4 ring-teal-500" : ""
                         }`}
                       />
@@ -254,7 +259,7 @@ export function HospitalMap({
                     <p className="text-sm font-semibold text-slate-900">
                       {selectedPoint.hospital_name}
                     </p>
-                    <p className="text-xs text-slate-700">
+                    <p className="text-xs text-slate-900">
                       {publishedAmount(selectedPoint, unranked)}
                     </p>
                   </Popup>
@@ -266,16 +271,16 @@ export function HospitalMap({
       )}
       <ul className="flex flex-wrap gap-x-3 gap-y-1 text-xs text-slate-600 dark:text-slate-300">
         <li className="flex items-center gap-1">
-          <span aria-hidden="true" className={`size-2.5 rounded-full ${KIND_DOT.rated}`} />
+          <span aria-hidden="true" className={`size-3 rounded-full border-2 ${KIND_DOT.rated}`} />
           Rated
         </li>
         <li className="flex items-center gap-1">
-          <span aria-hidden="true" className={`size-2.5 rounded-full ${KIND_DOT.unrated}`} />
+          <span aria-hidden="true" className={`size-3 rounded-full border-2 ${KIND_DOT.unrated}`} />
           No rating for this measure
         </li>
       </ul>
       {unlocated > 0 && (
-        <p className="text-xs text-slate-500 dark:text-slate-400">
+        <p className="text-xs text-slate-600 dark:text-slate-300">
           {unlocated} hospital{unlocated === 1 ? "" : "s"} without map coordinates{" "}
           {unlocated === 1 ? "is" : "are"} in the hospital list above.
         </p>
@@ -298,7 +303,7 @@ export function HospitalMap({
                     aria-pressed={isSelected}
                     {...navigate(key)}
                     onClick={() => onSelect(key)}
-                    className={`flex min-h-11 max-w-full items-center font-medium gap-1.5 rounded-full border px-2.5 py-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 ${
+                    className={`flex min-h-11 max-w-full items-center font-semibold gap-1.5 rounded-full border px-2.5 py-1 text-left ${
                       isSelected
                         ? "border-teal-600 bg-teal-50 dark:bg-teal-950"
                         : "border-slate-300 dark:border-slate-700"
@@ -306,7 +311,7 @@ export function HospitalMap({
                   >
                     <span
                       aria-hidden="true"
-                      className={`size-2 shrink-0 rounded-full ${KIND_DOT[markerKind(h)]}`}
+                      className={`size-3 shrink-0 rounded-full border-2 ${KIND_DOT[markerKind(h)]}`}
                     />
                     <span className="min-w-0 break-words">{h.hospital_name}</span>
                   </button>

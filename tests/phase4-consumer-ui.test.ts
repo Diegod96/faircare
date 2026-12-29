@@ -858,7 +858,7 @@ describe("ParetoChart", () => {
     expect(out).toMatch(/<summary[^>]*>Chart options<\/summary>/);
     for (const label of ["Line: not beaten on both price and quality", "Ranges"]) {
       expect(out).toMatch(
-        new RegExp(`<button type="button" aria-pressed="true"[^>]*>.*?${label}</button>`),
+        new RegExp(`<input type="checkbox"[^>]*checked=""[^>]*/>${label}</label>`),
       );
     }
     expect(out).toContain('role="group" aria-label="Price axis scale"');

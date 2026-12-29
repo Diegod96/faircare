@@ -40,7 +40,7 @@ export function ProvenancePanel({
   });
   if (q.isPending) {
     return (
-      <p role="status" className="text-sm text-slate-500 dark:text-slate-400">
+      <p role="status" className="text-sm text-slate-600 dark:text-slate-300">
         {q.isPaused ? "Source details paused until you’re back online." : "Loading source details…"}
       </p>
     );
@@ -50,7 +50,7 @@ export function ProvenancePanel({
     const expired = msg === SNAPSHOT_UPDATED_MESSAGE;
     return (
       <div role="alert" className="flex flex-wrap items-center gap-2 text-sm">
-        <span className="text-rose-700 dark:text-rose-300">
+        <span className="text-rose-900 dark:text-rose-100">
           {loadError(q.error, "The source details didn't load.")}
         </span>
         <button
@@ -78,7 +78,7 @@ export function ProvenanceDetails({ data }: { data: ProvenanceResult }) {
     <div className="space-y-3 text-sm">
       {data.mrf_sources.map((s) => (
         <div key={s.mrf_id} className="break-inside-avoid space-y-1">
-          <p className="font-medium">{s.hospital_name}</p>
+          <p className="font-semibold">{s.hospital_name}</p>
           <p className="text-slate-600 dark:text-slate-300">
             Price file last updated:{" "}
             {s.last_updated_on ? formatDay(s.last_updated_on) : "not stated by the hospital"}

@@ -48,7 +48,7 @@ function Field(props: { label: string; children: (id: string) => ReactNode }) {
   const id = useId();
   return (
     <div className="flex min-w-0 flex-col gap-1">
-      <label htmlFor={id} className="text-sm font-medium text-slate-700 dark:text-slate-200">
+      <label htmlFor={id} className="text-sm font-semibold text-slate-900 dark:text-slate-100">
         {props.label}
       </label>
       {props.children(id)}
@@ -59,7 +59,7 @@ function Field(props: { label: string; children: (id: string) => ReactNode }) {
 /** Keep native selection and type-ahead while allowing the selected label to wrap. */
 function WrappingSelect({ label, ...props }: ComponentProps<"select"> & { label: string }) {
   return (
-    <div className="input relative flex items-center gap-2 has-disabled:opacity-60 focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-teal-600">
+    <div className="input relative flex items-center gap-2 has-disabled:opacity-60 focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-teal-700 dark:focus-within:outline-teal-300">
       <span aria-hidden="true" className="min-w-0 flex-1">
         {label}
       </span>
@@ -120,12 +120,12 @@ export function InterpretConfirmationPanel(props: {
       className="space-y-3 rounded-lg border border-teal-300 bg-teal-50 p-3 text-sm dark:border-teal-700 dark:bg-teal-950"
     >
       <h3 className="font-semibold">Check these suggested filters</h3>
-      <p className="text-xs text-slate-700 dark:text-slate-200">
+      <p className="text-xs text-slate-900 dark:text-slate-100">
         {r.mode === "fallback_local" ? r.fallback_reason : MODE_NOTE[r.mode]}{" "}
         {r.mode === "ai" && r.disclosure}
       </p>
       <dl className="grid grid-cols-[max-content_1fr] gap-x-3 gap-y-1">
-        <dt className="font-medium">Procedure</dt>
+        <dt className="font-semibold">Procedure</dt>
         <dd className="min-w-0">
           {procedures.length === 0 &&
             "No matching procedure found. Try other words or search by name or code."}
@@ -151,11 +151,11 @@ export function InterpretConfirmationPanel(props: {
         </dd>
         {next && (
           <>
-            <dt className="font-medium">Insurance</dt>
+            <dt className="font-semibold">Insurance</dt>
             <dd>{formatPayer(next.payer_canonical, next.line_of_business)}</dd>
-            <dt className="font-medium">Price type</dt>
+            <dt className="font-semibold">Price type</dt>
             <dd>{formatAmountBasis(next.amount_basis)}</dd>
-            <dt className="font-medium">Care setting</dt>
+            <dt className="font-semibold">Care setting</dt>
             <dd aria-live="polite">
               {formatSetting(next.setting)}
               {setting &&
@@ -399,7 +399,7 @@ export function SearchControls(props: {
 
   return (
     <section aria-labelledby="search-heading" className="card p-0 print:hidden">
-      <div className="grid gap-5 p-4 md:grid-cols-2 md:gap-8 md:p-5">
+      <div className="grid gap-5 p-4 md:grid-cols-2 md:gap-8">
         <div className="min-w-0 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 id="search-heading" tabIndex={-1} className="section-heading">
@@ -408,10 +408,10 @@ export function SearchControls(props: {
             {props.onViewResults && (
               <button
                 type="button"
-                className="link min-h-9 text-sm md:hidden"
+                className="link tap text-sm md:hidden"
                 onClick={props.onViewResults}
               >
-                View results <span aria-hidden="true">↓</span>
+                View results
               </button>
             )}
           </div>
@@ -477,7 +477,7 @@ export function SearchControls(props: {
                       type="button"
                       disabled={!hasSupportedBasis(match)}
                       aria-pressed={match === selectedMatch}
-                      className="block w-full rounded-md border border-transparent bg-teal-50 px-3 py-2 text-left font-medium text-teal-900 hover:underline aria-pressed:border-current dark:bg-teal-950 dark:text-teal-100"
+                      className="block w-full rounded-md border border-transparent bg-teal-50 px-3 py-2 text-left font-semibold text-slate-900 hover:underline aria-pressed:border-current dark:bg-teal-950 dark:text-teal-300"
                       onClick={() => {
                         if (match !== selectedMatch) props.onSelectProc(match);
                         procedureRef.current?.focus();

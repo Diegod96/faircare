@@ -63,7 +63,7 @@ export function SavedComparisons(props: {
           Saved only in this browser. Your choices are stored, not the prices.
         </p>
         {failed && (
-          <p role="alert" className="text-rose-700 dark:text-rose-300">
+          <p role="alert" className="text-rose-900 dark:text-rose-100">
             Couldn't delete it. Your browser may be blocking storage.
           </p>
         )}
@@ -119,7 +119,7 @@ export function SavedComparisons(props: {
                           <dl>
                             {choices.map(([field, value]) => (
                               <div key={field}>
-                                <dt className="inline font-medium">{field}: </dt>
+                                <dt className="inline font-semibold">{field}: </dt>
                                 <dd className="inline">{value}</dd>
                               </div>
                             ))}

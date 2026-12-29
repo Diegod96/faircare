@@ -27,7 +27,7 @@ export function DiagnosticsDrawer({
   const ms = (v: number | null) => (v === null ? "—" : `${v} ms`);
   return (
     <details className="card text-sm" data-testid="diagnostics">
-      <summary className="cursor-pointer font-medium">Technical details</summary>
+      <summary className="cursor-pointer py-3 font-semibold md:py-0.5">Technical details</summary>
       <dl className="mt-3 grid grid-cols-[max-content_1fr] gap-x-4 gap-y-1 font-mono text-xs">
         <dt>snapshot_id</dt>
         <dd className="break-all">{comparison?.snapshot_id ?? catalogSnapshotId ?? "—"}</dd>

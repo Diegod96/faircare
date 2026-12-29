@@ -40,11 +40,11 @@ function SourceDisclosure({
   const s = claim.source;
   return (
     <details className="mt-1 text-sm" onToggle={(e) => setOpen(e.currentTarget.open)}>
-      <summary className="cursor-pointer text-teal-700 underline-offset-2 hover:underline dark:text-teal-300">
+      <summary className="cursor-pointer py-3 md:py-0.5 text-teal-700 underline-offset-2 hover:underline dark:text-teal-300">
         View source
       </summary>
       <div className="mt-2 space-y-2 rounded-md bg-slate-100 p-3 dark:bg-slate-800">
-        <p className="text-slate-700 dark:text-slate-200">
+        <p className="text-slate-900 dark:text-slate-100">
           Billing code {s.code_type} {s.billing_code}, {formatAmountBasis(s.amount_basis)},{" "}
           {s.policy_tier === "strict"
             ? "like-for-like prices only"
@@ -144,7 +144,7 @@ export function BriefAndScripts({
   return (
     <div className="grid gap-6 lg:grid-cols-2 print:block">
       <section aria-labelledby="brief-heading" className="card space-y-4">
-        <h2 id="brief-heading" className="text-lg font-semibold">
+        <h2 id="brief-heading" className="section-heading">
           What the numbers say
         </h2>
         <p className="text-sm text-slate-600 dark:text-slate-300">
@@ -152,7 +152,7 @@ export function BriefAndScripts({
           {formatReportingPeriod(query.reporting_period)}).
         </p>
         {brief.isFetching && (
-          <p role="status" className="text-xs text-slate-500 dark:text-slate-400">
+          <p role="status" className="text-xs text-slate-600 dark:text-slate-300">
             Updating this summary…
           </p>
         )}
@@ -185,11 +185,11 @@ export function BriefAndScripts({
         <ClaimList claims={main} onRefreshSnapshot={onRefreshSnapshot} />
       </section>
       <section aria-labelledby="scripts-heading" className="card space-y-4 print:hidden">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <h2 id="scripts-heading" className="text-lg font-semibold">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <h2 id="scripts-heading" className="section-heading">
             Questions to ask when you call
           </h2>
-          <fieldset className="inline-flex rounded-lg border border-slate-300 p-0.5 dark:border-slate-700">
+          <fieldset className="segmented">
             <legend className="sr-only">Coverage</legend>
             {(
               [
@@ -202,11 +202,7 @@ export function BriefAndScripts({
                 type="button"
                 aria-pressed={mode === m}
                 onClick={() => selectMode(m)}
-                className={`rounded-md px-3 py-1 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 ${
-                  mode === m
-                    ? "bg-teal-700 text-white dark:bg-teal-500 dark:text-slate-950"
-                    : "text-slate-700 dark:text-slate-200"
-                }`}
+                className="segment"
               >
                 {label}
               </button>

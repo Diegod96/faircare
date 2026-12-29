@@ -82,7 +82,7 @@ function useTheme() {
 
 function ThemeSwitcher({ theme, onChange }: { theme: Theme; onChange: (t: Theme) => void }) {
   return (
-    <fieldset className="ml-auto inline-flex rounded-lg border border-slate-300 p-0.5 text-xs dark:border-slate-700 print:hidden">
+    <fieldset className="segmented ml-auto print:hidden">
       <legend className="sr-only">Color theme</legend>
       {(["system", "light", "dark"] as const).map((t) => (
         <button
@@ -90,11 +90,7 @@ function ThemeSwitcher({ theme, onChange }: { theme: Theme; onChange: (t: Theme)
           type="button"
           aria-pressed={theme === t}
           onClick={() => onChange(t)}
-          className={`min-h-8 rounded-md px-2.5 py-1 capitalize focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 ${
-            theme === t
-              ? "bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900"
-              : "text-slate-600 dark:text-slate-300"
-          }`}
+          className="segment capitalize"
         >
           {t}
         </button>
@@ -153,7 +149,7 @@ export function PayerSwitchBanner(props: {
     <p
       role="status"
       aria-live="polite"
-      className="sticky top-2 z-10 rounded-lg border border-sky-300 bg-sky-50 p-3 text-sm text-sky-900 shadow-sm dark:border-sky-700 dark:bg-sky-950 dark:text-sky-100"
+      className="sticky top-2 z-10 rounded-lg border border-sky-300 bg-sky-50 p-3 text-sm text-slate-900 shadow-sm dark:border-sky-700 dark:bg-sky-950 dark:text-slate-100"
     >
       {label}
     </p>
@@ -165,11 +161,11 @@ export function SummaryChips({ comparison: c }: { comparison: ComparisonResult }
   const hospitals = new Set([...c.hospitals, ...c.unrated_hospitals].map((h) => h.ccn)).size;
   return (
     <ul
-      className="flex flex-wrap items-center gap-x-4 gap-y-2 text-sm text-slate-700 dark:text-slate-200"
+      className="flex flex-wrap items-center gap-x-4 gap-y-2 text-sm text-slate-900 dark:text-slate-100"
       aria-label="Comparison summary"
     >
       {(sole || unrankedPrices(c) || c.cohort_p50 !== null) && (
-        <li className="font-semibold text-lg tabular-nums text-teal-800 dark:text-teal-200">
+        <li className="font-semibold text-xl tabular-nums text-teal-700 dark:text-teal-300">
           {unrankedPrices(c)
             ? "Prices not ranked"
             : sole
@@ -214,7 +210,7 @@ export function CohortStateNotice(props: {
   if (c.price_cohort_n === 0) {
     return (
       <section role="status" data-state="zero-results" className={`${box} space-y-3`}>
-        <h2 className="text-base font-semibold">No comparable prices found</h2>
+        <h2 className="section-heading">No comparable prices found</h2>
         <p>
           No hospital price file published a rate for this exact combination of procedure,
           insurance, price type, setting, and billing class. Try another option, or widen the match.
@@ -315,7 +311,7 @@ export function ComparisonView(props: {
             >
               {contextFacts(query).map(([label, value]) => (
                 <div key={label}>
-                  <dt className="inline font-medium">{label}: </dt>
+                  <dt className="inline font-semibold">{label}: </dt>
                   <dd className="inline">{value}</dd>
                 </div>
               ))}
@@ -326,7 +322,7 @@ export function ComparisonView(props: {
         {props.actions}
         {c.price_cohort_n > 0 &&
           c.relaxed_dimensions.some((d) => d === "drug_unit" || d === "drug_type") && (
-            <p role="note" className="text-sm text-amber-800 dark:text-amber-200">
+            <p role="note" className="text-sm text-amber-900 dark:text-amber-100">
               This comparison can include different drug billing units. Prices are shown as
               published, without converting them to a common unit.
             </p>
@@ -347,10 +343,10 @@ export function ComparisonView(props: {
               </h2>
               <button
                 type="button"
-                className="link min-h-10 text-sm"
+                className="link tap text-sm"
                 onClick={() => jumpTo("search-heading")}
               >
-                Back to filters <span aria-hidden="true">↑</span>
+                Back to filters
               </button>
             </div>
             <HospitalList
@@ -412,7 +408,7 @@ export function ComparisonView(props: {
           >
             {c.price_cohort_n > 1 && (
               <section aria-labelledby="chart-heading" className="card space-y-3 lg:col-span-2">
-                <h2 id="chart-heading" className="text-lg font-semibold">
+                <h2 id="chart-heading" className="section-heading">
                   Price vs. quality
                 </h2>
                 <ParetoChart
@@ -463,7 +459,7 @@ function LoadingLayout({ controls = false }: { controls?: boolean }) {
   return (
     <div aria-hidden="true" className="space-y-5 print:hidden">
       {controls ? (
-        <div className="card grid gap-6 md:grid-cols-2">
+        <div className="card grid min-h-[53.5rem] content-start gap-6 md:min-h-[25.5rem] md:grid-cols-2 lg:min-h-[23.1875rem]">
           {["procedure", "coverage"].map((part) => (
             <div key={part} className="space-y-4">
               <div className="placeholder-block h-6 w-1/2" />
@@ -892,7 +888,7 @@ export function App() {
       <main className="mx-auto max-w-6xl space-y-5 px-4 py-4">
         {isSynthetic && <SyntheticDemoBanner />}
         {base.isPending && (
-          <p role="status" className="text-sm">
+          <p role="status" className={base.isPaused ? "text-sm" : "sr-only"}>
             {base.isPaused
               ? "Loading procedures is paused until you’re back online."
               : "Loading procedures…"}
@@ -1027,7 +1023,7 @@ export function App() {
           />
         )}
         {!displayed && readyParams && (compare.isFetching || compare.isPaused) && (
-          <p role="status" className="text-sm">
+          <p role="status" className={compare.isPaused ? "text-sm" : "sr-only"}>
             {compare.isPaused
               ? "Comparison paused until you’re back online."
               : "Loading hospital prices…"}
@@ -1112,7 +1108,7 @@ export function App() {
           coverageMode={activeCoverage}
         />
         {displayed && <PrintDetails comparison={displayed.data} query={displayed.query} />}
-        <p className="text-xs text-slate-500 dark:text-slate-400">
+        <p className="text-xs text-slate-600 dark:text-slate-300">
           FairCare shows hospital-published prices and public CMS quality data. It is not medical,
           billing, or insurance advice; confirm costs with the hospital and your insurer.
         </p>

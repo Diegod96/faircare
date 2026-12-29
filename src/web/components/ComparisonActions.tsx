@@ -38,7 +38,7 @@ function Choices({ comparison: c, query }: Shown) {
       {describeChoices({ snapshot_id: c.snapshot_id, params: query }, label).map(
         ([term, value]) => (
           <div key={term} className="min-w-0">
-            <dt className="inline font-medium">{term}: </dt>
+            <dt className="inline font-semibold">{term}: </dt>
             <dd className="inline">{value}</dd>
           </div>
         ),
@@ -200,7 +200,7 @@ export function ComparisonActions(
           </div>
         </section>
       )}
-      <p role="status" className="text-sm text-slate-700 empty:hidden dark:text-slate-200">
+      <p role="status" className="text-sm text-slate-900 empty:hidden dark:text-slate-100">
         {message}
       </p>
     </div>
@@ -214,13 +214,13 @@ export function PrintDetails(props: Shown) {
   return (
     <div className="hidden space-y-4 text-sm print:block">
       <section className="break-inside-avoid space-y-2">
-        <h2 className="text-lg font-semibold">About this comparison</h2>
+        <h2 className="section-heading">About this comparison</h2>
         <Choices {...props} />
         {sources && <p>Data snapshot created: {formatDay(sources.created_at)}</p>}
       </section>
       {c.price_cohort_n > 0 && (
         <section className="space-y-2">
-          <h2 className="text-lg font-semibold">Price sources</h2>
+          <h2 className="section-heading">Price sources</h2>
           {sources ? (
             <ProvenanceDetails data={sources} />
           ) : (

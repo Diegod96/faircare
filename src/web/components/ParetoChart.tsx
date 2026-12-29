@@ -100,39 +100,15 @@ export function logTicks(lo: number, hi: number): number[] {
   return out;
 }
 
-/** Accessible per-hospital colors, cycled deterministically in cohort order. */
-const PALETTE = [
-  {
-    fill: "fill-teal-600 dark:fill-teal-400",
-    stroke: "stroke-teal-600 dark:stroke-teal-400",
-    bg: "bg-teal-600 dark:bg-teal-400",
-  },
-  {
-    fill: "fill-blue-600 dark:fill-blue-400",
-    stroke: "stroke-blue-600 dark:stroke-blue-400",
-    bg: "bg-blue-600 dark:bg-blue-400",
-  },
-  {
-    fill: "fill-violet-600 dark:fill-violet-400",
-    stroke: "stroke-violet-600 dark:stroke-violet-400",
-    bg: "bg-violet-600 dark:bg-violet-400",
-  },
-  {
-    fill: "fill-amber-600 dark:fill-amber-400",
-    stroke: "stroke-amber-600 dark:stroke-amber-400",
-    bg: "bg-amber-600 dark:bg-amber-400",
-  },
-  {
-    fill: "fill-rose-600 dark:fill-rose-400",
-    stroke: "stroke-rose-600 dark:stroke-rose-400",
-    bg: "bg-rose-600 dark:bg-rose-400",
-  },
-  {
-    fill: "fill-cyan-700 dark:fill-cyan-300",
-    stroke: "stroke-cyan-700 dark:stroke-cyan-300",
-    bg: "bg-cyan-700 dark:bg-cyan-300",
-  },
-] as const;
+/** One colour for every hospital, so colour only ever marks the selected one. */
+const DOT = {
+  fill: "fill-slate-600 dark:fill-slate-400",
+  stroke: "stroke-slate-600 dark:stroke-slate-400",
+};
+const SELECTED_DOT = {
+  fill: "fill-teal-600 dark:fill-teal-400",
+  stroke: "stroke-teal-600 dark:stroke-teal-400",
+};
 
 const KNOWN_SHORT_NAMES: Record<string, string> = {
   "TEMPLE UNIVERSITY HOSPITAL": "Temple",
@@ -208,49 +184,18 @@ const labelWidth = (s: string) => s.length * 7.5;
 
 function Notice({ children }: { children: ReactNode }) {
   return (
-    <p className="rounded-lg border border-slate-200 bg-slate-100 p-4 text-sm text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200">
+    <p className="rounded-lg border border-slate-200 bg-slate-100 p-4 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100">
       {children}
     </p>
   );
 }
 
-const PILL =
-  "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 disabled:cursor-not-allowed disabled:opacity-50";
-const PILL_ON =
-  "border-teal-600 bg-teal-50 text-teal-900 dark:border-teal-400 dark:bg-teal-950 dark:text-teal-100";
-const PILL_OFF =
-  "border-slate-300 bg-white text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800";
-
-function TogglePill(props: { label: string; pressed: boolean; onToggle: () => void }) {
+function Toggle(props: { label: string; pressed: boolean; onToggle: () => void }) {
   return (
-    <button
-      type="button"
-      aria-pressed={props.pressed}
-      onClick={props.onToggle}
-      className={`${PILL} ${props.pressed ? PILL_ON : PILL_OFF}`}
-    >
-      <span
-        aria-hidden="true"
-        className={`inline-flex size-3.5 items-center justify-center rounded-sm border ${
-          props.pressed
-            ? "border-teal-600 bg-teal-600 text-white dark:border-teal-400 dark:bg-teal-400 dark:text-slate-950"
-            : "border-slate-400 dark:border-slate-500"
-        }`}
-      >
-        {props.pressed && (
-          <svg viewBox="0 0 12 12" className="size-2.5" fill="none" aria-hidden="true">
-            <path
-              d="M2.5 6.5l2.5 2.5 4.5-5"
-              stroke="currentColor"
-              strokeWidth={2}
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            />
-          </svg>
-        )}
-      </span>
+    <label className="tap gap-2 text-sm">
+      <input type="checkbox" checked={props.pressed} onChange={props.onToggle} />
       {props.label}
-    </button>
+    </label>
   );
 }
 
@@ -420,7 +365,7 @@ export function ParetoChart(props: {
       index: i,
       name: shortNames[i] as string,
       fullName: h.hospital_name,
-      color: PALETTE[i % PALETTE.length] as (typeof PALETTE)[number],
+      color: key === selectedKey ? SELECTED_DOT : DOT,
       onFrontier,
       active,
       opacity,
@@ -561,23 +506,15 @@ export function ParetoChart(props: {
         <summary className="filter-toggle">Chart options</summary>
         <div className="flex flex-wrap items-center gap-2 pt-1">
           {canGuide && (
-            <TogglePill
+            <Toggle
               label="Line: not beaten on both price and quality"
               pressed={showGuide}
               onToggle={() => setShowGuide((v) => !v)}
             />
           )}
-          <TogglePill
-            label="Ranges"
-            pressed={showRanges}
-            onToggle={() => setShowRanges((v) => !v)}
-          />
+          <Toggle label="Ranges" pressed={showRanges} onToggle={() => setShowRanges((v) => !v)} />
           {/* biome-ignore lint/a11y/useSemanticElements: a segmented switch, not a form fieldset. */}
-          <div
-            role="group"
-            aria-label="Price axis scale"
-            className="ml-auto inline-flex overflow-hidden rounded-full border border-slate-300 text-xs font-medium dark:border-slate-700"
-          >
+          <div role="group" aria-label="Price axis scale" className="segmented ml-auto">
             {(["linear", "log"] as const).map((s) => (
               <button
                 key={s}
@@ -591,11 +528,7 @@ export function ParetoChart(props: {
                   setChoice(null);
                   setScaleChoice(s);
                 }}
-                className={`px-3 py-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-teal-600 disabled:cursor-not-allowed disabled:opacity-40 ${
-                  scale === s
-                    ? "bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900"
-                    : "bg-white text-slate-700 hover:bg-slate-100 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
-                }`}
+                className="segment"
               >
                 {s === "linear" ? "Linear" : "Log"}
               </button>
@@ -623,7 +556,7 @@ export function ParetoChart(props: {
               strokeDasharray="2 5"
               className="stroke-slate-300 dark:stroke-slate-700"
             />
-            <text x={M.l - 8} y={y(t) + 4} textAnchor="end" className="fill-current text-[11px]">
+            <text x={M.l - 8} y={y(t) + 4} textAnchor="end" className="fill-current text-xs">
               {Number(t.toPrecision(3))}
             </text>
           </g>
@@ -645,12 +578,7 @@ export function ParetoChart(props: {
               y2={H - M.b + 4}
               className="stroke-slate-500 dark:stroke-slate-400"
             />
-            <text
-              x={x(t)}
-              y={H - M.b + 18}
-              textAnchor="middle"
-              className="fill-current text-[11px]"
-            >
+            <text x={x(t)} y={H - M.b + 18} textAnchor="middle" className="fill-current text-xs">
               {formatUsdAxis(t)}
             </text>
           </g>
@@ -715,7 +643,7 @@ export function ParetoChart(props: {
                     : "indeterminate"
                   : "false"
               }
-              className="cursor-pointer outline-none [&:focus-visible>circle:first-child]:stroke-teal-500"
+              className="cursor-pointer"
               onClick={(e) => {
                 const matrix = e.currentTarget.getScreenCTM();
                 if (e.detail && matrix) {
@@ -805,7 +733,7 @@ export function ParetoChart(props: {
             paintOrder="stroke"
             strokeWidth={3}
             strokeLinejoin="round"
-            className="pointer-events-none fill-slate-800 stroke-white text-[11px] font-medium dark:fill-slate-100 dark:stroke-slate-900"
+            className="pointer-events-none fill-slate-800 stroke-white text-xs font-semibold dark:fill-slate-100 dark:stroke-slate-900"
           >
             {name}
           </text>
@@ -842,7 +770,7 @@ export function ParetoChart(props: {
         </fieldset>
       )}
       {/* Size one row to the longest wrapped detail so hovering never moves the legend. */}
-      <div className="grid text-sm text-slate-700 dark:text-slate-200">
+      <div className="grid text-sm text-slate-900 dark:text-slate-100">
         {rated.map((h) => (
           <span
             key={hospitalKey(h)}
