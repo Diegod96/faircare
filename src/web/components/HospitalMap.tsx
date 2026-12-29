@@ -96,7 +96,7 @@ export class MapErrorBoundary extends Component<
 
 function qualityText({ quality }: HospitalResult) {
   return quality && quality.score_numeric !== null
-    ? `Quality: ${formatQualityScore(quality)} (${formatDirection(quality)}) · ${qualityContext(quality)}`
+    ? `Quality: ${formatQualityScore(quality)} (${formatDirection(quality)}). ${qualityContext(quality)}.`
     : null;
 }
 
@@ -105,7 +105,7 @@ function HospitalSummary({ h, unranked }: { h: HospitalResult; unranked: boolean
     <div className="space-y-1 rounded-lg border border-teal-600 bg-teal-50 p-3 text-sm dark:bg-teal-950">
       <p className="font-semibold">
         {h.hospital_name}
-        {h.health_system ? ` · ${h.health_system}` : ""}
+        {h.health_system ? `, ${h.health_system}` : ""}
       </p>
       <p>{publishedAmount(h, unranked)}</p>
       <p>{qualityText(h) ?? "No rating for this measure"}</p>
@@ -181,7 +181,7 @@ export function HospitalMap({
       data-map-status={status}
     >
       <h2 id="map-heading" className="text-lg font-semibold">
-        Hospital Map · Philadelphia Area
+        Hospital map
       </h2>
       {status === "offline" ? (
         <div
@@ -280,44 +280,43 @@ export function HospitalMap({
           {unlocated === 1 ? "is" : "are"} in the hospital list above.
         </p>
       )}
-      {all.length > 6 && (
-        <p className="text-sm">Use arrow keys to move between hospitals. Press Enter to select.</p>
+      {status === "offline" && (
+        <>
+          {all.length > 6 && (
+            <p className="text-sm">
+              Use arrow keys to move between hospitals. Press Enter to select.
+            </p>
+          )}
+          <ul aria-label="Hospitals in this comparison" className="flex flex-wrap gap-2 text-sm">
+            {all.map((h) => {
+              const key = hospitalKey(h);
+              const isSelected = key === selectedKey;
+              return (
+                <li key={key} className="min-w-0 max-w-full">
+                  <button
+                    type="button"
+                    aria-pressed={isSelected}
+                    {...navigate(key)}
+                    onClick={() => onSelect(key)}
+                    className={`flex min-h-11 max-w-full items-center font-medium gap-1.5 rounded-full border px-2.5 py-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 ${
+                      isSelected
+                        ? "border-teal-600 bg-teal-50 dark:bg-teal-950"
+                        : "border-slate-300 dark:border-slate-700"
+                    }`}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`size-2 shrink-0 rounded-full ${KIND_DOT[markerKind(h)]}`}
+                    />
+                    <span className="min-w-0 break-words">{h.hospital_name}</span>
+                  </button>
+                </li>
+              );
+            })}
+            {all.length === 0 && <li>No hospitals to place on the map for this search.</li>}
+          </ul>
+        </>
       )}
-      <ul
-        aria-label={
-          status === "offline" || unlocated > 0
-            ? "Hospitals in this comparison"
-            : "Hospitals on the map"
-        }
-        className="flex flex-wrap gap-2 text-sm"
-      >
-        {all.map((h) => {
-          const key = hospitalKey(h);
-          const isSelected = key === selectedKey;
-          return (
-            <li key={key} className="min-w-0 max-w-full">
-              <button
-                type="button"
-                aria-pressed={isSelected}
-                {...navigate(key)}
-                onClick={() => onSelect(key)}
-                className={`flex min-h-11 max-w-full items-center font-medium gap-1.5 rounded-full border px-2.5 py-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 ${
-                  isSelected
-                    ? "border-teal-600 bg-teal-50 dark:bg-teal-950"
-                    : "border-slate-300 dark:border-slate-700"
-                }`}
-              >
-                <span
-                  aria-hidden="true"
-                  className={`size-2 shrink-0 rounded-full ${KIND_DOT[markerKind(h)]}`}
-                />
-                <span className="min-w-0 break-words">{h.hospital_name}</span>
-              </button>
-            </li>
-          );
-        })}
-        {all.length === 0 && <li>No hospitals to place on the map for this search.</li>}
-      </ul>
       <div aria-live="polite">
         {selected && <HospitalSummary h={selected} unranked={unranked} />}
       </div>

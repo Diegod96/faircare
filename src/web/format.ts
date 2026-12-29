@@ -36,19 +36,6 @@ const usdCompact = new Intl.NumberFormat("en-US", {
 export const formatUsdAxis = (n: number) =>
   n >= 10_000 ? usdCompact.format(n) : (Number.isInteger(n) ? usdWhole : usdFormat).format(n);
 
-const ordinal = (n: number) => {
-  const s = ["th", "st", "nd", "rd"];
-  const v = n % 100;
-  return `${n}${s[(v - 20) % 10] ?? s[v] ?? s[0]}`;
-};
-
-/** 0 = cheapest file in the cohort. N/A without a rank or with fewer than two price files. */
-export function formatPercentileRank(rank: number | null, priceCohortN: number): string {
-  if (rank === null || priceCohortN < 2) return "N/A";
-  const pct = Math.round(rank * 100);
-  return pct === 0 ? "0th percentile (lowest)" : `${ordinal(pct)} percentile`;
-}
-
 const humanize = (s: string) =>
   s
     .replace(/[_-]+/g, " ")
@@ -146,7 +133,7 @@ export function formatQualityScore(q: QualityMeasure | null): string {
 }
 
 export function qualityContext(q: QualityMeasure) {
-  return `CMS · ${q.measure_label} · ${q.scope === "hospital_wide" ? "Hospital-wide" : "Procedure-specific"} · ${formatReportingPeriod(q.reporting_period)}`;
+  return `${q.measure_label}, from CMS, ${q.scope === "hospital_wide" ? "whole hospital" : "this procedure only"}, ${formatReportingPeriod(q.reporting_period)}`;
 }
 
 export function unrankedPrices(c: ComparisonResult) {
@@ -154,7 +141,10 @@ export function unrankedPrices(c: ComparisonResult) {
 }
 
 export function publishedAmount(h: HospitalResult, unranked: boolean) {
-  if (!unranked) return `Median published rate: ${formatUsd(h.mrf_median_usd)}`;
+  if (!unranked) {
+    const label = h.eligible_row_count === 1 ? "Only published rate" : "Median published rate";
+    return `${label}: ${formatUsd(h.mrf_median_usd)}`;
+  }
   const range =
     h.mrf_min_usd === h.mrf_max_usd
       ? formatUsd(h.mrf_min_usd)
@@ -165,7 +155,12 @@ export function publishedAmount(h: HospitalResult, unranked: boolean) {
 export const formatDirection = (q: Pick<QualityMeasure, "direction">) =>
   q.direction === "lower_is_better" ? "lower is better" : "higher is better";
 
-export { formatDay, formatReportingPeriod } from "../shared/brief-claims.js";
+export {
+  formatDay,
+  formatReportingPeriod,
+  priceRankText,
+  rankTied,
+} from "../shared/brief-claims.js";
 
 export function formatDrugBilling(
   { drug_unit: unit, drug_type: type }: DrugBillingPair,
@@ -184,27 +179,37 @@ export function formatDrugBilling(
   return `${unit} ${type}`;
 }
 
-export function compareContextLabel(p: CompareParams, includeCoverage = true): string {
-  return [
-    `${p.code_type} ${p.billing_code}`,
-    ...(includeCoverage
-      ? [formatPayer(p.payer_canonical, p.line_of_business), formatAmountBasis(p.amount_basis)]
-      : []),
-    formatSetting(p.setting),
-    p.relaxed_dimensions.includes("billing_class")
-      ? "Billing classes may vary"
-      : formatBillingClass(p.billing_class),
-    ...(p.modifiers !== null && !p.relaxed_dimensions.includes("modifiers")
-      ? [`Billing modifiers: ${p.modifiers}`]
-      : []),
-    ...(p.code_type === "NDC" ||
+/** The choices behind a comparison, each with its name. */
+export function contextFacts(p: CompareParams): [label: string, value: string][] {
+  const drug =
+    p.code_type === "NDC" ||
     p.drug_unit !== null ||
     p.drug_type !== null ||
-    p.relaxed_dimensions.some((d) => d === "drug_unit" || d === "drug_type")
-      ? [formatDrugBilling(p, p.relaxed_dimensions)]
+    p.relaxed_dimensions.some((d) => d === "drug_unit" || d === "drug_type");
+  return [
+    ["Code", `${p.code_type} ${p.billing_code}`],
+    ["Insurance", formatPayer(p.payer_canonical, p.line_of_business)],
+    ["Price type", formatAmountBasis(p.amount_basis)],
+    ["Setting", formatSetting(p.setting)],
+    [
+      "Fee",
+      p.relaxed_dimensions.includes("billing_class")
+        ? "Billing classes may vary"
+        : formatBillingClass(p.billing_class),
+    ],
+    ...(p.modifiers !== null && !p.relaxed_dimensions.includes("modifiers")
+      ? [["Billing modifiers", p.modifiers] as [string, string]]
       : []),
-  ].join(" · ");
+    ...(drug
+      ? [["Drug billing", formatDrugBilling(p, p.relaxed_dimensions)] as [string, string]]
+      : []),
+  ];
 }
+
+export const compareContextLabel = (p: CompareParams) =>
+  contextFacts(p)
+    .map(([, value]) => value)
+    .join(", ");
 
 // ---- Deriving and syncing comparison parameters from the catalog ----
 

@@ -274,7 +274,6 @@ export function ParetoChart(props: {
     return () => observer.disconnect();
   }, []);
   const [showGuide, setShowGuide] = useState(true);
-  const [showLabels, setShowLabels] = useState(true);
   const [showRanges, setShowRanges] = useState(true);
   const [scaleChoice, setScaleChoice] = useState<Scale>("linear");
   const [focusedKey, setFocusedKey] = useState<string | null>(null);
@@ -302,7 +301,6 @@ export function ParetoChart(props: {
 
   const keys = rated.map(hospitalKey);
   const markerNav = useHospitalNavigation(keys, selectedKey);
-  const legendNav = useHospitalNavigation(keys, selectedKey);
   if (unrankedPrices(c))
     return (
       <Notice>
@@ -452,16 +450,14 @@ export function ParetoChart(props: {
   const activePoint = points.find((p) => p.active) ?? null;
 
   // Direct labels: active first, then frontier by price, then the rest; first free candidate wins.
-  const labelled = showLabels
-    ? points
-        .filter((p) => p.active || !emphasis || p.onFrontier)
-        .sort(
-          (a, b) =>
-            Number(b.active) - Number(a.active) ||
-            Number(b.onFrontier) - Number(a.onFrontier) ||
-            a.h.mrf_median_usd - b.h.mrf_median_usd,
-        )
-    : [];
+  const labelled = points
+    .filter((p) => p.active || !emphasis || p.onFrontier)
+    .sort(
+      (a, b) =>
+        Number(b.active) - Number(a.active) ||
+        Number(b.onFrontier) - Number(a.onFrontier) ||
+        a.h.mrf_median_usd - b.h.mrf_median_usd,
+    );
   const placed: Box[] = [];
   // Points drawn on top of one another share a name; the active one keeps its own.
   const groups: (typeof points)[] = [];
@@ -561,48 +557,54 @@ export function ParetoChart(props: {
           value.
         </p>
       )}
-      <div className="flex flex-wrap items-center gap-2">
-        {canGuide && (
+      <details>
+        <summary className="filter-toggle">Chart options</summary>
+        <div className="flex flex-wrap items-center gap-2 pt-1">
+          {canGuide && (
+            <TogglePill
+              label="Line: not beaten on both price and quality"
+              pressed={showGuide}
+              onToggle={() => setShowGuide((v) => !v)}
+            />
+          )}
           <TogglePill
-            label="Line: not beaten on both price and quality"
-            pressed={showGuide}
-            onToggle={() => setShowGuide((v) => !v)}
+            label="Ranges"
+            pressed={showRanges}
+            onToggle={() => setShowRanges((v) => !v)}
           />
-        )}
-        <TogglePill label="Labels" pressed={showLabels} onToggle={() => setShowLabels((v) => !v)} />
-        <TogglePill label="Ranges" pressed={showRanges} onToggle={() => setShowRanges((v) => !v)} />
-        {/* biome-ignore lint/a11y/useSemanticElements: a segmented switch, not a form fieldset. */}
-        <div
-          role="group"
-          aria-label="Price axis scale"
-          className="ml-auto inline-flex overflow-hidden rounded-full border border-slate-300 text-xs font-medium dark:border-slate-700"
-        >
-          {(["linear", "log"] as const).map((s) => (
-            <button
-              key={s}
-              type="button"
-              aria-pressed={scale === s}
-              disabled={s === "log" && !logAllowed}
-              title={
-                s === "log" && !logAllowed ? "Log scale needs every price above $0" : undefined
-              }
-              onClick={() => {
-                setChoice(null);
-                setScaleChoice(s);
-              }}
-              className={`px-3 py-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-teal-600 disabled:cursor-not-allowed disabled:opacity-40 ${
-                scale === s
-                  ? "bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900"
-                  : "bg-white text-slate-700 hover:bg-slate-100 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
-              }`}
-            >
-              {s === "linear" ? "Linear" : "Log"}
-            </button>
-          ))}
+          {/* biome-ignore lint/a11y/useSemanticElements: a segmented switch, not a form fieldset. */}
+          <div
+            role="group"
+            aria-label="Price axis scale"
+            className="ml-auto inline-flex overflow-hidden rounded-full border border-slate-300 text-xs font-medium dark:border-slate-700"
+          >
+            {(["linear", "log"] as const).map((s) => (
+              <button
+                key={s}
+                type="button"
+                aria-pressed={scale === s}
+                disabled={s === "log" && !logAllowed}
+                title={
+                  s === "log" && !logAllowed ? "Log scale needs every price above $0" : undefined
+                }
+                onClick={() => {
+                  setChoice(null);
+                  setScaleChoice(s);
+                }}
+                className={`px-3 py-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-teal-600 disabled:cursor-not-allowed disabled:opacity-40 ${
+                  scale === s
+                    ? "bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900"
+                    : "bg-white text-slate-700 hover:bg-slate-100 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                }`}
+              >
+                {s === "linear" ? "Linear" : "Log"}
+              </button>
+            ))}
+          </div>
         </div>
-      </div>
+      </details>
       <p className="text-xs text-slate-600 dark:text-slate-300">
-        <strong>↑ Better · {qualityContext(q0)}</strong> (
+        <strong>↑ Better</strong>: {qualityContext(q0)} (
         {qualityUnits[q0.score_unit] && `${qualityUnits[q0.score_unit]}, `}
         {formatDirection(q0)})
       </p>
@@ -831,7 +833,7 @@ export function ParetoChart(props: {
               className="btn-secondary w-full text-left"
               onClick={() => closeChoice(key)}
             >
-              {h.hospital_name} · {formatUsd(h.mrf_median_usd)} · {formatQualityScore(h.quality)}
+              {h.hospital_name}, {formatUsd(h.mrf_median_usd)}, {formatQualityScore(h.quality)}
             </button>
           ))}
           <button type="button" className="btn-secondary" onClick={() => closeChoice()}>
@@ -853,42 +855,9 @@ export function ParetoChart(props: {
         <p aria-live="polite" className="col-start-1 row-start-1">
           {summary
             ? details(summary)
-            : "Tap a point or hospital name to see details. Use arrow keys to preview and Enter to select."}
+            : "Tap a point to see details. Use arrow keys to preview and Enter to select."}
         </p>
       </div>
-      <ul className="flex flex-wrap gap-2" aria-label="Hospitals in chart">
-        {points.map((p) => {
-          const selected = p.key === selectedKey;
-          const muted = emphasis && !p.onFrontier && !p.active;
-          return (
-            <li key={`p${p.key}`} className="min-w-0 max-w-full">
-              <button
-                type="button"
-                aria-pressed={selected}
-                {...legendNav(p.key)}
-                onClick={() => selectHospital(p.key)}
-                onMouseMove={() => setHoveredKey(p.key)}
-                onMouseLeave={() => setHoveredKey((prev) => (prev === p.key ? null : prev))}
-                onFocus={() => focusHospital(p.key)}
-                onBlur={() => setFocusedKey((prev) => (prev === p.key ? null : prev))}
-                className={`${PILL} min-h-11 max-w-full text-left ${
-                  selected
-                    ? PILL_ON
-                    : muted
-                      ? "border-slate-200 bg-white text-slate-500 hover:border-slate-300 hover:bg-slate-100 hover:text-slate-700 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400 dark:hover:border-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
-                      : PILL_OFF
-                }`}
-              >
-                <span
-                  aria-hidden="true"
-                  className={`size-2.5 shrink-0 rounded-full ${p.color.bg}`}
-                />
-                <span className="min-w-0 wrap-anywhere">{p.h.hospital_name}</span>
-              </button>
-            </li>
-          );
-        })}
-      </ul>
       {captionParts.length > 0 && (
         <figcaption className="text-xs text-slate-600 dark:text-slate-300">
           {captionParts.join(" ")}

@@ -190,13 +190,13 @@ export function InterpretConfirmationPanel(props: {
 }
 
 const procLabel = (x: Procedure) =>
-  `${x.consumer_label ?? x.description ?? x.billing_code} · ${x.code_type} ${x.billing_code}`;
+  `${x.consumer_label ?? x.description ?? x.billing_code}, ${x.code_type} ${x.billing_code}`;
 
 const procedureOption = (x: Procedure) =>
-  `${procLabel(x)} · ${x.available_mrf_count} price file${x.available_mrf_count === 1 ? "" : "s"}`;
+  `${procLabel(x)}, ${x.available_mrf_count} price file${x.available_mrf_count === 1 ? "" : "s"}`;
 
 const measureOption = (m: CatalogResult["measures"][number]) =>
-  `${m.measure_label} · ${formatDirection(m)} (${formatReportingPeriod(m.reporting_period)}) · ${m.rated_ccn_count} rated`;
+  `${m.measure_label}, ${formatDirection(m)} (${formatReportingPeriod(m.reporting_period)}), ${m.rated_ccn_count} rated`;
 
 function PlainLanguageHelper(props: {
   ai: AiStatus | null | undefined;
@@ -210,11 +210,13 @@ function PlainLanguageHelper(props: {
 }) {
   const suggestRef = useRef<HTMLButtonElement>(null);
   const [text, setText] = useState("");
+  const [empty, setEmpty] = useState(false);
   const interpret = useMutation({
     mutationFn: (query: string) => interpretQueryApi({ query, snapshot_id: props.snapshotId }),
   });
   const submit = (e: FormEvent) => {
     e.preventDefault();
+    setEmpty(!text.trim());
     if (props.ai && !interpret.isPending && text.trim()) interpret.mutate(text.trim());
   };
   const errorMessage = interpret.isError ? friendlyError(interpret.error) : null;
@@ -222,7 +224,7 @@ function PlainLanguageHelper(props: {
   return (
     <div className="space-y-2">
       <form onSubmit={submit} className="grid gap-2 md:grid-cols-[1fr_auto]">
-        <Field label="Plain-language search helper (optional)">
+        <Field label="In your own words">
           {(id) => (
             <input
               id={id}
@@ -232,6 +234,7 @@ function PlainLanguageHelper(props: {
               placeholder="e.g. knee MRI, paying cash"
               onChange={(e) => {
                 interpret.reset();
+                setEmpty(false);
                 setText(e.target.value);
               }}
               className="input"
@@ -242,11 +245,16 @@ function PlainLanguageHelper(props: {
           type="submit"
           ref={suggestRef}
           className="btn-secondary self-end py-2"
-          disabled={!props.ai || interpret.isPending || !text.trim()}
+          disabled={!props.ai || interpret.isPending}
         >
           Suggest filters
         </button>
       </form>
+      {empty && (
+        <p role="alert" className="text-sm">
+          Type what you need first, such as knee MRI, paying cash.
+        </p>
+      )}
       {props.retryHealth ? (
         <p role="alert" className="text-sm">
           Search helper unavailable.{" "}
@@ -364,19 +372,19 @@ export function SearchControls(props: {
     }
   };
 
+  /** Null when the matches speak for themselves. */
   function searchMessage() {
     if (props.searchPaused)
       return "Search paused. Your search will resume when you’re back online.";
     if (props.searching) return "Searching procedures…";
     if (props.procedures.length === 0) {
-      return "No procedures match your search. Your selection hasn’t changed.";
+      const query = props.search.trim();
+      return `No match${query ? ` for '${query}'` : ""}. Your procedure hasn't changed.`;
     }
-    const message = selectedMatch
-      ? `Selected procedure: ${procLabel(selectedMatch)}.`
-      : "Choose a match to update prices.";
-    return props.procedures.length > 3 ? `${message} See more in the Procedure menu.` : message;
+    return props.procedures.length > 3 ? "See more in the Procedure menu." : null;
   }
 
+  const [searchOpen, setSearchOpen] = useState(false);
   const localSearchRef = useRef<HTMLInputElement>(null);
   const searchRef = props.searchInputRef ?? localSearchRef;
   const validBasis = AMOUNT_BASES.includes(p.amount_basis);
@@ -407,57 +415,82 @@ export function SearchControls(props: {
               </button>
             )}
           </div>
-          <Field label="Search procedures (name or code)">
-            {(id) => (
-              <div className="relative">
-                <svg
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="2"
-                  aria-hidden="true"
-                  className="pointer-events-none absolute top-1/2 left-3 size-5 -translate-y-1/2 text-teal-700 dark:text-teal-300"
-                >
-                  <circle cx="10.5" cy="10.5" r="7" />
-                  <path d="m16 16 5 5" strokeLinecap="round" />
-                </svg>
-                <input
-                  id={id}
-                  ref={searchRef}
-                  type="search"
-                  value={props.search}
-                  placeholder="e.g. colonoscopy, MRI, 45378"
-                  onChange={(e) => props.onSearch(e.target.value)}
-                  className="input pl-10"
-                />
+          {/* Matches float over the page, so nothing below them moves. */}
+          {/* biome-ignore lint/a11y/noStaticElementInteractions: closes the list when focus leaves. */}
+          <div
+            className="relative"
+            onFocus={() => setSearchOpen(true)}
+            onBlur={(e) => {
+              if (!e.currentTarget.contains(e.relatedTarget)) setSearchOpen(false);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") setSearchOpen(false);
+            }}
+          >
+            <Field label="Search procedures (name or code)">
+              {(id) => (
+                <div className="relative">
+                  <svg
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    aria-hidden="true"
+                    className="pointer-events-none absolute top-1/2 left-3 size-5 -translate-y-1/2 text-teal-700 dark:text-teal-300"
+                  >
+                    <circle cx="10.5" cy="10.5" r="7" />
+                    <path d="m16 16 5 5" strokeLinecap="round" />
+                  </svg>
+                  <input
+                    id={id}
+                    ref={searchRef}
+                    type="search"
+                    value={props.search}
+                    placeholder="e.g. colonoscopy, MRI, 45378"
+                    onChange={(e) => {
+                      setSearchOpen(true);
+                      props.onSearch(e.target.value);
+                    }}
+                    className="input pl-10"
+                  />
+                </div>
+              )}
+            </Field>
+            {filtered && !props.searchFailed && (searchOpen || !props.search.trim()) && (
+              // biome-ignore lint/a11y/noStaticElementInteractions: keeps focus in the search box while clicking a match.
+              <div
+                onMouseDown={(e) => e.preventDefault()}
+                className={
+                  props.search.trim()
+                    ? "absolute top-full right-0 left-0 z-20 mt-1 space-y-1 rounded-lg border border-slate-300 bg-white p-2 text-sm shadow-lg empty:hidden dark:border-slate-600 dark:bg-slate-900"
+                    : "space-y-1 pt-1 text-sm"
+                }
+              >
+                <p role="status" className="text-slate-600 empty:sr-only dark:text-slate-300">
+                  {searchMessage()}
+                </p>
+                {!!props.search.trim() &&
+                  !props.searching &&
+                  props.procedures.slice(0, 3).map((match) => (
+                    <button
+                      key={procKey(match)}
+                      type="button"
+                      disabled={!hasSupportedBasis(match)}
+                      aria-pressed={match === selectedMatch}
+                      className="block w-full rounded-md border border-transparent bg-teal-50 px-3 py-2 text-left font-medium text-teal-900 hover:underline aria-pressed:border-current dark:bg-teal-950 dark:text-teal-100"
+                      onClick={() => {
+                        if (match !== selectedMatch) props.onSelectProc(match);
+                        procedureRef.current?.focus();
+                      }}
+                    >
+                      {match === selectedMatch && <span aria-hidden="true">✓ </span>}
+                      {procLabel(match)}
+                      {!hasSupportedBasis(match) && ", price unavailable"}
+                    </button>
+                  ))}
               </div>
             )}
-          </Field>
-          {filtered && !props.searchFailed && (
-            <div className="space-y-1 text-sm">
-              <p role="status" className="text-slate-600 dark:text-slate-300">
-                {searchMessage()}
-              </p>
-              {!props.searching &&
-                props.procedures.slice(0, 3).map((match) => (
-                  <button
-                    key={procKey(match)}
-                    type="button"
-                    disabled={!hasSupportedBasis(match)}
-                    aria-pressed={match === selectedMatch}
-                    className="block w-full rounded-md border border-transparent bg-teal-50 px-3 py-2 text-left font-medium text-teal-900 hover:underline aria-pressed:border-current dark:bg-teal-950 dark:text-teal-100"
-                    onClick={() => {
-                      if (match !== selectedMatch) props.onSelectProc(match);
-                      procedureRef.current?.focus();
-                    }}
-                  >
-                    {match === selectedMatch && <span aria-hidden="true">✓ </span>}
-                    {procLabel(match)}
-                    {!hasSupportedBasis(match) && " · Price unavailable"}
-                  </button>
-                ))}
-            </div>
-          )}
+          </div>
           <Field label="Procedure">
             {(id) => (
               <WrappingSelect
@@ -475,7 +508,7 @@ export function SearchControls(props: {
                 {procs.map((x) => (
                   <option key={procKey(x)} value={procKey(x)} disabled={!hasSupportedBasis(x)}>
                     {procedureOption(x)}
-                    {!hasSupportedBasis(x) && " · Price unavailable"}
+                    {!hasSupportedBasis(x) && ", price unavailable"}
                   </option>
                 ))}
               </WrappingSelect>
@@ -511,7 +544,7 @@ export function SearchControls(props: {
           )}
           {props.onApplyInterpreted && (
             <details>
-              <summary className="filter-toggle">Plain-language search helper</summary>
+              <summary className="filter-toggle">Describe what you need</summary>
               <div className="pt-2">
                 <PlainLanguageHelper
                   key={props.helperVersion}
@@ -741,7 +774,7 @@ export function SearchControls(props: {
               measure && `${measure.measure_label} (${formatDirection(measure)})`,
             ]
               .filter(Boolean)
-              .join(" · ")}
+              .join(", ")}
           </span>
         </summary>
         <div className="grid gap-3 pt-2 pb-3 sm:grid-cols-2 lg:grid-cols-[1fr_1fr_2fr]">

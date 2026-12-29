@@ -1,5 +1,5 @@
 import { type KeyboardEvent, type ReactNode, type Ref, useState } from "react";
-import { qualityNoteText } from "../../shared/brief-claims.js";
+import { plainBadge, qualityNoteText } from "../../shared/brief-claims.js";
 import type { BillingClass } from "../../shared/ingest-schemas.js";
 import { billingScopeNote } from "../../shared/policy.js";
 import type {
@@ -9,13 +9,13 @@ import type {
 } from "../../shared/schemas.js";
 import {
   formatDirection,
-  formatPercentileRank,
   formatQualityScore,
   formatQualityValue,
-  formatRelaxedBadge,
   formatUsd,
+  priceRankText,
   publishedAmount,
   qualityContext,
+  rankTied,
   unrankedPrices,
 } from "../format.js";
 import { hospitalKey } from "./ParetoChart.js";
@@ -150,7 +150,7 @@ function HospitalRows(props: {
                   </span>
                 )}
                 <span className="block text-xs text-slate-500 dark:text-slate-400">
-                  {h.campus_names.join(" · ")}
+                  {h.campus_names.join(", ")}
                 </span>
                 {h.shared_mrf_sibling && (
                   <span className={`${TONE.muted} mt-1`}>{sharedFileNote(c, h)}</span>
@@ -168,16 +168,30 @@ function HospitalRows(props: {
                   <p className="whitespace-nowrap text-xl font-semibold tabular-nums text-teal-800 dark:text-teal-200">
                     {formatUsd(h.mrf_median_usd)}
                   </p>
-                  <p className="font-medium">Median published rate</p>
-                  <p className="wrap-normal text-xs text-slate-600 dark:text-slate-300">
-                    Range {formatUsd(h.mrf_min_usd)}–
-                    <wbr />
-                    {formatUsd(h.mrf_max_usd)} ({h.eligible_row_count} rate
-                    {h.eligible_row_count === 1 ? "" : "s"})
-                  </p>
-                  <p className="text-xs text-slate-600 dark:text-slate-300">
-                    Price rank: {formatPercentileRank(h.price_percentile_rank, c.price_cohort_n)}
-                  </p>
+                  {h.eligible_row_count === 1 ? (
+                    <p className="font-medium">Only published rate</p>
+                  ) : (
+                    <>
+                      <p className="font-medium">
+                        Median (middle) of {h.eligible_row_count} published rates
+                      </p>
+                      {h.mrf_min_usd !== h.mrf_max_usd && (
+                        <p className="wrap-normal text-xs text-slate-600 dark:text-slate-300">
+                          {formatUsd(h.mrf_min_usd)} to <wbr />
+                          {formatUsd(h.mrf_max_usd)}
+                        </p>
+                      )}
+                    </>
+                  )}
+                  {h.price_percentile_rank !== null && c.price_cohort_n >= 2 && (
+                    <p className="text-xs text-slate-600 dark:text-slate-300">
+                      {priceRankText(
+                        h.price_percentile_rank,
+                        c.price_cohort_n,
+                        rankTied(h, [...c.hospitals, ...c.unrated_hospitals]),
+                      )}
+                    </p>
+                  )}
                 </>
               )}
               <button
@@ -198,10 +212,9 @@ function HospitalRows(props: {
                   <p className="text-xl font-semibold tabular-nums">
                     {formatQualityScore(h.quality)}
                   </p>
-                  <p className="font-semibold text-slate-700 dark:text-slate-200">
+                  <p className="font-semibold text-slate-700 lg:hidden dark:text-slate-200 print:hidden">
                     {formatDirection(h.quality)}
                   </p>
-                  <p className="font-medium">{qualityContext(h.quality)}</p>
                   {h.quality.lower_estimate !== null && h.quality.higher_estimate !== null && (
                     <p className="text-xs text-slate-600 dark:text-slate-300">
                       Likely range:{" "}
@@ -232,7 +245,7 @@ function HospitalRows(props: {
               >
                 {h.relaxed_badges.map((b) => (
                   <li key={b} className={TONE.warn}>
-                    May differ · {formatRelaxedBadge(b)}
+                    May differ in {plainBadge(b)}
                   </li>
                 ))}
               </ul>
@@ -260,6 +273,7 @@ export function HospitalList(props: {
 }) {
   const c = props.comparison;
   const [order, setOrder] = useState("lowest");
+  const measure = c.hospitals.find((h) => h.quality)?.quality;
   function ordered(rows: HospitalResult[]) {
     return [...rows].sort((a, b) => {
       if (unrankedPrices(c) || order === "name")
@@ -308,6 +322,12 @@ export function HospitalList(props: {
           <h3 id="rated-heading" className="px-4 pt-4 text-base font-semibold">
             Rated hospitals ({c.hospitals.length})
           </h3>
+          {measure && (
+            <p className="px-4 pt-1 text-sm">
+              Quality: {qualityContext(measure)}.{" "}
+              {measure.direction === "lower_is_better" ? "Lower" : "Higher"} is better.
+            </p>
+          )}
           <div className="mt-3 hidden break-after-avoid grid-cols-12 gap-4 border-y border-slate-200 bg-slate-50 px-4 py-2 text-sm font-semibold text-slate-600 lg:grid print:grid dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200">
             <span className="col-span-3">Hospital</span>
             <span className="col-span-3">Price</span>

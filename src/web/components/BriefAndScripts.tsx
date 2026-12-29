@@ -1,7 +1,12 @@
 import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import { buildApprovedScriptPrompts, buildBriefClaims } from "../../shared/brief-claims.js";
-import type { BriefClaim, ComparisonResult, InsuranceMode } from "../../shared/schemas.js";
+import type {
+  ApprovedScriptPrompt,
+  BriefClaim,
+  ComparisonResult,
+  InsuranceMode,
+} from "../../shared/schemas.js";
 import {
   briefQueryKey,
   type CompareParams,
@@ -11,6 +16,13 @@ import {
 } from "../api.js";
 import { formatAmountBasis, formatReportingPeriod, insuranceModeFor } from "../format.js";
 import { ProvenancePanel } from "./ProvenancePanel.js";
+
+/** Hospitals share one financial assistance question, so it is asked once. */
+function askedOnce(prompts: ApprovedScriptPrompt[]) {
+  const groups = new Map<string, ApprovedScriptPrompt[]>();
+  for (const p of prompts) groups.set(p.question, [...(groups.get(p.question) ?? []), p]);
+  return [...groups.values()];
+}
 
 const KIND_HEADING: Record<string, string> = {
   cohort_notice: "Notice",
@@ -33,11 +45,11 @@ function SourceDisclosure({
       </summary>
       <div className="mt-2 space-y-2 rounded-md bg-slate-100 p-3 dark:bg-slate-800">
         <p className="text-slate-700 dark:text-slate-200">
-          Billing code {s.code_type} {s.billing_code} · {formatAmountBasis(s.amount_basis)} ·{" "}
+          Billing code {s.code_type} {s.billing_code}, {formatAmountBasis(s.amount_basis)},{" "}
           {s.policy_tier === "strict"
-            ? "Like-for-like prices only"
-            : "Includes prices that don't match exactly"}{" "}
-          · CMS measure {s.measure_id} ({formatReportingPeriod(s.reporting_period)})
+            ? "like-for-like prices only"
+            : "includes prices that don't match exactly"}
+          , CMS measure {s.measure_id} ({formatReportingPeriod(s.reporting_period)})
         </p>
         {open && (
           <ProvenancePanel
@@ -71,7 +83,10 @@ function ClaimList({
             <span className="mr-1 font-semibold">{KIND_HEADING[c.kind]}:</span>
           )}
           {c.text}
-          <SourceDisclosure claim={c} onRefreshSnapshot={onRefreshSnapshot} />
+          {/* Notes carry no single number to trace. */}
+          {!KIND_HEADING[c.kind] && (
+            <SourceDisclosure claim={c} onRefreshSnapshot={onRefreshSnapshot} />
+          )}
         </li>
       ))}
     </ul>
@@ -118,7 +133,6 @@ export function BriefAndScripts({
   });
   const server = brief.data?.data;
   const claims = server?.claims ?? buildBriefClaims(comparison, query);
-  const summaries = claims.filter((c) => c.kind === "hospital_summary");
   // The "No comparable prices found" box already says there are none.
   const main = claims.filter(
     (c) => c.kind !== "hospital_summary" && c.id !== "claim:notice:zero_results",
@@ -169,16 +183,6 @@ export function BriefAndScripts({
           </p>
         )}
         <ClaimList claims={main} onRefreshSnapshot={onRefreshSnapshot} />
-        {summaries.length > 0 && (
-          <details>
-            <summary className="cursor-pointer text-sm font-medium">
-              Hospital-by-hospital summary ({summaries.length})
-            </summary>
-            <div className="mt-3">
-              <ClaimList claims={summaries} onRefreshSnapshot={onRefreshSnapshot} />
-            </div>
-          </details>
-        )}
       </section>
       <section aria-labelledby="scripts-heading" className="card space-y-4 print:hidden">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -210,18 +214,36 @@ export function BriefAndScripts({
           </fieldset>
         </div>
         <ol className="space-y-4">
-          {prompts.map((p) => (
-            <li key={p.id} className="text-sm">
-              <p className="font-semibold">{p.topic}</p>
-              <p className="mt-0.5">“{p.question}”</p>
-              <p className="mt-0.5 text-slate-600 dark:text-slate-300">{p.why_it_matters}</p>
-              {p.policy_url && (
-                <a className="link" href={p.policy_url} target="_blank" rel="noopener noreferrer">
-                  Official financial assistance policy
-                </a>
-              )}
-            </li>
-          ))}
+          {askedOnce(prompts).map((group) => {
+            const p = group[0] as ApprovedScriptPrompt;
+            const links = group.filter((x) => x.policy_url);
+            return (
+              <li key={p.id} className="text-sm">
+                <p className="font-semibold">
+                  {group.length > 1 ? "Financial assistance" : p.topic}
+                </p>
+                <p className="mt-0.5">“{p.question}”</p>
+                <p className="mt-0.5 text-slate-600 dark:text-slate-300">{p.why_it_matters}</p>
+                {links.length > 0 && (
+                  <ul>
+                    {links.map((x) => (
+                      <li key={x.id}>
+                        {group.length > 1 && `${x.topic.replace("Financial assistance at ", "")}: `}
+                        <a
+                          className="link"
+                          href={x.policy_url as string}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                        >
+                          Official financial assistance policy
+                        </a>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </li>
+            );
+          })}
         </ol>
       </section>
     </div>

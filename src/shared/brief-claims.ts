@@ -87,6 +87,28 @@ export function formatReportingPeriod(period: string): string {
     .join(" to ");
 }
 
+const ordinal = (n: number) => {
+  const s = ["th", "st", "nd", "rd"];
+  const v = n % 100;
+  return `${n}${s[(v - 20) % 10] ?? s[v] ?? s[0]}`;
+};
+
+/** "2nd lowest of 5 price files". The server's rank is (position − 1) ÷ (files − 1). */
+export function priceRankText(rank: number, files: number, tied: boolean): string {
+  const position = Math.round(rank * (files - 1)) + 1;
+  const place =
+    position === 1
+      ? "Lowest"
+      : position === files && !tied
+        ? "Highest"
+        : `${ordinal(position)} lowest`;
+  return `${place} of ${files} price files${tied ? " (tied)" : ""}`;
+}
+
+/** Whether another price file has the same rank, which the server gives to equal prices. */
+export const rankTied = (h: HospitalResult, all: readonly HospitalResult[]) =>
+  all.some((o) => o.mrf_id !== h.mrf_id && o.price_percentile_rank === h.price_percentile_rank);
+
 const usdFormat = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
 const usd = (n: number) => usdFormat.format(n);
 
@@ -400,7 +422,8 @@ export function buildBriefClaims(
           siblings,
           query.reporting_period,
           unranked,
-          comparison.quality_distinguishable,
+          comparison,
+          all,
         ),
         ccn: h.ccn,
         mrf_id: h.mrf_id,
@@ -423,7 +446,8 @@ function describeHospital(
   siblings: readonly HospitalResult[],
   period: string,
   unranked: boolean,
-  distinguishable: boolean,
+  comparison: ComparisonResult,
+  all: readonly HospitalResult[],
 ): string {
   const parts = [
     (unranked
@@ -431,17 +455,17 @@ function describeHospital(
       : `${h.hospital_name}: median ${basis} ${usd(h.mrf_median_usd)} `) +
       `(range ${usd(h.mrf_min_usd)}–${usd(h.mrf_max_usd)} across ${h.eligible_row_count} eligible rate${h.eligible_row_count === 1 ? "" : "s"})`,
   ];
-  if (!unranked && h.price_percentile_rank !== null) {
-    parts.push(
-      `price percentile rank ${Math.round(h.price_percentile_rank * 100)}% (0% is lowest)`,
-    );
+  if (!unranked && h.price_percentile_rank !== null && comparison.price_cohort_n >= 2) {
+    const tied = rankTied(h, all);
+    const rank = priceRankText(h.price_percentile_rank, comparison.price_cohort_n, tied);
+    parts.push(rank.replace(/^(Lowest|Highest)/, (word) => word.toLowerCase()));
   }
   parts.push(
     h.quality && h.quality.score_numeric != null
       ? `CMS ${measureLabel}, ${formatReportingPeriod(period)} (${h.quality.scope === "hospital_wide" ? "hospital-wide" : "procedure-specific"}): ${describeScore(h.quality)}`
       : `no ${measureLabel} rating for this hospital in CMS data for ${formatReportingPeriod(period)}`,
   );
-  if (!unranked && distinguishable && h.pareto_nondominated === true) {
+  if (!unranked && comparison.quality_distinguishable && h.pareto_nondominated === true) {
     parts.push("not beaten on both price and quality");
   }
   if (!unranked && h.pareto_nondominated === false) {
@@ -546,7 +570,7 @@ export function buildApprovedScriptPrompts(
             prompt(
               `charity_care:${ccn}`,
               `Financial assistance at ${name}`,
-              `Am I eligible for ${name}'s financial assistance (charity care), and how do I apply?`,
+              "Am I eligible for financial assistance (charity care), and how do I apply?",
               charityWhy,
               url,
             ),
@@ -555,7 +579,7 @@ export function buildApprovedScriptPrompts(
           prompt(
             "charity_care",
             "Financial assistance",
-            "Am I eligible for the hospital's financial assistance (charity care), and how do I apply?",
+            "Am I eligible for financial assistance (charity care), and how do I apply?",
             charityWhy,
           ),
         ];

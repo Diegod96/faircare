@@ -19,7 +19,7 @@ import type {
   HospitalResult,
   QualityMeasure,
 } from "../src/shared/schemas.js";
-import { App, ComparisonView, PayerSwitchBanner, SummaryChips } from "../src/web/App.js";
+import { App, ComparisonView, PayerSwitchBanner } from "../src/web/App.js";
 import {
   ApiError,
   buildCompareUrl,
@@ -46,10 +46,11 @@ import {
   drugBillingOptions,
   formatDay,
   formatPayer,
-  formatPercentileRank,
   formatQualityScore,
   formatReportingPeriod,
   isReadyToCompare,
+  priceRankText,
+  rankTied,
   type SearchParams,
   syncParamsForAmountBasis,
   syncParamsForDrugBilling,
@@ -686,10 +687,8 @@ describe("frozen consumer states", () => {
     });
     const out = text(view(c));
     expect(out).toContain("Only one hospital price file matched");
-    expect(out).toContain("Price rank: N/A");
-    expect(out).toContain("Median N/A (single source)");
+    expect(out).not.toMatch(/N\/A|price files\)?<\/p>|Lowest of/);
     expect(out).not.toMatch(/Lowest median|Highest median/);
-    expect(formatPercentileRank(0.5, 1)).toBe("N/A");
   });
 
   it("State 3: one rated hospital makes Pareto N/A while price percentiles still show", () => {
@@ -710,8 +709,8 @@ describe("frozen consumer states", () => {
     expect(out).toContain('data-state="single-rated-hospital"');
     expect(text(out)).toContain("Price–quality chart N/A");
     expect(out).not.toContain("<svg");
-    expect(text(out)).toContain("Price rank: 50th percentile");
-    expect(text(out)).toContain("Price rank: 100th percentile");
+    expect(text(out)).toContain("2nd lowest of 3 price files");
+    expect(text(out)).toContain("Highest of 3 price files");
   });
 
   it("State 4: payer switch banner and chips keep the previous payer label", () => {
@@ -720,10 +719,10 @@ describe("frozen consumer states", () => {
     );
     expect(banner).toContain("Showing previous results for Independence Blue Cross (Commercial)");
     expect(banner).toContain("while loading Self-Pay / Uninsured");
-    const chips = text(
-      html(createElement(SummaryChips, { comparison: ratedComparison(false), query: IBX })),
+    const chips = text(view(ratedComparison(false), IBX)).split("Rated hospitals")[0] ?? "";
+    expect(chips).toContain(
+      "Insurance: Independence Blue Cross (Commercial) Price type: Negotiated rate",
     );
-    expect(chips).toContain("Independence Blue Cross (Commercial) · Negotiated rate");
     expect(chips).not.toContain("Self-Pay");
   });
 
@@ -734,7 +733,7 @@ describe("frozen consumer states", () => {
     expect(text(out)).toMatch(/hospital list/i);
     expect(text(out)).not.toContain("scripts still work");
     expect(out).toContain("<svg");
-    expect(text(out)).toContain("Median published rate");
+    expect(text(out)).toContain("Median (middle) of 2 published rates");
     expect(text(out)).toContain("Questions to ask when you call");
   });
 });
@@ -773,7 +772,7 @@ describe("Hospital evidence", () => {
     const rows = list(c);
     expect(rows).toContain("$900.00–$1,100.00");
     expect(rows).not.toContain("$1,000.00");
-    expect(rows).not.toMatch(/Price rank|On frontier|Higher cost|low to high/);
+    expect(rows).not.toMatch(/lowest|On frontier|Higher cost|low to high/);
     expect(
       html(createElement(ParetoChart, { comparison: c, selectedKey: null, onSelect: noop })),
     ).not.toContain("<svg");
@@ -794,10 +793,10 @@ describe("Hospital evidence", () => {
     const incomplete = renderMap(ratedComparison(false, { cohort_p50: null }));
     expect(incomplete).toContain("$900.00–$1,100.00");
     expect(incomplete).not.toMatch(/Median published rate|On frontier|specialty/i);
-    expect(incomplete).toContain("CMS · Synthetic patient safety composite");
+    expect(incomplete).toContain("Synthetic patient safety composite, from CMS");
     const control = ratedComparison(false, { relaxed_dimensions: ["drug_type"] });
     expect(renderMap(control)).toContain("Median published rate: $1,000.00");
-    expect(list(control)).toContain("Price rank: 0th percentile (lowest)");
+    expect(list(control)).toContain("Lowest of 3 price files");
   });
 
   it("shows quality units once, plus scope and period in printable rows", () => {
@@ -817,7 +816,7 @@ describe("Hospital evidence", () => {
       }),
     );
     expect(rows).toContain("Likely range: 3 to 5 per 1,000");
-    expect(rows).toContain("Hospital-wide");
+    expect(rows).toContain("whole hospital");
     expect(rows).toContain(text(formatReportingPeriod(PERIOD)));
   });
 });
@@ -854,9 +853,10 @@ describe("ParetoChart", () => {
     expect(count(out, 'r="13" fill="transparent"')).toBe(3);
   });
 
-  it("renders Pareto line, Labels, Ranges toggles and a Linear | Log price-axis switch", () => {
+  it("renders Pareto line and Ranges toggles and a Linear | Log switch under Chart options", () => {
     const out = chart(ratedComparison(false));
-    for (const label of ["Line: not beaten on both price and quality", "Labels", "Ranges"]) {
+    expect(out).toMatch(/<summary[^>]*>Chart options<\/summary>/);
+    for (const label of ["Line: not beaten on both price and quality", "Ranges"]) {
       expect(out).toMatch(
         new RegExp(`<button type="button" aria-pressed="true"[^>]*>.*?${label}</button>`),
       );
@@ -881,7 +881,7 @@ describe("ParetoChart", () => {
     // With overlapping CIs there is no frontier, so there is no Pareto line toggle either.
     const overlapOut = chart(ratedComparison(true));
     expect(text(overlapOut)).not.toContain("Line: not beaten");
-    expect(text(overlapOut)).toContain("Labels");
+    expect(text(overlapOut)).toContain("Ranges");
   });
 
   it("shortens CMS hospital names into unique direct labels", () => {
@@ -952,15 +952,12 @@ describe("ParetoChart", () => {
     }
   });
 
-  it("labels frontier hospitals directly and lists every hospital as a legend pill", () => {
+  it("labels frontier hospitals directly and leaves the full list to the hospital list", () => {
     const out = chart(ratedComparison(false));
     expect(count(out, "data-label=")).toBe(2);
     expect(out).toMatch(/data-label="M990101:990101"[^>]*>Synthetic 990101<\/text>/);
     expect(out).not.toContain('data-label="M990103:990103"');
-    const legend = out.split('aria-label="Hospitals in chart"')[1] ?? "";
-    expect(count(legend, "<button")).toBe(3);
-    expect(legend).not.toMatch(/frontier/i);
-    expect(text(legend)).toContain("Synthetic Hospital 990103");
+    expect(out).not.toContain("Hospitals in chart");
 
     // Selecting a dominated hospital labels it too and presses its pill.
     const sel = html(
@@ -971,8 +968,6 @@ describe("ParetoChart", () => {
       }),
     );
     expect(count(sel, "data-label=")).toBe(3);
-    const selLegend = sel.split('aria-label="Hospitals in chart"')[1] ?? "";
-    expect(count(selLegend, 'aria-pressed="true"')).toBe(1);
     expect(sel).toMatch(/aria-live="polite"[^>]*>Synthetic Hospital 990103: median published rate/);
 
     // Without a frontier each of these three labels fits and nothing claims a frontier spot.
@@ -1011,12 +1006,8 @@ describe("ParetoChart", () => {
 
     for (const out of [initial, selected]) {
       expect(count(out, 'role="button" tabindex="0"')).toBe(1);
-      const legend = out.split('aria-label="Hospitals in chart"')[1] ?? "";
-      expect(count(legend, "<button")).toBe(14);
-      expect(count(legend, 'tabindex="0"')).toBe(1);
       for (const { hospital_name: name } of hospitals) {
         expect(out).toContain(`aria-label="${name}: median`);
-        expect(text(legend)).toContain(` ${name} `);
       }
     }
   });
@@ -1227,7 +1218,7 @@ describe("Strict vs Relaxed tier badging", () => {
     expect(out).toContain("May differ: how the rate was set");
     expect(out).toContain("May differ: care setting");
     expect(out).toContain(
-      "May differ · How the rate was set: case rate (you asked for fee schedule)",
+      "May differ in how the rate was set: case rate (you asked for fee schedule)",
     );
     expect(text(view(ratedComparison(false)))).toContain("Like-for-like prices only");
   });
@@ -1296,9 +1287,9 @@ describe("patient-clean output", () => {
     const controls = text(
       html(
         createElement(SearchControls, {
-          search: "zzzzzz",
+          search: "",
           onSearch: noop,
-          cms70Only: false,
+          cms70Only: true,
           onCms70Only: noop,
           procedures: [],
           searching: false,
@@ -1310,7 +1301,8 @@ describe("patient-clean output", () => {
         }),
       ),
     );
-    expect(controls).toContain("No procedures match your search");
+    // A typed query shows its matches only while the box has focus; the browser test covers that.
+    expect(controls).toContain("No match. Your procedure hasn't changed.");
 
     // S5: Wide price spread (>12.5x) clamps the X axis to >= $0 (no negative dollar ticks).
     const wide = ratedComparison(false, {
@@ -1452,5 +1444,26 @@ describe("dates", () => {
     expect(formatReportingPeriod("2023-07-01/2025-06-30").replaceAll("\u00a0", " ")).toBe(
       "July 2023 to June 2025",
     );
+  });
+});
+
+describe("price position", () => {
+  it.each([
+    [0, false, "Lowest of 5 price files"],
+    [0.25, false, "2nd lowest of 5 price files"],
+    [0.5, false, "3rd lowest of 5 price files"],
+    [1, false, "Highest of 5 price files"],
+    [0, true, "Lowest of 5 price files (tied)"],
+    [0.75, true, "4th lowest of 5 price files (tied)"],
+  ] as const)("words rank %s (tied: %s)", (rank, tied, expected) => {
+    expect(priceRankText(rank, 5, tied)).toBe(expected);
+  });
+
+  it("says tied only when another price file has the same rank", () => {
+    const a = hospital("990101", 900, { price_percentile_rank: 0 });
+    const sameFile = { ...a, ccn: "990102" };
+    const otherFile = hospital("990103", 900, { price_percentile_rank: 0 });
+    expect(rankTied(a, [a, sameFile])).toBe(false);
+    expect(rankTied(a, [a, sameFile, otherFile])).toBe(true);
   });
 });

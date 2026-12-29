@@ -31,11 +31,10 @@ import { ProvenancePanel } from "./components/ProvenancePanel.js";
 import { SavedComparisons, useSavedComparisons } from "./components/SavedComparisons.js";
 import { SearchControls } from "./components/SearchControls.js";
 import {
-  compareContextLabel,
+  contextFacts,
   deriveInitialParams,
   drugBillingKey,
   drugBillingOptions,
-  formatAmountBasis,
   formatPayer,
   formatRelaxableField,
   formatUsd,
@@ -161,13 +160,7 @@ export function PayerSwitchBanner(props: {
   );
 }
 
-export function SummaryChips({
-  comparison: c,
-  query,
-}: {
-  comparison: ComparisonResult;
-  query: CompareParams;
-}) {
+export function SummaryChips({ comparison: c }: { comparison: ComparisonResult }) {
   const sole = c.price_cohort_n === 1 ? (c.hospitals[0] ?? c.unrated_hospitals[0]) : undefined;
   const hospitals = new Set([...c.hospitals, ...c.unrated_hospitals].map((h) => h.ccn)).size;
   return (
@@ -175,29 +168,19 @@ export function SummaryChips({
       className="flex flex-wrap items-center gap-x-4 gap-y-2 text-sm text-slate-700 dark:text-slate-200"
       aria-label="Comparison summary"
     >
-      <li className="w-full">
-        {formatPayer(query.payer_canonical, query.line_of_business)} ·{" "}
-        {formatAmountBasis(query.amount_basis)}
-      </li>
-      <li className="font-semibold text-lg tabular-nums text-teal-800 dark:text-teal-200">
-        {sole && !unrankedPrices(c) && (
-          <span className="block">
-            {sole.mrf_min_usd === sole.mrf_max_usd
-              ? formatUsd(sole.mrf_min_usd)
-              : `${formatUsd(sole.mrf_min_usd)}–${formatUsd(sole.mrf_max_usd)}`}{" "}
-            · {sole.hospital_name}
-          </span>
-        )}
-        {unrankedPrices(c) ? (
-          "Prices not ranked"
-        ) : c.price_cohort_n >= 2 && c.cohort_p50 !== null ? (
-          `Median ${formatUsd(c.cohort_p50)}`
-        ) : c.price_cohort_n === 1 ? (
-          <span className="text-sm font-normal">Median N/A (single source)</span>
-        ) : (
-          "Median N/A"
-        )}
-      </li>
+      {(sole || unrankedPrices(c) || c.cohort_p50 !== null) && (
+        <li className="font-semibold text-lg tabular-nums text-teal-800 dark:text-teal-200">
+          {unrankedPrices(c)
+            ? "Prices not ranked"
+            : sole
+              ? `${
+                  sole.mrf_min_usd === sole.mrf_max_usd
+                    ? formatUsd(sole.mrf_min_usd)
+                    : `${formatUsd(sole.mrf_min_usd)} to ${formatUsd(sole.mrf_max_usd)}`
+                } at ${sole.hospital_name}`
+              : `Median ${formatUsd(c.cohort_p50)}`}
+        </li>
+      )}
       <li>
         {hospitals} hospital{hospitals === 1 ? "" : "s"}, {c.rated_ccn_count} with a quality rating,
         from {c.price_cohort_n} price file{c.price_cohort_n === 1 ? "" : "s"}
@@ -326,10 +309,18 @@ export function ComparisonView(props: {
             >
               {props.procedureName || "Comparison results"}
             </h2>
-            <p className="text-sm text-slate-600 dark:text-slate-300">
-              {compareContextLabel(query, false)}
-            </p>
-            {c.price_cohort_n > 0 && <SummaryChips comparison={c} query={query} />}
+            <dl
+              aria-label="Comparison choices"
+              className="flex flex-wrap gap-x-4 gap-y-1 text-sm text-slate-600 dark:text-slate-300"
+            >
+              {contextFacts(query).map(([label, value]) => (
+                <div key={label}>
+                  <dt className="inline font-medium">{label}: </dt>
+                  <dd className="inline">{value}</dd>
+                </div>
+              ))}
+            </dl>
+            {c.price_cohort_n > 0 && <SummaryChips comparison={c} />}
           </div>
         </div>
         {props.actions}

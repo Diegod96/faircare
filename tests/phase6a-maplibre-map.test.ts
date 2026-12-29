@@ -256,23 +256,25 @@ describe("HospitalMap", () => {
     const key = hospitalKey(c.hospitals[0] as HospitalResult);
     const out = map(c, key);
     expect(out).toContain('data-map-status="ready"');
-    expect(out.match(/aria-pressed="true"/g)).toHaveLength(1);
-    expect(out).toMatch(/aria-pressed="true"[^>]*>.*?Synthetic Hospital 990101/);
     const t = text(out);
-    expect(t).toContain("Synthetic Hospital 990101 · Synthetic Health");
-    expect(t).toContain("Median published rate: $1,000.00");
+    expect(t).toContain("Synthetic Hospital 990101, Synthetic Health");
+    expect(t).toContain("Only published rate: $1,000.00");
     expect(t).toContain("Quality: 0.8 (lower is better)");
     expect(t).not.toContain("On frontier");
     expect(t).toContain("1 hospital without map coordinates is in the hospital list above.");
-    // Every hospital, located or not, stays reachable from the keyboard list.
-    expect(out.match(/<button type="button" aria-pressed=/g)).toHaveLength(4);
+    // The hospital list is the keyboard route while the map works; the name list is its fallback.
+    expect(out).not.toContain('aria-label="Hospitals in this comparison"');
+    const offline = map(c, key, { initialStatus: "offline" });
+    expect(offline.match(/aria-pressed="true"/g)).toHaveLength(1);
+    expect(offline).toMatch(/aria-pressed="true"[^>]*>.*?Synthetic Hospital 990101/);
+    expect(offline.match(/<button type="button" aria-pressed=/g)).toHaveLength(4);
   });
 
   it("names no winner when confidence intervals overlap", () => {
     const c = cohort(true);
     expect(c.quality_distinguishable).toBe(false);
     const t = text(map(c, hospitalKey(c.hospitals[0] as HospitalResult)));
-    expect(t).toContain("Median published rate: $1,000.00");
+    expect(t).toContain("Only published rate: $1,000.00");
     expect(t).not.toContain("On frontier");
     expect(t).not.toMatch(/best|winner/i);
   });
@@ -282,7 +284,7 @@ describe("HospitalMap", () => {
     const t = text(map(c, hospitalKey(c.unrated_hospitals[0] as HospitalResult)));
     expect(t).toContain("No rating for this measure");
     expect(t).not.toContain("Unrated specialty");
-    expect(t).toContain("Median published rate: $900.00");
+    expect(t).toContain("Only published rate: $900.00");
   });
 
   it("State 5: map failures point to the hospital list and offer a retry", () => {
@@ -302,7 +304,7 @@ describe("HospitalMap", () => {
     expect(text(out)).toContain("Retry map");
     expect(text(out)).not.toContain("Test offline fallback");
     expect(out).toContain("<svg"); // Pareto chart
-    expect(text(out)).toContain("Median published rate"); // hospital table
+    expect(text(out)).toContain("Only published rate"); // hospital list
     expect(text(out)).toContain("Questions to ask when you call"); // brief
   });
 

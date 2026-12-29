@@ -912,7 +912,7 @@ describe("plain-language helper disclosure", () => {
 
   it("describes hosted and local endpoints and shows when AI is off", () => {
     const remote = controls(getAiStatus(ANTHROPIC_ENV));
-    expect(remote).toContain("Plain-language search helper");
+    expect(remote).toContain("Describe what you need");
     expect(remote).toContain(
       "AI assistance sends your search or comparison labels to Anthropic (claude-haiku-5-5)",
     );
