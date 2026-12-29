@@ -16,6 +16,7 @@ import {
   buildSearchIndex,
   jaroWinkler,
   lower,
+  prepareJaro,
   type SearchRow,
   searchProcedures,
   wellFormed,
@@ -66,6 +67,10 @@ describe("a long search over HTTP", () => {
       editJson(dir, "search.json", ({ rows }) => {
         for (let n = 0; n < 60_000; n++) {
           rows.push(["CPT", String(1e7 + n), `Synthetic ${word(n)} ${word(n + 40_000)}`, 1, 0]);
+          // Most pairs are skipped by their letters. Long codes that are not ASCII never are, so
+          // even a query that is skipped everywhere else takes seconds, long enough to leave in.
+          // Each takes milliseconds, so they are far apart: the clock is read every 16th entry.
+          if (n % 60 === 0) rows.push(["CPT", `é${"k".repeat(700)}${n}`, "Synthetic", 1, 0]);
         }
       }),
     );
@@ -175,6 +180,48 @@ it(
   TIMEOUT,
 );
 
+/** Park and Miller's generator, so that a failure repeats. */
+function seeded(seed: number) {
+  let state = seed;
+  const below = (n: number) => {
+    state = (state * 48_271) % 2_147_483_647;
+    return state % n;
+  };
+  return { below, pick: <T>(from: readonly T[]) => from[below(from.length)] as T };
+}
+
+it(
+  "scores a prepared text as jaroWinkler does, to the last bit",
+  () => {
+    const { below, pick } = seeded(3);
+    const ALPHABETS = [
+      [..."ab"],
+      [..."aaabbcde 01"],
+      [..."abcdefghijklmnopqrstuvwxyz0123456789-."],
+      [..."abcab19é中\u{1f3e5}\u0301"],
+    ];
+    const text = (alphabet: readonly string[]) => {
+      const length = below(6) ? below(41) : pick([0, 1, 31, 32, 33]);
+      return Array.from({ length }, () => pick(alphabet)).join("");
+    };
+    const differ: [string, string][] = [];
+    for (let n = 0; n < 6_000; n++) {
+      // Mostly ASCII on both sides, which is what is matched as bits.
+      const alphabet = pick(ALPHABETS.slice(0, 3));
+      const first = text(below(10) ? alphabet : (ALPHABETS[3] as string[]));
+      const similar = prepareJaro(first);
+      for (let m = 0; m < 50; m++) {
+        let second = text(below(10) ? alphabet : (ALPHABETS[3] as string[]));
+        // Near copies, where letters are moved and the prefix bonus applies.
+        if (below(3) === 0) second = first.slice(0, below(first.length + 1)) + second.slice(0, 4);
+        if (!Object.is(similar(second), jaroWinkler(first, second))) differ.push([first, second]);
+      }
+    }
+    expect(differ).toEqual([]);
+  },
+  TIMEOUT,
+);
+
 /** The straightforward search: every rule on every procedure, then a sort. */
 function scan(rows: readonly SearchRow[], query: CatalogQuery, cms70?: ShoppableCms70Config) {
   const q = wellFormed(query.q?.trim().toLowerCase() ?? "") || null;
@@ -237,12 +284,7 @@ function scan(rows: readonly SearchRow[], query: CatalogQuery, cms70?: Shoppable
 it(
   "finds what the straightforward scan finds, in the same order",
   async () => {
-    let state = 7;
-    const below = (n: number) => {
-      state = (state * 48_271) % 2_147_483_647;
-      return state % n;
-    };
-    const pick = <T>(from: readonly T[]) => from[below(from.length)] as T;
+    const { below, pick } = seeded(7);
     const WORDS = [
       ...["knee", "scan", "scam", "contrast", "without", "Visit", "CAFÉ", "İstanbul", "ΣΑΣ"],
       ...["100%", "a_b", "中文", "\u{1f3e5}", "line\nbreak", "x2", "\ua7cbz"],
@@ -304,6 +346,45 @@ it(
       found += listed.length;
     }
     expect(found).toBeGreaterThan(2_000);
+
+    // Queries that mostly match nothing directly, so that similarity decides.
+    const typo = (word: string) => {
+      const at = below(word.length);
+      return word.slice(0, at) + pick(["", "e", "q", "1", "é"]) + word.slice(at + 1);
+    };
+    const word = () => (below(3) ? typo(pick(WORDS)) : pick(WORDS));
+    const fuzzy = [
+      () => Array.from({ length: 1 + below(5) }, word).join(" "),
+      // Repeated query words, which count each time.
+      () => {
+        const once = typo(pick(WORDS));
+        return `${once} ${word()} ${once} ${once}`;
+      },
+      // Like codes.
+      () => typo(any()[1]),
+      () => `${below(9_000)}`,
+      () => `${word()} ${below(100)}`,
+      () => `labl ${pick(WORDS)} ${below(7)}`,
+      // One direct match, and similar codes after it.
+      () => `${any()[1]}`,
+      () => `${pick(["knée", "中文x", "cafe\u0301", "i̇stanbul"])} ${word()}`,
+      () => `${typo(pick(WORDS))}${"a".repeat(30)} ${word()}`,
+    ];
+    let similar = 0;
+    for (let n = 0; n < 180; n++) {
+      const q = (fuzzy[n % fuzzy.length] as () => string)();
+      const query: CatalogQuery = {
+        ...{ q, limit: pick([1, 2, 3, 5, 100]), cms70_only: below(8) === 0 },
+        code_type: below(5) === 0 ? pick(TYPES) : undefined,
+      };
+      const actual = await searchProcedures(index, query, cms70);
+      const listed = actual.map((f) => [
+        ...[f.entry.code_type, f.entry.billing_code, f.consumer_label, f.match_score],
+      ]);
+      expect(listed, JSON.stringify(query)).toEqual(scan(rows, query, cms70));
+      similar += actual.filter((f) => f.match_score <= 0.8).length;
+    }
+    expect(similar).toBeGreaterThan(1_000);
   },
   TIMEOUT,
 );

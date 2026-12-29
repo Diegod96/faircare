@@ -13,6 +13,10 @@ const TURN_MS = 5;
 const MAX_SIMILARITIES = 4_000_000;
 /** Entries whose search text and word numbers are made together, in one step. */
 const CHUNK = 4096;
+/** Room for rounding, so that a bound never skips a score that could count. */
+const EPS = 1e-9;
+/** Below this a similarity gets no bonus for its prefix. */
+const BONUS_FROM = 0.7;
 
 /** After a turn, I/O and timers run, and `check` may throw to stop. */
 function takeTurns(check: () => unknown) {
@@ -125,6 +129,82 @@ export function jaroWinkler(first: string, second: string): number {
   return prefix ? fusedMultiplyAdd(prefix * 0.1, 1 - score, score) : score;
 }
 
+// biome-ignore lint/suspicious/noControlCharactersInRegex: exactly the ASCII range.
+const isAscii = (text: string) => /^[\x00-\x7f]*$/.test(text);
+
+/**
+ * `jaroWinkler` with `first` prepared once. ASCII text of at most 32 characters is matched as bits,
+ * without allocating; the rest goes to `jaroWinkler`, to whose last bit this is held.
+ */
+export function prepareJaro(first: string): (second: string) => number {
+  const length = first.length;
+  if (!length || length > 32 || !isAscii(first)) return (second) => jaroWinkler(first, second);
+  /** Per character, the positions in `first` that hold it. */
+  const at = new Int32Array(128);
+  for (let i = 0; i < length; i++) {
+    const char = first.charCodeAt(i);
+    at[char] = (at[char] as number) | (1 << i);
+  }
+  const matched = new Uint8Array(32);
+  return (second) => {
+    if (!second.length) return 0;
+    const reach = Math.max(0, (Math.max(length, second.length) >> 1) - 1);
+    let used = 0;
+    let common = 0;
+    for (let j = 0; j < second.length; j++) {
+      const char = second.charCodeAt(j);
+      if (char > 127) return jaroWinkler(first, second);
+      const from = j - reach;
+      if (from > 31) continue;
+      let free = (at[char] as number) & ~used;
+      if (from > 0) free &= -1 << from;
+      if (j + reach < 31) free &= (2 << (j + reach)) - 1;
+      if (!free) continue;
+      used |= free & -free;
+      matched[common++] = char;
+    }
+    if (!common) return 0;
+    let moved = 0;
+    for (let rest = used, k = 0; rest; rest &= rest - 1) {
+      if (first.charCodeAt(31 - Math.clz32(rest & -rest)) !== matched[k++]) moved++;
+    }
+    let score = common / length;
+    score += common / second.length;
+    score += (common - (moved >> 1)) / common;
+    score /= 3;
+    if (score <= BONUS_FROM) return score;
+    let prefix = 0;
+    const most = Math.min(4, length, second.length);
+    while (prefix < most && first.charCodeAt(prefix) === second.charCodeAt(prefix)) prefix++;
+    return prefix ? fusedMultiplyAdd(prefix * 0.1, 1 - score, score) : score;
+  };
+}
+
+/** One bit per letter, by the last five bits of its code. */
+function letters(text: string) {
+  let mask = 0;
+  for (let i = 0; i < text.length; i++) mask |= 1 << (text.charCodeAt(i) & 31);
+  return mask;
+}
+
+function countBits(value: number) {
+  let v = value - ((value >>> 1) & 0x55555555);
+  v = (v & 0x33333333) + ((v >>> 2) & 0x33333333);
+  return Math.imul((v + (v >>> 4)) & 0x0f0f0f0f, 0x01010101) >>> 24;
+}
+
+/**
+ * The most that the Jaro similarity of two ASCII texts can be: a letter that the other lacks
+ * cannot be matched.
+ */
+function jaroBound(length: number, mask: number, otherLength: number, otherMask: number) {
+  const common = Math.min(
+    length - countBits(mask & ~otherMask),
+    otherLength - countBits(otherMask & ~mask),
+  );
+  return common <= 0 ? 0 : (common / length + common / otherLength + 1) / 3;
+}
+
 /** [code type, billing code, description, file count, number of the block with its lists]. */
 export type SearchRow = [string, string, string | null, number, number];
 
@@ -141,8 +221,9 @@ type Entry = {
  * at `starts[i]`, and its description after the newline at `codeEnds[i]`.
  */
 type ChunkText = { text: string; starts: Uint32Array; codeEnds: Uint32Array };
-/** `words` holds, per entry, the numbers of the words of its description. */
-type Chunk = { first: number; end: number; text?: ChunkText; words?: number[][] };
+/** The words of entry `i` of the chunk are `numbers` from `starts[i]` to `starts[i + 1]`. */
+type ChunkWords = { numbers: Uint32Array; starts: Uint32Array };
+type Chunk = { first: number; end: number; text?: ChunkText; words?: ChunkWords };
 
 /** The procedures that the current CMS-70 labels, by position. */
 type Labelled = {
@@ -197,16 +278,21 @@ function textOf({ entries }: SearchIndex, chunk: Chunk) {
 }
 
 function wordsOf({ entries, words, ids }: SearchIndex, chunk: Chunk) {
-  chunk.words ??= entries.slice(chunk.first, chunk.end).map(({ description }) =>
-    tokens(description ?? "").map((word) => {
+  if (chunk.words) return chunk.words;
+  const starts = new Uint32Array(chunk.end - chunk.first + 1);
+  const numbers: number[] = [];
+  for (let i = 0; i + 1 < starts.length; i++) {
+    for (const word of tokens((entries[chunk.first + i] as Entry).description ?? "")) {
       let id = ids.get(word);
       if (id === undefined) {
         id = words.push(word) - 1;
         ids.set(word, id);
       }
-      return id;
-    }),
-  );
+      numbers.push(id);
+    }
+    starts[i + 1] = numbers.length;
+  }
+  chunk.words = { numbers: Uint32Array.from(numbers), starts };
   return chunk.words;
 }
 
@@ -290,13 +376,13 @@ async function sumSimilarities(
   queryTokens: readonly string[],
   turn: ReturnType<typeof takeTurns>,
 ) {
-  const numbers: number[][] = [];
+  const numbers: Uint32Array[] = [];
   for (const position of positions) {
     if (turn.isOver()) await turn.next();
     const chunk = chunkOf(index, position);
-    const isNew = !chunk.words;
-    numbers.push(wordsOf(index, chunk)[position - chunk.first] as number[]);
-    if (isNew && turn.isDue()) await turn.next();
+    const { numbers: all, starts } = wordsOf(index, chunk);
+    const i = position - chunk.first;
+    numbers.push(all.subarray(starts[i], starts[i + 1]));
   }
   // Other searches may number more words during a turn. None of them is in these entries.
   const { words } = index;
@@ -337,6 +423,77 @@ async function sumSimilarities(
     }
   }
   return sums;
+}
+
+/**
+ * Per entry, the mean over query words of the best match among the words of its description, or 0
+ * where that mean is certainly below `floor`. Few words are scored: not those that lack too many
+ * letters, unless an entry can still reach the floor with them. Undefined if the scores of all
+ * query words do not fit in memory at once. The chunks of the entries asked for must be numbered.
+ */
+async function wordMeans(
+  index: SearchIndex,
+  queryTokens: readonly string[],
+  turn: ReturnType<typeof takeTurns>,
+) {
+  const { words } = index;
+  const count = words.length;
+  const ids = new Map<string, number>();
+  const order = queryTokens.map((token) => {
+    const id = ids.get(token) ?? ids.size;
+    ids.set(token, id);
+    return id;
+  });
+  const distinct = [...ids.keys()];
+  if (distinct.length > Math.max(1, Math.floor(MAX_SIMILARITIES / Math.max(1, count)))) return;
+  const similar = distinct.map(prepareJaro);
+  const masks = distinct.map(letters);
+  // -1 where not scored, which is only where the score is below 0.7.
+  const scores = new Float64Array(distinct.length * count).fill(-1);
+  /** Whether a word is close enough to a query word for its entry to count at all. */
+  const isHot = new Uint8Array(count);
+  for (let word = 0; word < count; word++) {
+    const text = words[word] as string;
+    const mask = letters(text);
+    for (const [id, token] of distinct.entries()) {
+      if (turn.isOver()) await turn.next();
+      const bound = jaroBound(token.length, masks[id] as number, text.length, mask);
+      if (bound < BONUS_FROM - EPS) continue;
+      const score = (similar[id] as (second: string) => number)(text);
+      scores[id * count + word] = score;
+      if (score >= FUZZY_MIN - EPS) isHot[word] = 1;
+    }
+  }
+
+  const best = new Float64Array(distinct.length);
+  const mean = () => order.reduce((sum, id) => sum + (best[id] as number), 0) / order.length;
+  return (position: number, floor: number) => {
+    const chunk = chunkOf(index, position);
+    const { numbers, starts } = chunk.words as ChunkWords;
+    const i = position - chunk.first;
+    const own = numbers.subarray(starts[i], starts[i + 1]);
+    if (!own.some((word) => isHot[word])) return 0;
+    let cap = 0;
+    for (let id = 0; id < best.length; id++) {
+      let score = 0;
+      for (const word of own) score = Math.max(score, scores[id * count + word] as number);
+      best[id] = score;
+    }
+    for (const id of order) cap += Math.max(best[id] as number, BONUS_FROM);
+    if (cap / order.length < floor - EPS) return 0;
+    for (let id = 0; id < best.length; id++) {
+      // A word that was not scored cannot beat 0.7.
+      if ((best[id] as number) >= BONUS_FROM) continue;
+      for (const word of own) {
+        const at = id * count + word;
+        if ((scores[at] as number) < 0) {
+          scores[at] = (similar[id] as (second: string) => number)(words[word] as string);
+        }
+        best[id] = Math.max(best[id] as number, scores[at] as number);
+      }
+    }
+    return mean();
+  };
 }
 
 /**
@@ -450,8 +607,16 @@ export async function searchProcedures(
   if (!unmatched.length) return ranking.kept;
 
   const queryTokens = tokens(q);
+  for (const position of unmatched) {
+    const chunk = chunkOf(index, position);
+    if (chunk.words) continue;
+    if (turn.isDue()) await turn.next();
+    wordsOf(index, chunk);
+  }
+  const wordMean = await wordMeans(index, queryTokens, turn);
+  // Too many query words to hold: every word is scored, a part of the query at a time.
+  const sums = wordMean ? undefined : await sumSimilarities(index, unmatched, queryTokens, turn);
   const mean = (sum: number) => (queryTokens.length ? sum / queryTokens.length : 0);
-  const sums = await sumSimilarities(index, unmatched, queryTokens, turn);
   const labelMeans = new Map<string, number>();
   const labelMean = async (label: string) => {
     const words = tokens(label);
@@ -462,20 +627,32 @@ export async function searchProcedures(
     }
     return mean(queryTokens.reduce((sum, token) => sum + (best.get(token) as number), 0));
   };
+  const similarCode = prepareJaro(q);
+  const codeMask = isAscii(q) ? letters(q) : undefined;
+  /** The most that a code can score, or 1 where the letters cannot tell. */
+  const codeBound = (code: string) => {
+    if (codeMask === undefined || !isAscii(code)) return 1;
+    const jaro = jaroBound(q.length, codeMask, code.length, letters(code));
+    return (jaro < BONUS_FROM - EPS ? jaro : jaro + 0.4 * (1 - jaro)) + EPS;
+  };
   for (const [i, position] of unmatched.entries()) {
     if (turn.isOver()) await turn.next();
-    const lowerCode = lowerCodeOf(index, position);
-    let fuzzy = mean(sums[i] as number);
-    // A query over ten times as long as a code scores at most 0.7, which is too little to count.
-    // Twenty, because a code point can take two units.
-    if (q.length <= 20 * lowerCode.length) {
-      fuzzy = Math.max(fuzzy, jaroWinkler(q, lowerCode));
-    }
+    // The lowest score that can still enter the result. Equal ones can, by the order of ties.
+    const last = ranking.kept.length === query.limit ? ranking.kept.at(-1) : undefined;
+    const floor = Math.max(FUZZY_MIN, (last?.match_score ?? 0) / 0.8);
+    let fuzzy = wordMean ? wordMean(position, floor) : mean(sums?.[i] as number);
     const label = services.get(position)?.consumer_label;
     if (label !== undefined) {
       const known = labelMeans.get(label) ?? (await labelMean(label));
       labelMeans.set(label, known);
       fuzzy = Math.max(fuzzy, known);
+    }
+    const lowerCode = lowerCodeOf(index, position);
+    // A query over ten times as long as a code scores at most 0.7, which is too little to count.
+    // Twenty, because a code point can take two units.
+    if (q.length <= 20 * lowerCode.length) {
+      const bound = codeBound(lowerCode);
+      if (bound > fuzzy && bound >= floor - EPS) fuzzy = Math.max(fuzzy, similarCode(lowerCode));
     }
     if (fuzzy >= FUZZY_MIN) ranking.add(found(position, fuzzy * 0.8));
   }
