@@ -27,21 +27,23 @@ import {
 } from "../src/cli/native-release.js";
 import { loadManifest } from "../src/server/manifest.js";
 import {
+  BLOCK_FILES,
   buildTree,
   compareCodes,
   FIND_CODES_SQL,
   MAX_BLOCK_BYTES,
   NATIVE_FILES,
+  nativeManifestText,
   parseNativeManifest,
 } from "../src/server/native-format.js";
 import { type NativeCatalogClient, nativeReader } from "../src/server/native-reader.js";
 import { POLICY_LOOKUPS_FILENAME } from "../src/server/policy-lookups.js";
-import { ReleaseUnavailableError } from "../src/server/release-format.js";
+import { ReleaseUnavailableError, sha256Hex } from "../src/server/release-format.js";
 import type { ReleaseReader } from "../src/server/release-reader.js";
 import type { CatalogResult, ComparisonResult } from "../src/shared/schemas.js";
 import { buildWorkedFixture } from "./fixtures/worked-comparison/build-fixture.js";
 import { memoryCatalog, postgresCatalog, type TestCatalog } from "./native-catalog.js";
-import { deriveNative, editFile, packSmall, readEntries } from "./native-fixture.js";
+import { deriveNative, editFile, editJson, packSmall, readEntries } from "./native-fixture.js";
 import {
   answerCase,
   comparePath,
@@ -202,6 +204,173 @@ describe("verification", () => {
   ])("rejects %s", async (_, message, edit) => {
     const damaged = deriveNative(root, DIGEST, edit);
     await expect(verifyNative(root, damaged)).rejects.toThrow(message);
+  });
+
+  /** Adds a line to the billing choices, in a block of its own. */
+  const addChoices = (dir: string, code: string) => {
+    const path = join(dir, "lists.ndjson");
+    const intact = readFileSync(path, "utf8");
+    const copied = intact.split("\n").find((line) => line.startsWith('["CPT","00200"')) as string;
+    const line = `${copied.replace("00200", code)}\n`;
+    writeFileSync(path, intact + line);
+    editJson(dir, "search.json", ({ blocks }) => {
+      // deriveNative fills in the hash.
+      blocks.push([Buffer.byteLength(intact), Buffer.byteLength(line), "0".repeat(64), 1]);
+    });
+  };
+  it.each<[string, string, (dir: string) => void]>([
+    [
+      "a procedure that search has lost",
+      "billing choices are repeated or belong to no searchable code",
+      (dir) =>
+        editJson(dir, "search.json", (search) => {
+          search.rows = search.rows.filter(([, code]) => code !== "00200");
+        }),
+    ],
+    [
+      "a second row of a code's billing choices",
+      "billing choices are repeated or belong to no searchable code",
+      (dir) => addChoices(dir, "00200"),
+    ],
+    [
+      "billing choices of an unknown code",
+      "billing choices are repeated or belong to no searchable code",
+      (dir) => addChoices(dir, "99999"),
+    ],
+    [
+      "a procedure that names another block",
+      "a searchable code has no billing choices",
+      (dir) =>
+        editJson(dir, "search.json", ({ rows }) => {
+          for (const row of rows) if (row[1] === "00200") row[4] = row[4] === 0 ? 1 : 0;
+        }),
+    ],
+    [
+      "a repeated procedure",
+      "a searchable code is repeated",
+      (dir) =>
+        editJson(dir, "search.json", ({ rows }) => {
+          rows.push(...rows.filter(([, code]) => code === "00200"));
+        }),
+    ],
+    [
+      "a procedure and its billing choices moved to a code without prices",
+      "a code with real amounts is not searchable",
+      (dir) => {
+        editFile(join(dir, "lists.ndjson"), '["CPT","00200"', '["CPT","00400"');
+        editFile(join(dir, "search.json"), '["CPT","00200"', '["CPT","00400"');
+      },
+    ],
+  ])("rejects %s", async (_, message, edit) => {
+    const damaged = deriveNative(root, DIGEST, edit);
+    await expect(verifyNative(root, damaged)).rejects.toThrow(message);
+  });
+
+  it.each(BLOCK_FILES)(
+    "rejects a wrong digest of all of %s, whose blocks are right",
+    async (kind) => {
+      const dir = join(root, DIGEST);
+      const manifest = parseNativeManifest(
+        readFileSync(join(dir, "manifest.json"), "utf8"),
+        DIGEST,
+      );
+      manifest.files[`${kind}.ndjson`].sha256 = "0".repeat(64);
+      const text = nativeManifestText(manifest);
+      writeFileSync(join(dir, "manifest.json"), text);
+      renameSync(dir, join(root, sha256Hex(text)));
+      await expect(verifyNative(root, sha256Hex(text))).rejects.toThrow(
+        `${kind}.ndjson does not match its digest`,
+      );
+    },
+  );
+
+  // Every hash is right and most types are too. Without the shape these would answer 500.
+  const provenance = { name: "one code type", path: `${pinned}&code_type=HCPCS` };
+  const wholeSnapshot = { name: "whole snapshot", path: pinned };
+  it.each<[string, ParityCase, (dir: string) => void]>([
+    [
+      "an unknown quality direction",
+      worked,
+      (dir) =>
+        editJson(dir, "quality.json", (rows) => {
+          for (const row of rows) Object.assign(row, { direction: "sideways" });
+        }),
+    ],
+    [
+      "an unknown measure direction",
+      search,
+      (dir) =>
+        editJson(dir, "pickers.json", ({ measures: [first] }) => {
+          Object.assign(first as object, { direction: "sideways" });
+        }),
+    ],
+    [
+      "a payer without its number of files",
+      search,
+      (dir) =>
+        editJson(dir, "pickers.json", ({ payers: [first] }) => {
+          Object.assign(first as object, { mrf_count: null });
+        }),
+    ],
+    [
+      "a source without an address",
+      wholeSnapshot,
+      (dir) =>
+        editJson(dir, "sources.json", ({ sources: [first] }) => {
+          Object.assign(first as object, { source_url: null });
+        }),
+    ],
+    [
+      "a mapping without a campus",
+      wholeSnapshot,
+      (dir) =>
+        editJson(dir, "sources.json", ({ mappings: [first] }) => {
+          Object.assign(first as object, { campus_name: null });
+        }),
+    ],
+    [
+      "a lookup failure with keys that are no list",
+      worked,
+      (dir) =>
+        editJson(dir, "sources.json", ({ lookupFailures: [first] }) => {
+          Object.assign(first?.[1] as object, { redirect_url_keys: 1 });
+        }),
+    ],
+    [
+      "code rights with a number for a release",
+      provenance,
+      (dir) => editFile(join(dir, "rights.ndjson"), '"HCPCS","2026"', '"HCPCS",202600'),
+    ],
+    [
+      "a price with text for cents",
+      worked,
+      (dir) => editFile(join(dir, "prices.ndjson"), '"M1",100000,1]', '"M1","1000",1]'),
+    ],
+    [
+      "billing choices under another name",
+      { name: "tie", path: "/api/catalog?q=00200" },
+      (dir) => {
+        const path = join(dir, "lists.ndjson");
+        const lines = readFileSync(path, "utf8").split("\n");
+        const at = lines.findIndex((line) => line.startsWith('["CPT","00200"'));
+        const line = String(lines[at]).replace("available_settings", "available_settingz");
+        writeFileSync(path, lines.with(at, line).join("\n"));
+      },
+    ],
+  ])("rejects %s, and answers 503 if it is active anyway", async (_, request, edit) => {
+    const damaged = deriveNative(root, DIGEST, edit);
+    await expect(verifyNative(root, damaged)).rejects.toThrow(/wrong (shape|rows)/);
+
+    const catalog = memoryCatalog();
+    const reader = nativeReader(catalog, root);
+    await admitNative(catalog, root, DIGEST, null);
+    expect((await answerCase({ reader }, request)).status).toBe(200);
+    // Skips verification, which admitNative never does.
+    const forced = memoryCatalog();
+    await loadNative(forced, root, damaged);
+    await activateNative(forced, damaged, null);
+    const { status, body } = await answerCase({ reader: nativeReader(forced, root) }, request);
+    expect({ status, body }).toEqual(UNAVAILABLE);
   });
 
   it("accepts a consistent copy, so the rejections above come from the edits", async () => {
@@ -424,6 +593,31 @@ describe.each([
           expect(await status(reader, worked)).toBe(200);
           await release.catalog.clearPointer();
           await unavailable(worked);
+        },
+        TIMEOUT,
+      );
+
+      it(
+        "never serves a release that the active publication did not publish",
+        async () => {
+          const { root, catalog } = release;
+          const staged = next(root, "synthetic-parity-staged");
+          await loadNative(catalog, root, staged);
+          expect(await status(reader, worked)).toBe(200);
+          await catalog.misdirectPointer(staged);
+          // Only the reader's own checks are left: both references are to rows that exist.
+          expect(await catalog.pointer()).toMatchObject([{ digest: staged }]);
+          await unavailable({ name: "health", path: "/api/health" });
+          await unavailable(worked);
+          await unavailable(search);
+          await unavailable({ name: "provenance", path: pinned });
+          expect(await isNativePublished(catalog, staged, DIGEST)).toBe(false);
+          await expect(activateNative(catalog, staged, DIGEST)).rejects.toThrow("active already");
+          await unavailable(worked);
+          // An ordinary publication repairs it.
+          await admitNative(catalog, root, DIGEST, DIGEST, "repair");
+          const { request, response } = recorded("compare: worked example");
+          expect(await answerCase({ reader }, request)).toEqual(response);
         },
         TIMEOUT,
       );
@@ -725,7 +919,6 @@ it("refuses a request whose blocks exceed the memory budget before reading them"
     entry[3] = Array.from({ length: 40 }, () => [0, MAX_BLOCK_BYTES, hash, 1]);
   }
   const { nodes, catalog } = buildTree(entries);
-  const { sha256Hex } = await import("../src/server/release-format.js");
   const manifest = parseNativeManifest(
     readFileSync(join(root, huge, "manifest.json"), "utf8"),
     huge,

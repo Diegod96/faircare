@@ -6,6 +6,12 @@
 import { z } from "zod";
 import { compareText } from "../shared/compare-text.js";
 import { COMPARABILITY_POLICY_V1 as POLICY } from "../shared/policy.js";
+import {
+  CatalogResultSchema,
+  ProvenanceResultSchema,
+  QualityMeasureSchema,
+} from "../shared/schemas.js";
+import { PolicyLookupFailureSchema } from "./policy-lookups.js";
 import { type Location, parseLines, readFrom, readVerified, verified } from "./release-files.js";
 import {
   BLOCK_COLUMNS,
@@ -48,6 +54,21 @@ export const NATIVE_COLUMNS = {
 } as const satisfies Record<string, readonly string[]>;
 export type BlockFile = keyof typeof NATIVE_COLUMNS;
 export const BLOCK_FILES = Object.keys(NATIVE_COLUMNS) as BlockFile[];
+
+const isText = (value: unknown) => typeof value === "string";
+const isTextOrNull = (value: unknown) => value === null || typeof value === "string";
+const isCount = (value: unknown) => Number.isSafeInteger(value) && (value as number) > 0;
+const isObject = (value: unknown) => typeof value === "object" && value !== null;
+/** What each column holds, in order. Plain functions, because a request can read a million rows. */
+const COLUMN_CHECKS: Record<BlockFile, ((value: unknown) => boolean)[]> = {
+  prices: [
+    ...[isText, isText, ...Array(8).fill(isTextOrNull), isText],
+    ...[Number.isSafeInteger, isCount],
+  ],
+  eligibility: [...Array(11).fill(isTextOrNull), isCount],
+  rights: [isText, isText, isText, isTextOrNull, isText, isText],
+  lists: [isText, isText, isObject],
+};
 
 export const NATIVE_FILES = [
   "codes.ndjson",
@@ -95,19 +116,38 @@ const RightSchema = z.tuple([text, text, text, text.nullable(), text]);
 /** [code type, billing code, code system, source release, license rights]. */
 export type Right = z.infer<typeof RightSchema>;
 
-/** Rows are checked for what the reader itself uses. The shared render step checks the rest. */
+const procedure = CatalogResultSchema.shape.procedures.element.shape;
+/** One code's billing choices, as responses show them. The packer never leaves out an empty list. */
+export const ChoicesSchema = z.strictObject({
+  available_amount_bases: procedure.available_amount_bases,
+  available_settings: procedure.available_settings,
+  available_billing_classes: procedure.available_billing_classes,
+  available_methodologies: procedure.available_methodologies.unwrap(),
+  available_drug_billing: procedure.available_drug_billing.unwrap(),
+  available_relaxed_drug_billing: procedure.available_relaxed_drug_billing,
+});
+
+const source = ProvenanceResultSchema.shape.mrf_sources.element;
+/**
+ * Whatever the shared render step would reject is rejected here, as damage and not as a bug. That
+ * step skips assistance policies it cannot use, so those stay unchecked.
+ */
 export const NATIVE_JSON = {
   "search.json": z.strictObject({
     blocks: z.array(BlockSchema),
     rows: z.array(z.tuple([text, text, text.nullable(), count, count])),
   }),
-  "pickers.json": z.strictObject({ payers: z.array(z.unknown()), measures: z.array(z.unknown()) }),
+  "pickers.json": z.strictObject({
+    payers: CatalogResultSchema.shape.payers,
+    measures: CatalogResultSchema.shape.measures,
+  }),
   "code-types.json": z.array(z.tuple([text, z.array(BlockSchema)])),
   /** Each file's first codes: enough for the capped list of any set of files. */
   "first-codes.json": z.array(z.tuple([text, z.array(RightSchema)])),
   "sources.json": z.strictObject({
-    sources: z.array(z.looseObject({ mrf_id: text, last_updated_on: text.nullable() })),
-    mappings: z.array(z.looseObject({ mrf_id: text, ccn: text })),
+    // Requests add these two, from `policyUrls` and `mappings`.
+    sources: z.array(source.omit({ financial_aid_policy_url: true, ccn_mappings: true })),
+    mappings: z.array(source.shape.ccn_mappings.element.extend({ mrf_id: text })),
     campuses: z.array(
       z.strictObject({
         mrf_id: text,
@@ -121,11 +161,9 @@ export const NATIVE_JSON = {
     ),
     policies: z.array(z.unknown()),
     policyUrls: z.array(z.tuple([text, text])),
-    lookupFailures: z.array(z.tuple([text, z.looseObject({ requested_url_key: text.nullable() })])),
+    lookupFailures: z.array(z.tuple([text, PolicyLookupFailureSchema])),
   }),
-  "quality.json": z.array(
-    z.looseObject({ measure_id: text.nullable(), reporting_period: text.nullable() }),
-  ),
+  "quality.json": z.array(QualityMeasureSchema),
 };
 export type NativeJson = {
   [K in keyof typeof NATIVE_JSON]: z.infer<(typeof NATIVE_JSON)[K]>;
@@ -273,6 +311,15 @@ CROSS JOIN LATERAL (
   ORDER BY native_nodes.code_type DESC, native_nodes.billing_code DESC LIMIT 1
 ) n`;
 
+/** For a release's own bytes: text that is not JSON is damage and not a bug. */
+function parseJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new ReleaseUnavailableError("Release data is not valid JSON");
+  }
+}
+
 const LeafSchema = z.array(CodeEntrySchema);
 const BranchSchema = z.array(z.tuple([text, text, sha256])).min(1);
 
@@ -287,7 +334,7 @@ export function findCode(
 ): CodeEntry | undefined {
   const node = <T>(hash: string, schema: z.ZodType<T>) => {
     const body = bodies.get(hash);
-    const parsed = body === undefined ? undefined : schema.safeParse(JSON.parse(body));
+    const parsed = body === undefined ? undefined : schema.safeParse(parseJson(body));
     if (!parsed?.success) {
       throw new ReleaseUnavailableError("The catalog does not match the release manifest");
     }
@@ -304,20 +351,17 @@ export function findCode(
 
 type Files = { location: Location; manifest: NativeManifest };
 
+/** Checks a file's shape and returns its values as they are: nothing dropped or filled in. */
 export async function readJson<K extends keyof NativeJson>(
   { location, manifest }: Files,
   name: K,
 ): Promise<NativeJson[K]> {
   const data = await readVerified(location, name, manifest.files[name]);
-  let value: unknown;
-  try {
-    value = JSON.parse(data.toString("utf8"));
-  } catch {
-    throw new ReleaseUnavailableError("A release file is not valid JSON");
+  const value = parseJson(data.toString("utf8"));
+  if (!NATIVE_JSON[name].safeParse(value).success) {
+    throw new ReleaseUnavailableError("A release file has the wrong shape");
   }
-  const parsed = NATIVE_JSON[name].safeParse(value);
-  if (!parsed.success) throw new ReleaseUnavailableError("A release file has the wrong shape");
-  return parsed.data as NativeJson[K];
+  return value as NativeJson[K];
 }
 
 /**
@@ -342,11 +386,12 @@ export async function readBlocks(
         throw new ReleaseUnavailableError("A block exceeds the release limits");
       }
       const lines = parseLines(verified(await read(offset, bytes), sha256));
-      const width = NATIVE_COLUMNS[kind].length;
-      if (
-        lines.length !== rows ||
-        !lines.every((line) => Array.isArray(line) && line.length === width)
-      ) {
+      const checks = COLUMN_CHECKS[kind];
+      const isRow = (line: unknown) =>
+        Array.isArray(line) &&
+        line.length === checks.length &&
+        checks.every((check, column) => check(line[column]));
+      if (lines.length !== rows || !lines.every(isRow)) {
         throw new ReleaseUnavailableError("A block has the wrong rows");
       }
       use(lines as unknown[][], i);

@@ -67,6 +67,29 @@ const NATIVE_FAULTS = {
     "item_codes WHERE contains(code_type, chr(0)) OR contains(billing_code, chr(0))",
 };
 
+/** Columns that no answer depends on. Item IDs only join, inside DuckDB. */
+const UNREAD = new Set([
+  ...["item_id", "rate_id", "payer_raw", "plan_raw", "standard_charge_algorithm"],
+  ...["count_raw", "allowed_count_raw", "unit_or_bundle_notes", "ocr_excerpt"],
+  ...["hospital_type", "address", "city", "state", "zip_code", "cms_last_updated"],
+]);
+/**
+ * DuckDB compares text with its leading byte order mark, and its driver drops the mark on the way
+ * out. The release would then match, merge or sort such text where the reference does not.
+ */
+const MARKED = Object.entries(PARQUET_TABLE_COLUMNS).map(([table, columns]) => {
+  const isMarked = (value: string) => `starts_with(${value}, chr(65279))`;
+  const tests = Object.entries(columns)
+    .filter(([name, type]) => type.startsWith("VARCHAR") && !UNREAD.has(name))
+    .map(([name, type]) =>
+      type === "VARCHAR"
+        ? isMarked(name)
+        : `len(list_filter(${name}, lambda t: ${isMarked("t")})) > 0`,
+    );
+  const from = `${table} WHERE ${tests.join(" OR ")}`;
+  return [`text after a byte order mark in ${table}`, from] as const;
+});
+
 const RATES = "rates r JOIN items i USING (item_id) JOIN item_codes c USING (item_id)";
 const LIST_COLUMNS = [
   "available_amount_bases := available_amount_bases",
@@ -244,7 +267,7 @@ export async function packNative(
           const [row] = await rows<{ n: bigint }>(conn, `SELECT count(*) AS n FROM ${from}`);
           return toSafeNumber(row?.n ?? 0);
         };
-        for (const [fault, from] of Object.entries(NATIVE_FAULTS)) {
+        for (const [fault, from] of [...Object.entries(NATIVE_FAULTS), ...MARKED]) {
           const n = await count(from);
           if (n > 0) throw new Error(`Snapshot "${snapshot.snapshot_id}" has ${fault}: ${n}`);
         }

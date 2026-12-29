@@ -21,12 +21,13 @@ import {
   COMPARABILITY_POLICY_V1 as POLICY,
   SETTINGS,
 } from "../src/shared/policy.js";
-import type { CompareQuery } from "../src/shared/schemas.js";
+import type { CatalogResult, CompareQuery, ComparisonResult } from "../src/shared/schemas.js";
 import { buildWorkedFixture } from "./fixtures/worked-comparison/build-fixture.js";
 import { memoryCatalog } from "./native-catalog.js";
 import { packSmall } from "./native-fixture.js";
 import {
   answerCase,
+  CPT_00200,
   comparePath,
   PARITY_LOOKUP_FAILURES,
   PARITY_TABLES,
@@ -314,6 +315,109 @@ function provenance({ r, files, ccns, itemCodes }: Generated, snapshot_id: strin
   if (r.next() < 0.5) params.set("billing_code", r.next() < 0.9 ? String(code) : "none");
   return `/api/provenance?${params}`;
 }
+
+describe("text after a byte order mark", () => {
+  const MARK = "\ufeff";
+  const { rates, item_codes, mrf_sources } = PARITY_TABLES;
+  const mark = <T extends { rows: unknown[][] }>(table: T, id: string, column: number): T => ({
+    ...table,
+    rows: table.rows.map((row) =>
+      row[0] === id
+        ? row.with(column, Array.isArray(row[column]) ? [MARK] : MARK + row[column])
+        : row,
+    ),
+  });
+  const tie = { name: "tie", path: comparePath(CPT_00200) };
+  const find = { name: "find", path: "/api/catalog?q=00200" };
+
+  /** Builds the snapshot, then answers from DuckDB. */
+  async function build(
+    tables: Partial<typeof PARITY_TABLES>,
+    use: (reference: ReleaseReader, pack: () => Promise<string>, root: string) => Promise<void>,
+  ) {
+    const dir = mkdtempSync(join(tmpdir(), "faircare-native-mark-"));
+    const db = await createDb();
+    try {
+      await buildWorkedFixture(dir, { tableOverrides: { ...PARITY_TABLES, ...tables } });
+      const snapshot = loadManifest(dir);
+      writeFileSync(join(dirname(snapshot.files.rates), POLICY_LOOKUPS_FILENAME), "{}");
+      const root = join(dir, "releases");
+      await use(duckDbReader(db, snapshot), () => packSmall(snapshot, root), root);
+    } finally {
+      db.closeSync();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  const answer = async <T>(reader: ReleaseReader, request: ParityCase) =>
+    (await answerCase({ reader }, request)).body as T;
+
+  // The driver would hand the packer "fee_schedule", and T4 would join a cohort it is not in.
+  it(
+    "is another methodology to the reference, so it is not packed",
+    async () => {
+      await build({ rates: mark(rates, "T4-0", 4) }, async (reference, pack) => {
+        const found = await answer<ComparisonResult>(reference, tie);
+        expect(found.price_cohort_n).toBe(5);
+        expect(found.excluded_counts).toEqual([{ reason: "methodology_mismatch", count: 1 }]);
+        await expect(pack()).rejects.toThrow("text after a byte order mark in rates: 1");
+      });
+    },
+    TIMEOUT,
+  );
+
+  // Both codes read "00200" once the driver has dropped the mark.
+  it(
+    "is another billing code to the reference, so it is not packed",
+    async () => {
+      await build({ item_codes: mark(item_codes, "T4", 2) }, async (reference, pack) => {
+        expect((await answer<ComparisonResult>(reference, tie)).price_cohort_n).toBe(5);
+        const { procedures } = await answer<CatalogResult>(reference, find);
+        const scores = procedures.slice(0, 2).map((p) => [p.billing_code, p.match_score]);
+        expect(scores).toEqual([
+          ["00200", 1],
+          ["00200", 0.85],
+        ]);
+        await expect(pack()).rejects.toThrow("text after a byte order mark in item_codes: 1");
+      });
+    },
+    TIMEOUT,
+  );
+
+  it(
+    "is found inside lists too",
+    async () => {
+      const parseWarnings = Object.keys(mrf_sources.columns).indexOf("parse_warnings");
+      await build({ mrf_sources: mark(mrf_sources, "M7", parseWarnings) }, async (_, pack) => {
+        await expect(pack()).rejects.toThrow("text after a byte order mark in mrf_sources: 1");
+      });
+    },
+    TIMEOUT,
+  );
+
+  it(
+    "is ordinary text anywhere else",
+    async () => {
+      const inside = {
+        ...rates,
+        rows: rates.rows.map((r) => (r[0] === "T4-0" ? r.with(4, `fee${MARK}schedule`) : r)),
+      };
+      await build({ rates: inside }, async (reference, pack, root) => {
+        const catalog = memoryCatalog();
+        await admitNative(catalog, root, await pack(), null);
+        const native = nativeReader(catalog, root);
+        const marked = comparePath({ ...CPT_00200, methodology: `fee${MARK}schedule` });
+        for (const request of [tie, find, { name: "marked", path: marked }]) {
+          expect(await answerCase({ reader: native }, request)).toEqual(
+            await answerCase({ reader: reference }, request),
+          );
+        }
+        const only = await answer<ComparisonResult>(native, { name: "marked", path: marked });
+        expect(only.price_cohort_n).toBe(1);
+      });
+    },
+    TIMEOUT,
+  );
+});
 
 describe.each(SEEDS)("generated snapshot %i", (seed) => {
   let scratch: string;

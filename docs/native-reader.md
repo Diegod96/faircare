@@ -24,11 +24,13 @@ The [reader contract](release-parity.md#reader-contract) applies in full: one ge
 
 ## A request
 
-1. One statement reads the pointer and the manifest. The manifest must match the digest that names it.
+1. One statement reads the pointer and the manifest. The pointer's publication must be the one that published the pointer's release, and the manifest must match the digest that names it.
 2. A comparison, or provenance for a billing code, sends one more statement for the catalog rows that lead to that code. Nothing else needs a second one, and no request reads the whole catalog.
 3. Files are opened inside the release only, never through a link. Each block or file is hashed before it is used, and nothing is answered until all of them are.
 
 **A missing code is proven missing.** The catalog is a tree of rows, 32 entries to each, in which every row carries the hashes of the rows below and the manifest carries the root's. The path to a code proves its entry, or proves that the neighbours have nothing between them. A deleted or edited row on that path is a 503 and never an empty answer. A damaged row elsewhere doesn't affect the request.
+
+**A release that is intact but malformed is unavailable too.** Block columns are checked for their types, and billing choices and JSON files against the schemas that responses use, so a value that a response could not show is a 503. Assistance policies are the exception: the shared render step skips those it cannot use, for every reader.
 
 **Bounds.** A block closes at 4,096 rows or 512 KiB. A row that is larger gets a block of its own, up to 8 MiB. A JSON file is at most 128 MiB, and one request reads at most 256 MiB, checked before reading. A catalog statement gets 15 seconds. These are guesses that suit the fixtures; set them from a measured pack.
 
@@ -63,13 +65,15 @@ A release is `<root>/<digest>/`, where the digest is the SHA-256 of `manifest.js
 | `first-codes.json` | Each file's first 100 codes, which is enough for the capped list of any set of files |
 | `pickers.json`, `sources.json`, `quality.json` | Payers and measures; files, campuses and assistance policies; quality rows |
 
-The packer refuses a snapshot it could not reproduce exactly: other column types, repeated IDs, rates or codes without an item, codes with a NUL character, text that a response cannot show, a missing lookups file, or a row larger than 8 MiB. It also refuses a snapshot that changes while it is packed. Nothing is left behind.
+The packer refuses a snapshot it could not reproduce exactly: other column types, repeated IDs, rates or codes without an item, codes with a NUL character, values that a response cannot show, a missing lookups file, or a row larger than 8 MiB. It also refuses a snapshot that changes while it is packed. Nothing is left behind.
+
+It refuses text that starts with a byte order mark (U+FEFF) in any column that an answer depends on. DuckDB compares such text with the mark, but its JavaScript driver drops the mark, so the release would match it where the reference doesn't. A mark elsewhere in the text is kept.
 
 ## Publication
 
 `admitNative` verifies the files, loads the catalog and moves the pointer, in that order. Publication IDs, receipts, lost acknowledgements and rollback work [as in v1](release-parity.md#publication), and so do the checks to make by hand first. The statement that moves the pointer hashes the stored rows inside Postgres, so a release damaged in the database can't become active. Its tables start with `native_`, so one database can hold both formats. Rolling back needs no DuckDB.
 
-`verifyNative` rechecks every hash and block, and that each code's prices are exactly the eligible rates counted for it. Descriptions, billing choices, quality and sources are covered by hashes only, because they are copies.
+`verifyNative` rechecks every hash, of whole files and of blocks, and that each code's prices are exactly the eligible rates counted for it. Search and billing choices must match one to one, in the block that search names, and include every code with a real amount. The values of descriptions, billing choices, quality and sources are covered by hashes and shape only, because they are copies.
 
 ## Tests
 

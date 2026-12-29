@@ -2,6 +2,7 @@
  * Verifies, loads and publishes native releases. Needs no DuckDB, so a rollback needs none either.
  * Publication works as in docs/release-parity.md#publication, on tables of its own.
  */
+import { createHash } from "node:crypto";
 import { lstatSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -9,12 +10,13 @@ import {
   type Block,
   type BlockFile,
   buildTree,
+  ChoicesSchema,
   type CodeEntry,
   CodeEntrySchema,
   compareCodes,
+  MAX_BLOCK_BYTES,
   NATIVE_COLUMNS,
   NATIVE_FILES,
-  type NativeFile,
   type NativeManifest,
   NODES_DIGEST_SQL,
   nativeManifestText,
@@ -85,6 +87,20 @@ function checkCoverage(kind: BlockFile, named: Iterable<readonly unknown[]>, byt
   if (end !== bytes) fail(`${kind} has bytes outside its blocks`);
 }
 
+/** Its blocks cannot show that a block file has its own digest. It has no size limit, so it is streamed. */
+async function checkWhole(location: Location, kind: BlockFile, manifest: NativeManifest) {
+  const name = `${kind}.ndjson` as const;
+  const { bytes, sha256 } = manifest.files[name];
+  const hash = createHash("sha256");
+  const isWhole = (size: number) => size === bytes;
+  await readFrom(location, name, isWhole, async (read) => {
+    for (let at = 0; at < bytes; at += MAX_BLOCK_BYTES) {
+      hash.update(await read(at, Math.min(MAX_BLOCK_BYTES, bytes - at)));
+    }
+  });
+  if (hash.digest("hex") !== sha256) fail(`${name} does not match its digest`);
+}
+
 const add = (totals: Map<string, number>, key: unknown[], n: unknown) => {
   if (!Number.isSafeInteger(n) || (n as number) < 1) fail("a rate count is impossible");
   const text = JSON.stringify(key);
@@ -94,8 +110,8 @@ const add = (totals: Map<string, number>, key: unknown[], n: unknown) => {
 /**
  * Rechecks every hash, block, count and reference on disk, and that the prices of each code are
  * exactly the eligible rates counted for it. Throws on the first fault. Descriptions, billing
- * choices, quality and sources are covered by their hashes only: the packer copies them from the
- * reference.
+ * choices, quality and sources are covered by their hashes and shape only: the packer copies them
+ * from the reference.
  */
 export async function verifyNative(root: string, digest: string): Promise<NativeManifest> {
   const location = { root, digest };
@@ -129,7 +145,8 @@ export async function verifyNative(root: string, digest: string): Promise<Native
     lists: search.blocks,
   };
   for (const kind of BLOCK_FILES) {
-    checkCoverage(kind, named[kind], manifest.files[`${kind}.ndjson` as NativeFile].bytes);
+    checkCoverage(kind, named[kind], manifest.files[`${kind}.ndjson` as const].bytes);
+    await checkWhole(location, kind, manifest);
   }
 
   // Rights name every code, and each code names exactly the blocks that hold its rights.
@@ -153,21 +170,26 @@ export async function verifyNative(root: string, digest: string): Promise<Native
   const priceFields = NATIVE_COLUMNS.eligibility
     .slice(1, -1)
     .map((name) => (NATIVE_COLUMNS.prices as readonly string[]).indexOf(name));
+  const available = new Set<string>();
   let memberships = 0;
   for (const [type, code, rateCount, eligibility, codeRights, prices] of entries) {
     if (JSON.stringify(rights.get(JSON.stringify([type, code]))) !== JSON.stringify(codeRights)) {
       fail("a code names the wrong rights");
     }
     let rates = 0;
+    let isAvailable = false;
     const eligible = new Map<string, number>();
     await readBlocks(files, "eligibility", eligibility, (rows) => {
       for (const row of rows) {
         const n = row.at(-1);
         rates += Number(n);
+        // Any other rate has a real amount, which makes its code searchable.
+        isAvailable ||= row[0] !== "sentinel_amount" && row[0] !== "missing_amount";
         const reachable = row[payer] !== null && row[payer + 1] !== null;
         if (row[0] === null && reachable) add(eligible, row.slice(1, -1), n);
       }
     });
+    if (isAvailable) available.add(JSON.stringify([type, code]));
     if (rates !== rateCount) fail("a code's eligibility does not add up to its rates");
     memberships += rates;
     const priced = new Map<string, number>();
@@ -182,9 +204,6 @@ export async function verifyNative(root: string, digest: string): Promise<Native
           compareCodes(at, [lastPayer, lastBusiness]) > 0
         ) {
           fail("a price is outside its block's payers");
-        }
-        if (typeof row.at(-3) !== "string" || !Number.isSafeInteger(row.at(-2))) {
-          fail("a price has no file or whole cents");
         }
         const fields = priceFields.map((column) => row[column]);
         add(priced, fields, row.at(-1));
@@ -202,20 +221,27 @@ export async function verifyNative(root: string, digest: string): Promise<Native
     fail("the codes do not add up to the manifest's counts");
   }
 
-  // Every searchable code is in the catalog, and its block holds its billing choices.
+  // Every searchable code is in the catalog, and exactly its block holds its billing choices, once.
   const known = new Set(entries.map(([type, code]) => JSON.stringify([type, code])));
   const wanted = new Map(search.rows.map((row) => [JSON.stringify([row[0], row[1]]), row[4]]));
   if (wanted.size !== search.rows.length) fail("a searchable code is repeated");
+  let unclaimed = 0;
   await readBlocks(files, "lists", search.blocks, (rows, i) => {
-    for (const row of rows) {
-      const key = JSON.stringify([row[0], row[1]]);
+    for (const [type, code, choices] of rows) {
+      const key = JSON.stringify([type, code]);
       if (wanted.get(key) === i) wanted.delete(key);
+      else unclaimed++;
+      if (!ChoicesSchema.safeParse(choices).success) fail("billing choices have the wrong shape");
     }
   });
   if (wanted.size > 0) fail("a searchable code has no billing choices");
-  if (search.rows.some((row) => !known.has(JSON.stringify([row[0], row[1]])))) {
-    fail("a searchable code is not in the catalog");
+  if (unclaimed > 0) fail("billing choices are repeated or belong to no searchable code");
+  for (const [type, code] of search.rows) {
+    const key = JSON.stringify([type, code]);
+    if (!known.has(key)) fail("a searchable code is not in the catalog");
+    available.delete(key);
   }
+  if (available.size > 0) fail("a code with real amounts is not searchable");
   return manifest;
 }
 

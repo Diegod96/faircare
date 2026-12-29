@@ -7,7 +7,7 @@ import { ReleaseUnavailableError } from "./release-format.js";
 
 export const POLICY_LOOKUPS_FILENAME = "financial-aid-lookups.json";
 
-const PolicyLookupFailureSchema = z.strictObject({
+export const PolicyLookupFailureSchema = z.strictObject({
   outcome: z.enum(["failed", "blocked_url", "blocked_redirect"]),
   redirect_url_keys: z.array(z.string().regex(/^[0-9a-f]{64}$/)).optional(),
   requested_url_key: z

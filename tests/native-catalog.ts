@@ -24,6 +24,8 @@ export type TestCatalog = CatalogClient & {
   removeNode(digest: string, node: Omit<CatalogNode, "body">): Promise<void>;
   editNodes(digest: string, from: string, to: string): Promise<void>;
   editManifest(digest: string, from: string, to: string): Promise<void>;
+  /** Changes the pointer's release and nothing else, as no publication does. */
+  misdirectPointer(digest: string): Promise<void>;
   clearPointer(): Promise<void>;
   close(): Promise<void>;
 };
@@ -95,7 +97,12 @@ export function memoryCatalog(): TestCatalog {
       const receipt = publications.get(first);
       return receipt ? [{ ...receipt }] : [];
     }
-    const row = releases.get(sql.includes("native_active_release") ? (state.active ?? "") : first);
+    if (sql.includes("FROM native_active_release")) {
+      const receipt = publications.get(state.publication ?? "");
+      const active = receipt?.digest === state.active ? releases.get(state.active) : undefined;
+      return active ? [{ ...active }] : [];
+    }
+    const row = releases.get(first);
     return row ? [{ ...row }] : [];
   };
   const release = (digest: string) => {
@@ -122,6 +129,9 @@ export function memoryCatalog(): TestCatalog {
     },
     editManifest: async (digest, from, to) => {
       release(digest).manifest = release(digest).manifest.replaceAll(from, to);
+    },
+    misdirectPointer: async (digest) => {
+      state.active = release(digest).digest;
     },
     clearPointer: async () => {
       state.active = null;
@@ -154,6 +164,7 @@ export async function postgresCatalog(container: string): Promise<TestCatalog> {
     editManifest: (digest, from, to) =>
       run(`UPDATE native_releases SET manifest = replace(manifest, ${text(from)}, ${text(to)})
         WHERE digest = ${text(digest)};`),
+    misdirectPointer: (digest) => run(`UPDATE native_active_release SET digest = ${text(digest)};`),
     clearPointer: () => run("DELETE FROM native_active_release;"),
     close: db.drop,
   };

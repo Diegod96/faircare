@@ -8,6 +8,7 @@ import type { CompareQuery } from "../shared/schemas.js";
 import {
   type Block,
   type BlockFile,
+  ChoicesSchema,
   type CodeEntry,
   compareCodes,
   FIND_CODES_SQL,
@@ -30,7 +31,6 @@ import {
   searchProcedures,
   wellFormed,
 } from "./native-search.js";
-import type { PolicyLookupFailure } from "./policy-lookups.js";
 import { all, type CatalogClient, checkAbort } from "./release-files.js";
 import { ReleaseUnavailableError, sha256Hex } from "./release-format.js";
 import type { Release, ReleaseReader } from "./release-reader.js";
@@ -101,11 +101,15 @@ export function nativeReader(
   return async (signal) => {
     const query = (sql: string, params?: unknown[]) =>
       ask(client, signal, queryTimeoutMs, sql, params);
+    // The pointer names a release and a publication, and only that publication's own release may
+    // be read. Both change in one statement, so a mismatch is damage.
     const [active] = await query(
       `SELECT r.digest, r.snapshot_id, r.manifest
-FROM native_active_release a JOIN native_releases r ON r.digest = a.digest`,
+FROM native_active_release a
+JOIN native_publications p ON p.publication_id = a.publication_id AND p.digest = a.digest
+JOIN native_releases r ON r.digest = a.digest`,
     );
-    if (!active) throw new ReleaseUnavailableError("No release is active");
+    if (!active) throw new ReleaseUnavailableError("No published release is active");
     const digest = String(active.digest);
     const manifest = parseNativeManifest(String(active.manifest), digest);
     if (active.snapshot_id !== manifest.snapshot.snapshot_id) {
@@ -159,7 +163,7 @@ FROM native_active_release a JOIN native_releases r ON r.digest = a.digest`,
           ] as const);
           const found = await searchProcedures(index, input, cms70, () => checkAbort(signal));
           const needed = [...new Set(found.map((f) => f.entry.block))].sort((a, b) => a - b);
-          const lists = new Map<string, object>();
+          const lists = new Map<string, unknown>();
           await blocks(
             "lists",
             needed.map((n) => {
@@ -169,7 +173,7 @@ FROM native_active_release a JOIN native_releases r ON r.digest = a.digest`,
             }),
             (rows) => {
               for (const [type, code, value] of rows) {
-                lists.set(JSON.stringify([type, code]), value as object);
+                lists.set(JSON.stringify([type, code]), value);
               }
             },
           );
@@ -178,11 +182,14 @@ FROM native_active_release a JOIN native_releases r ON r.digest = a.digest`,
             procedures: found.map(({ entry, match_score, consumer_label, cms70_category }) => {
               const { code_type, billing_code, description, available_mrf_count } = entry;
               const choices = lists.get(entry.key);
-              if (!choices) throw new ReleaseUnavailableError("A procedure has no billing choices");
+              // A block holds other codes' choices too, so only those in the answer are checked.
+              if (!ChoicesSchema.safeParse(choices).success) {
+                throw new ReleaseUnavailableError("A procedure has no usable billing choices");
+              }
               return {
                 ...{ code_type, billing_code, description, available_mrf_count, match_score },
                 ...{ consumer_label, cms70_category, is_cms70: consumer_label !== null },
-                ...choices,
+                ...(choices as object),
               };
             }),
           };
@@ -336,7 +343,7 @@ function compareRights(a: Right, b: Right) {
 const aidInputs = (sources: NativeJson["sources.json"]): FinancialAidInputs => ({
   policies: sources.policies,
   mrfPolicyUrls: new Map(sources.policyUrls),
-  lookupFailures: new Map(sources.lookupFailures as [string, PolicyLookupFailure][]),
+  lookupFailures: new Map(sources.lookupFailures),
 });
 
 const column = (kind: BlockFile, name: string) => {

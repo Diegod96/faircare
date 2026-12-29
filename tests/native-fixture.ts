@@ -9,6 +9,7 @@ import {
   buildTree,
   type CodeEntry,
   NATIVE_FILES,
+  type NativeJson,
   type NativeManifest,
   nativeManifestText,
   parseNativeManifest,
@@ -73,6 +74,18 @@ export function deriveNative(
   writeFileSync(join(dir, "manifest.json"), next);
   renameSync(dir, join(root, sha256Hex(next)));
   return sha256Hex(next);
+}
+
+/** Changes the parsed values of one JSON file. Unchanged ones are written back byte for byte. */
+export function editJson<K extends keyof NativeJson>(
+  dir: string,
+  name: K,
+  edit: (value: NativeJson[K]) => void,
+) {
+  const path = join(dir, name);
+  const value = JSON.parse(readFileSync(path, "utf8"));
+  edit(value);
+  writeFileSync(path, JSON.stringify(value));
 }
 
 /** Changes one stored text, which must occur once, without changing any size. */
