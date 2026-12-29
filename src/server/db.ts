@@ -1,3 +1,4 @@
+import { resolve } from "node:path";
 import { type DuckDBConnection, DuckDBInstance } from "@duckdb/node-api";
 import { verifyCatalogLists } from "./catalog-lists.js";
 import type { Snapshot } from "./manifest.js";
@@ -87,3 +88,13 @@ export function toSafeNumber(value: bigint | number): number {
 }
 
 export const sqlString = (value: string) => `'${value.replaceAll("'", "''")}'`;
+
+/**
+ * The absolute path of a directory whose files DuckDB reads by exactly that name. Even in a quoted
+ * path it expands globs and a leading `~`, and a `column=value` folder replaces that column.
+ */
+export function literalDir(path: string) {
+  const dir = resolve(path);
+  if (/[*?[=]/.test(dir)) throw new Error(`Unsafe path, it contains *, ?, [ or =: ${dir}`);
+  return dir;
+}

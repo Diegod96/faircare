@@ -21,7 +21,7 @@ import {
   writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { DuckDBConnection } from "@duckdb/node-api";
 import { z } from "zod";
@@ -33,7 +33,7 @@ import {
   verifyCatalogLists,
 } from "../server/catalog-lists.js";
 import { createSnapshotViews, HARD_EXCLUSIONS_SQL, rows } from "../server/compare.js";
-import { createDb, sqlString, toSafeNumber, withConnection } from "../server/db.js";
+import { createDb, literalDir, sqlString, toSafeNumber, withConnection } from "../server/db.js";
 import type { Snapshot } from "../server/manifest.js";
 import {
   BLOCK_COLUMNS,
@@ -62,16 +62,6 @@ const SETTINGS = (tempDirectory: string) => [
   // DuckDB 2.0.1 can crash on DISTINCT queries over rates when this optimizer is on.
   "SET disabled_optimizers = 'compressed_materialization'",
 ];
-
-/**
- * The absolute path of a directory whose files DuckDB reads by exactly that name. Even in a quoted
- * path it expands globs and a leading `~`, and a `column=value` folder replaces that column.
- */
-function literalDir(path: string) {
-  const dir = resolve(path);
-  if (/[*?[=]/.test(dir)) throw new Error(`Unsafe path, it contains *, ?, [ or =: ${dir}`);
-  return dir;
-}
 
 /** Rows that a join would silently drop or repeat, or that cents cannot hold. */
 const FAULTS = {
@@ -330,6 +320,18 @@ function sync(path: string) {
   }
 }
 
+/** The directory that holds each of the snapshot's files under its table's name. */
+export function snapshotDir(snapshot: Snapshot) {
+  const dir = literalDir(dirname(snapshot.files.rates));
+  for (const [table, file] of Object.entries(snapshot.files)) {
+    // Files are copied by name, so a snapshot that points elsewhere would pack the wrong one.
+    if (file !== join(dir, `${table}.parquet`)) {
+      throw new Error(`The snapshot's ${table} file is not ${table}.parquet beside its rates`);
+    }
+  }
+  return dir;
+}
+
 /**
  * Writes `<root>/<digest>/` atomically and returns the digest. An existing release is verified and
  * left alone. A killed run leaves only a `.pack-*` directory, which no reader opens.
@@ -341,13 +343,7 @@ export async function packRelease(
 ): Promise<string> {
   ReleaseManifestSchema.shape.limits.parse(limits);
   root = literalDir(root);
-  const sourceDir = literalDir(dirname(snapshot.files.rates));
-  for (const [table, file] of Object.entries(snapshot.files)) {
-    // Files are copied by name, so a snapshot that points elsewhere would pack the wrong one.
-    if (file !== join(sourceDir, `${table}.parquet`)) {
-      throw new Error(`The snapshot's ${table} file is not ${table}.parquet beside its rates`);
-    }
-  }
+  const sourceDir = snapshotDir(snapshot);
   for (const name of RELEASE_COPIES) {
     // A copy follows links, and nothing else checks where the lookups file leads.
     if (!lstatSync(join(sourceDir, name)).isFile()) {

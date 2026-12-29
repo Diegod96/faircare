@@ -233,6 +233,32 @@ describe("a release directory that is a link to an intact copy", () => {
   });
 });
 
+describe("a temporary directory whose name DuckDB would interpret", () => {
+  // Unguarded, the first name replaces every hospital's name and the others read `a` as well.
+  it.each(["hospital_name=Override", "[a]", "?", "*"])(
+    "answers every read with 503 under %s and leaves nothing behind",
+    async (name) => {
+      const base = join(temporary, "base");
+      mkdirSync(join(base, "a"), { recursive: true });
+      mkdirSync(join(base, name));
+      vi.stubEnv("TMPDIR", join(base, name));
+      try {
+        // Health reads the catalog only, so it needs no copies.
+        for (const route of ROUTES.slice(1)) {
+          expect(await answer(route), route).toMatchObject(UNAVAILABLE);
+        }
+        const error = await (await reader()).sourceDates().catch((e: Error) => e);
+        expect(error).toBeInstanceOf(ReleaseUnavailableError);
+        expect(inspect(error)).not.toContain(name);
+        expect(await answer("health")).toEqual(recorded("health").response);
+        expect(readdirSync(join(base, name))).toEqual([]);
+      } finally {
+        rmSync(base, { recursive: true });
+      }
+    },
+  );
+});
+
 it("starts its engine again after a failed start", async () => {
   const release = await reader();
   vi.stubEnv("FAIRCARE_DUCKDB_THREADS", "none");

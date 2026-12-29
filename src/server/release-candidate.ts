@@ -12,7 +12,7 @@ import { COMPARABILITY_POLICY_V1 as POLICY } from "../shared/policy.js";
 import type { CompareQuery } from "../shared/schemas.js";
 import { MEASURES_SQL, searchProcedures, WORD_INDEX_SQL } from "./catalog.js";
 import { createSnapshotViews, type PolicyFiles, readComparisonRows, rows } from "./compare.js";
-import { createDb, sqlString, toSafeNumber, withConnection } from "./db.js";
+import { createDb, literalDir, sqlString, toSafeNumber, withConnection } from "./db.js";
 import { readProvenanceRows } from "./provenance.js";
 import {
   BLOCK_COLUMNS,
@@ -46,6 +46,15 @@ async function ask(client: CatalogClient, sql: string, params?: unknown[]) {
 /** DuckDB's file errors carry only text. The same prefixes as release-reader.ts. */
 const FILE_ERROR =
   /^(IO Error|Data Corruption Error|Invalid Error|Not a Parquet file|Invalid Input Error: (File '|Failed to read file|No magic bytes|Invalid unicode))/;
+
+/** The system's temporary directory, unless DuckDB would read other files or values through it. */
+function safeTmpdir() {
+  try {
+    return literalDir(tmpdir());
+  } catch {
+    throw new ReleaseUnavailableError("The temporary directory's name is unsafe");
+  }
+}
 
 /** Turns file failures into the one sanitized error and leaves bugs alone. */
 async function guard<T>(work: () => Promise<T>): Promise<T> {
@@ -360,7 +369,7 @@ function openRelease(
     fn: (conn: DuckDBConnection, files: PolicyFiles, path: (copy: Copy) => string) => Promise<T>,
   ) =>
     guard(async () => {
-      const temporary = await mkdtemp(join(tmpdir(), "faircare-release-"));
+      const temporary = await mkdtemp(join(safeTmpdir(), "faircare-release-"));
       const path = (copy: Copy) => join(temporary, copy);
       try {
         for (const copy of copies) {
