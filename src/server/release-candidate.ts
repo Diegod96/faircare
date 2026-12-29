@@ -1,0 +1,461 @@
+/**
+ * Experimental reader: a Postgres catalog that names blocks in immutable release files. Only tests
+ * pass it to `createApp`; DuckDB stays authoritative. Contract: docs/release-parity.md.
+ */
+import { constants } from "node:fs";
+import { lstat, mkdtemp, open, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
+import type { DuckDBConnection, DuckDBInstance } from "@duckdb/node-api";
+import { compareText } from "../shared/compare-text.js";
+import { COMPARABILITY_POLICY_V1 as POLICY } from "../shared/policy.js";
+import type { CompareQuery } from "../shared/schemas.js";
+import { MEASURES_SQL, searchProcedures, WORD_INDEX_SQL } from "./catalog.js";
+import { createSnapshotViews, type PolicyFiles, readComparisonRows, rows } from "./compare.js";
+import { createDb, sqlString, toSafeNumber, withConnection } from "./db.js";
+import { readProvenanceRows } from "./provenance.js";
+import {
+  BLOCK_COLUMNS,
+  type BlockKind,
+  parseReleaseManifest,
+  type RELEASE_COPIES,
+  type ReleaseManifest,
+  ReleaseUnavailableError,
+  sha256Hex,
+  verifyCatalogRows,
+} from "./release-format.js";
+import type { Release, ReleaseReader } from "./release-reader.js";
+
+/**
+ * Runs one SQL statement, which Postgres makes atomic. Calls may use different connections, so
+ * nothing may depend on an earlier call: no BEGIN, temporary tables, SET or advisory locks.
+ */
+export type CatalogClient = {
+  query(sql: string, params?: unknown[]): Promise<{ rows: Record<string, unknown>[] }>;
+};
+
+/** The driver's own error can hold SQL, values and connection details, so it goes no further. */
+async function ask(client: CatalogClient, sql: string, params?: unknown[]) {
+  try {
+    return (await client.query(sql, params)).rows;
+  } catch {
+    throw new ReleaseUnavailableError("The release catalog rejected a statement or is unreachable");
+  }
+}
+
+/** DuckDB's file errors carry only text. The same prefixes as release-reader.ts. */
+const FILE_ERROR =
+  /^(IO Error|Data Corruption Error|Invalid Error|Not a Parquet file|Invalid Input Error: (File '|Failed to read file|No magic bytes|Invalid unicode))/;
+
+/** Turns file failures into the one sanitized error and leaves bugs alone. */
+async function guard<T>(work: () => Promise<T>): Promise<T> {
+  try {
+    return await work();
+  } catch (error) {
+    if (error instanceof Error && ("syscall" in error || FILE_ERROR.test(error.message))) {
+      throw new ReleaseUnavailableError("Cannot read a release file");
+    }
+    throw error;
+  }
+}
+
+/** Format v1 manifests have fixed keys and take about 3 KB. Checked before anything is allocated. */
+const MAX_MANIFEST_BYTES = 64 * 1024;
+
+type Location = { root: string; digest: string };
+
+/** Reads `bytes` at `offset`, or all, of a regular file that is really inside the release. */
+async function readFrom(
+  { root, digest }: Location,
+  name: string,
+  acceptsSize: (size: number) => boolean,
+  offset = 0,
+  bytes?: number,
+) {
+  const path = join(await realpath(root), digest, name);
+  // Never follow a link in the last component or block on a pipe.
+  const flags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+  const file = await open(path, flags);
+  try {
+    const stat = await file.stat();
+    if (!stat.isFile() || !acceptsSize(stat.size)) {
+      throw new ReleaseUnavailableError("A release file has the wrong size or type");
+    }
+    // The directory can be a link too. Checked after opening, against the file that was opened, so
+    // swapping the directory around the open is caught.
+    const inside = (await realpath(path)) === path && (await lstat(path));
+    if (!inside || inside.ino !== stat.ino || inside.dev !== stat.dev) {
+      throw new ReleaseUnavailableError("A release file is outside its release");
+    }
+    const data = Buffer.alloc(bytes ?? stat.size);
+    const { bytesRead } = await file.read(data, 0, data.length, offset);
+    if (bytesRead !== data.length) throw new ReleaseUnavailableError("A release file is truncated");
+    return data;
+  } finally {
+    await file.close();
+  }
+}
+
+/** Exactly the expected bytes: a whole file, or the part at `offset` of a `size` byte one. */
+async function readVerified(
+  release: Location,
+  name: string,
+  expected: { bytes: number; sha256: string },
+  offset = 0,
+  size = expected.bytes,
+) {
+  const data = await readFrom(release, name, (actual) => actual === size, offset, expected.bytes);
+  if (sha256Hex(data) !== expected.sha256) {
+    throw new ReleaseUnavailableError("Release bytes do not match their digest");
+  }
+  return data;
+}
+
+/** JSON escapes newlines inside strings, so every raw one ends a row. */
+function parseLines(data: Buffer): unknown[] {
+  try {
+    return JSON.parse(`[${data.toString("utf8").trimEnd().replaceAll("\n", ",")}]`);
+  } catch {
+    throw new ReleaseUnavailableError("Release rows are not valid JSON");
+  }
+}
+
+/** Loads blocks.ndjson, codes.ndjson and the manifest in one statement. */
+export async function loadRelease(client: CatalogClient, root: string, digest: string) {
+  if (!/^[0-9a-f]{64}$/.test(digest)) throw new ReleaseUnavailableError("Invalid release digest");
+  const { text, manifest, blocks, codes } = await guard(async () => {
+    const release = { root, digest };
+    const data = await readFrom(release, "manifest.json", (size) => size <= MAX_MANIFEST_BYTES);
+    // Before decoding, which turns any malformed UTF-8 into the same replacement character.
+    if (sha256Hex(data) !== digest) {
+      throw new ReleaseUnavailableError("Release manifest does not match its digest");
+    }
+    const text = data.toString("utf8");
+    const manifest = parseReleaseManifest(text, digest);
+    const lines = async (name: "blocks" | "codes") =>
+      parseLines(await readVerified(release, `${name}.ndjson`, manifest.catalog[name]));
+    const stored = { blocks: await lines("blocks"), codes: await lines("codes") };
+    return { text, manifest, ...verifyCatalogRows(manifest, stored) };
+  });
+  await ask(
+    client,
+    `WITH new_release AS (
+  INSERT INTO releases (digest, snapshot_id, manifest) VALUES ($1::text, $2::text, $3::text)
+), new_blocks AS (
+  INSERT INTO blocks (digest, block_id, kind, byte_offset, byte_length, sha256, row_count,
+    payer_canonical, line_of_business)
+  SELECT $1::text, b.* FROM json_to_recordset($4::json) AS b(block_id integer, kind text,
+    byte_offset bigint, byte_length integer, sha256 text, row_count integer, payer_canonical text,
+    line_of_business text)
+)
+INSERT INTO codes (digest, code_type, billing_code, rate_count, price_blocks, eligibility_blocks,
+  rights_blocks)
+SELECT $1::text, c.* FROM json_to_recordset($5::json) AS c(code_type text, billing_code text,
+  rate_count bigint, price_blocks integer[], eligibility_blocks integer[], rights_blocks integer[])`,
+    [digest, manifest.snapshot.snapshot_id, text, JSON.stringify(blocks), JSON.stringify(codes)],
+  );
+}
+
+/**
+ * One release's manifest and complete, verified catalog, read in one statement so they share one
+ * Postgres snapshot. `which` is the SQL for the digest.
+ */
+async function readCatalog(client: CatalogClient, which: string, params?: unknown[]) {
+  const [stored] = await ask(
+    client,
+    `SELECT r.digest, r.snapshot_id, r.manifest,
+  (SELECT coalesce(json_agg(b), '[]') FROM blocks b WHERE b.digest = r.digest) AS blocks,
+  (SELECT coalesce(json_agg(c), '[]') FROM codes c WHERE c.digest = r.digest) AS codes
+FROM releases r WHERE r.digest = ${which}`,
+    params,
+  );
+  if (!stored) throw new ReleaseUnavailableError("The catalog has no such release");
+  const digest = String(stored.digest);
+  const text = String(stored.manifest);
+  const manifest = parseReleaseManifest(text, digest);
+  if (stored.snapshot_id !== manifest.snapshot.snapshot_id) {
+    throw new ReleaseUnavailableError("The catalog names another snapshot");
+  }
+  const { blocks, codes } = stored as { blocks: unknown[]; codes: unknown[] };
+  return { digest, text, manifest, ...verifyCatalogRows(manifest, { blocks, codes }) };
+}
+
+/**
+ * True while the rows of release $1 are still the verified ones in $2. FOR SHARE waits for an open
+ * transaction that is changing one and sees its result, then keeps them until the pointer commits.
+ * ponytail: a row added by a transaction still open at this moment is missed, and readers then
+ * answer 503. Closing that needs the catalog's DDL to make loaded releases immutable.
+ */
+const UNCHANGED_SQL = `(SELECT jsonb_build_array(r.snapshot_id, r.manifest,
+    (SELECT coalesce(jsonb_agg(to_jsonb(b) - 'digest' ORDER BY b.block_id), '[]')
+      FROM (SELECT * FROM blocks WHERE digest = $1 FOR SHARE) b),
+    (SELECT coalesce(jsonb_agg(to_jsonb(c) - 'digest'
+        ORDER BY c.code_type COLLATE "C", c.billing_code COLLATE "C"), '[]')
+      FROM (SELECT * FROM codes WHERE digest = $1 FOR SHARE) c))
+  FROM (SELECT * FROM releases WHERE digest = $1 FOR SHARE) r) = $2::jsonb`;
+
+/**
+ * Verifies the stored rows, then moves the pointer if it still names `expected` and the rows have
+ * not changed. Also rolls back.
+ */
+export async function activateRelease(
+  client: CatalogClient,
+  digest: string,
+  expected: string | null,
+) {
+  const { text, manifest, blocks, codes } = await readCatalog(client, "$1", [digest]);
+  // Moving the pointer to where it is would overwrite the release to roll back to.
+  if (digest === expected) throw new Error("A release cannot replace itself");
+  const verified = JSON.stringify([manifest.snapshot.snapshot_id, text, blocks, codes]);
+  const moved =
+    expected === null
+      ? await ask(
+          client,
+          `INSERT INTO active_release (digest) SELECT $1::text WHERE ${UNCHANGED_SQL}
+ON CONFLICT DO NOTHING RETURNING digest`,
+          [digest, verified],
+        )
+      : await ask(
+          client,
+          `UPDATE active_release SET digest = $1, previous_digest = digest
+WHERE digest = $3 AND ${UNCHANGED_SQL} RETURNING digest`,
+          [digest, verified, expected],
+        );
+  if (moved.length !== 1) throw new Error("The pointer or the release's rows changed meanwhile");
+}
+
+const GATE_FIELDS = POLICY.strict_match_fields.filter(
+  (f) => f !== "code_type" && f !== "billing_code",
+);
+type BlockRecord<K extends BlockKind> = Record<keyof (typeof BLOCK_COLUMNS)[K], unknown>;
+
+/** Counts the code's excluded rates over every payer. The first failing rule wins, as in SQL. */
+function countExclusions(eligibility: BlockRecord<"eligibility">[], query: CompareQuery) {
+  const relaxed: readonly string[] = query.tier === "relaxed" ? query.relaxed_dimensions : [];
+  const requested = {
+    ...query,
+    code_set_signature: `${query.code_type}:${query.billing_code}`,
+  };
+  const counts = new Map<string, number>();
+  for (const row of eligibility) {
+    if (row.code_type !== query.code_type || row.billing_code !== query.billing_code) continue;
+    const mismatch = GATE_FIELDS.find((f) => !relaxed.includes(f) && row[f] !== requested[f]);
+    const reason = row.hard_reason ?? (mismatch && `${mismatch}_mismatch`);
+    if (typeof reason !== "string") continue;
+    counts.set(reason, (counts.get(reason) ?? 0) + Number(row.rate_count));
+  }
+  return [...counts]
+    .sort(([a], [b]) => compareText(a, b))
+    .map(([reason, count]) => ({ reason, count: BigInt(count) }));
+}
+
+/** Creates a temporary table named after the block kind. */
+async function loadRows(conn: DuckDBConnection, kind: BlockKind, records: unknown[]) {
+  const structure = Object.fromEntries(
+    Object.entries(BLOCK_COLUMNS[kind]).map(([column, type]) => [
+      column,
+      type === "VARCHAR[][]" ? [["VARCHAR"]] : type,
+    ]),
+  );
+  await rows(
+    conn,
+    `CREATE TEMP TABLE ${kind} AS SELECT r.* FROM (
+      SELECT unnest(from_json_strict($records, ${sqlString(JSON.stringify([structure]))})) AS r)`,
+    { records: JSON.stringify(records) },
+  );
+}
+
+// The tables the shared comparison reads. A price row carries its item, so each is its own item.
+const PRICE_VIEWS = [
+  `CREATE TEMP VIEW rates AS SELECT file_row_number, file_row_number AS item_id, billing_class,
+    amount_basis, methodology, modifiers, payer_canonical, line_of_business, low_volume,
+    sentinel_excluded, (amount_cents * 0.01::DECIMAL(2,2))::DECIMAL(14,2) AS amount_usd FROM prices`,
+  `CREATE TEMP VIEW items AS SELECT file_row_number AS item_id, mrf_id, code_set_signature, setting,
+    is_package, drug_unit, drug_type FROM prices`,
+  `CREATE TEMP VIEW item_codes AS SELECT item_id, code[1] AS code_type, code[2] AS billing_code
+    FROM (SELECT file_row_number AS item_id, unnest(codes) AS code FROM prices)`,
+];
+
+// The tables the shared provenance reads. It needs items only to join a code to its file.
+const RIGHTS_VIEWS = [
+  "CREATE TEMP VIEW items AS SELECT mrf_id AS item_id, mrf_id FROM mrf_sources",
+  "CREATE TEMP VIEW item_codes AS SELECT * EXCLUDE (mrf_id), mrf_id AS item_id FROM rights",
+];
+
+type Copy = (typeof RELEASE_COPIES)[number];
+const AID_COPIES = [
+  "mrf_sources.parquet",
+  "mrf_to_ccn.parquet",
+  "hospitals.parquet",
+  "financial_aid_policies.parquet",
+  "financial-aid-lookups.json",
+] as const satisfies Copy[];
+
+export function candidateReader(client: CatalogClient, root: string): ReleaseReader {
+  // An empty in-memory engine, shared so its memory limit covers every request. Tables are private
+  // to a connection, and each read has its own.
+  let engine: Promise<DuckDBInstance> | undefined;
+
+  return async () => {
+    const { digest, manifest, blocks, codes } = await readCatalog(
+      client,
+      "(SELECT digest FROM active_release)",
+    );
+    return openRelease({ root, digest }, manifest, blocks, codes, () => {
+      engine ??= createDb().catch((error) => {
+        engine = undefined;
+        throw error;
+      });
+      return engine;
+    });
+  };
+}
+
+type Catalog = ReturnType<typeof verifyCatalogRows>;
+
+function openRelease(
+  location: Location,
+  manifest: ReleaseManifest,
+  blocks: Catalog["blocks"],
+  codes: Catalog["codes"],
+  engine: () => Promise<DuckDBInstance>,
+): Release {
+  const byId = new Map(blocks.map((b) => [b.block_id, b]));
+  const allOf = (kind: BlockKind) => blocks.filter((b) => b.kind === kind).map((b) => b.block_id);
+
+  // ponytail: holds every named block in memory. Fine for v1's small blocks; stream them for v2.
+  async function blockRows<K extends BlockKind>(kind: K, ids: Iterable<number>) {
+    const columns = Object.keys(BLOCK_COLUMNS[kind]);
+    const records: BlockRecord<K>[] = [];
+    for (const id of ids) {
+      const block = byId.get(id);
+      if (block?.kind !== kind) throw new ReleaseUnavailableError("A code names a wrong block");
+      const data = await readVerified(
+        location,
+        `${kind}.ndjson`,
+        { bytes: block.byte_length, sha256: block.sha256 },
+        block.byte_offset,
+        manifest.blocks[kind].bytes,
+      );
+      const lines = parseLines(data);
+      if (
+        lines.length !== block.row_count ||
+        !lines.every((line) => Array.isArray(line) && line.length === columns.length)
+      ) {
+        throw new ReleaseUnavailableError("A block has the wrong rows");
+      }
+      for (const line of lines as unknown[][]) {
+        records.push(Object.fromEntries(columns.map((c, i) => [c, line[i]])) as BlockRecord<K>);
+      }
+    }
+    return records;
+  }
+
+  /**
+   * Runs `fn` on a connection that sees only verified data. DuckDB opens files by path, so it gets
+   * private copies of the bytes that were hashed, and a file replaced later cannot reach an answer.
+   */
+  const read = <T>(
+    copies: readonly Copy[],
+    fn: (conn: DuckDBConnection, files: PolicyFiles, path: (copy: Copy) => string) => Promise<T>,
+  ) =>
+    guard(async () => {
+      const temporary = await mkdtemp(join(tmpdir(), "faircare-release-"));
+      const path = (copy: Copy) => join(temporary, copy);
+      try {
+        for (const copy of copies) {
+          await writeFile(path(copy), await readVerified(location, copy, manifest.copies[copy]));
+        }
+        const tables = copies.filter(
+          (c) => c.endsWith(".parquet") && c !== "catalog-lists.parquet",
+        );
+        return await withConnection(await engine(), async (conn) => {
+          await createSnapshotViews(conn, {
+            files: Object.fromEntries(tables.map((c) => [basename(c, ".parquet"), path(c)])),
+          });
+          const financial_aid_policies = path("financial_aid_policies.parquet");
+          return fn(conn, { files: { financial_aid_policies } }, path);
+        });
+      } finally {
+        await rm(temporary, { recursive: true, force: true });
+      }
+    });
+
+  return {
+    snapshot: manifest.snapshot,
+    digest: location.digest,
+
+    catalog: (query, cms70) =>
+      read(
+        ["mrf_to_ccn.parquet", "quality_measures.parquet", "catalog-lists.parquet"],
+        async (conn, _, path) => {
+          const payers = await blockRows("payers", allOf("payers"));
+          await loadRows(conn, "search", await blockRows("search", allOf("search")));
+          await conn.run(`CREATE TEMP TABLE catalog_procedures AS
+            SELECT *, dense_rank() OVER (ORDER BY description)::INTEGER AS description_id FROM search`);
+          await conn.run(`CREATE TEMP TABLE catalog_words AS ${WORD_INDEX_SQL}`);
+          await conn.run(
+            `CREATE TEMP VIEW catalog_lists AS
+            SELECT * FROM read_parquet(${sqlString(path("catalog-lists.parquet"))})`,
+          );
+          return {
+            procedures: await searchProcedures(conn, query, cms70),
+            payers,
+            measures: await rows(conn, MEASURES_SQL),
+          };
+        },
+      ),
+
+    comparison: (query) =>
+      read([...AID_COPIES, "quality_measures.parquet"], async (conn, files) => {
+        // The catalog is complete, so a code it does not list has no rates.
+        const code = codes.find(
+          (c) => c.code_type === query.code_type && c.billing_code === query.billing_code,
+        );
+        // Payer and line of business never relax, so other payers' rates only count as excluded.
+        const priceBlocks = (code?.price_blocks ?? []).filter((id) => {
+          const block = byId.get(id);
+          return (
+            block?.payer_canonical === query.payer_canonical &&
+            block.line_of_business === query.line_of_business
+          );
+        });
+        const eligibility = await blockRows("eligibility", code?.eligibility_blocks ?? []);
+        await loadRows(conn, "prices", await blockRows("prices", priceBlocks));
+        for (const view of PRICE_VIEWS) await conn.run(view);
+        const compared = await readComparisonRows(conn, files, query);
+        const excluded = countExclusions(eligibility, query);
+
+        const perFile = new Map(compared.prices.map((p) => [p.mrf_id, p.eligible_row_count]));
+        const counted = [...perFile.values(), ...excluded.map((e) => e.count)];
+        if (counted.reduce((sum, n) => sum + toSafeNumber(n), 0) !== (code?.rate_count ?? 0)) {
+          throw new ReleaseUnavailableError("Eligible and excluded rates do not reconcile");
+        }
+        return { ...compared, excluded };
+      }),
+
+    provenance: (query) =>
+      read(AID_COPIES, async (conn, files) => {
+        // ponytail: an unfiltered request reads every rights block to list its first 100 codes.
+        const rightsBlocks = codes
+          .filter(
+            (c) =>
+              c.code_type === (query.code_type ?? c.code_type) &&
+              c.billing_code === (query.billing_code ?? c.billing_code),
+          )
+          .flatMap((c) => c.rights_blocks);
+        await loadRows(conn, "rights", await blockRows("rights", new Set(rightsBlocks)));
+        for (const view of RIGHTS_VIEWS) await conn.run(view);
+        return readProvenanceRows(conn, { ...manifest.snapshot, ...files }, query);
+      }),
+
+    sourceDates: () =>
+      read(["mrf_sources.parquet"], async (conn) => {
+        const dates = await rows<{ mrf_id: string; last_updated_on: string | null }>(
+          conn,
+          "SELECT mrf_id, last_updated_on::VARCHAR AS last_updated_on FROM mrf_sources",
+        );
+        return new Map(dates.map((r) => [r.mrf_id, r.last_updated_on]));
+      }),
+  };
+}
