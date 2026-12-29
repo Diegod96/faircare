@@ -57,7 +57,7 @@ import { COMPARABILITY_POLICY_V1 } from "../shared/policy.js";
 
 // ponytail: one fixed limit, past which DuckDB spills or the pack fails with nothing published.
 // Packing codes in passes, as catalog-lists.ts does, is the next step if a real snapshot needs it.
-const SETTINGS = (tempDirectory: string) => [
+export const SETTINGS = (tempDirectory: string) => [
   "SET memory_limit = '768MB'",
   "SET threads = 2",
   `SET temp_directory = ${sqlString(tempDirectory)}`,
@@ -66,7 +66,7 @@ const SETTINGS = (tempDirectory: string) => [
 ];
 
 /** Rows that a join would silently drop or repeat, or that cents cannot hold. */
-const FAULTS = {
+export const FAULTS = {
   "rates without an item": "rates ANTI JOIN items USING (item_id)",
   "item codes without an item": "item_codes ANTI JOIN items USING (item_id)",
   "missing or repeated item IDs":
@@ -78,7 +78,7 @@ const FAULTS = {
 };
 
 /** Each kind's rows and their frozen order. Text sorts by UTF-8 bytes, DuckDB's default. */
-const SOURCES: Record<BlockKind, { from: string; order: string }> = {
+export const SOURCES: Record<BlockKind, { from: string; order: string }> = {
   prices: {
     from: `
       SELECT r.*, i.* EXCLUDE (item_id), coalesce(k.codes, []) AS codes,
@@ -233,7 +233,10 @@ function codeIndex() {
 }
 
 /** Yields a query's rows one DuckDB chunk at a time, ready for JSON. */
-async function* streamRows(conn: DuckDBConnection, sql: string): AsyncGenerator<unknown[][]> {
+export async function* streamRows(
+  conn: DuckDBConnection,
+  sql: string,
+): AsyncGenerator<unknown[][]> {
   const result = await conn.stream(sql);
   try {
     for await (const chunk of result.yieldRowsJs()) {
@@ -313,7 +316,7 @@ async function writeKind(
   return { bytes: total.bytes, sha256: fileHash.digest("hex"), rows: total.rows };
 }
 
-function sync(path: string) {
+export function sync(path: string) {
   const fd = openSync(path, "r");
   try {
     fsyncSync(fd);

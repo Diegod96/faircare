@@ -1,0 +1,354 @@
+/**
+ * Native release format 1: what a reader without DuckDB needs, as one immutable directory named by
+ * the SHA-256 of its manifest.json, plus a Postgres catalog. Separate from release format v1 in
+ * release-format.ts, which it never reads or changes. Rules: docs/native-reader.md.
+ */
+import { z } from "zod";
+import { compareText } from "../shared/compare-text.js";
+import { COMPARABILITY_POLICY_V1 as POLICY } from "../shared/policy.js";
+import { type Location, parseLines, readFrom, readVerified, verified } from "./release-files.js";
+import {
+  BLOCK_COLUMNS,
+  MAX_MANIFEST_BYTES,
+  ReleaseUnavailableError,
+  sha256Hex,
+} from "./release-format.js";
+
+export const NATIVE_FORMAT = "faircare-native-1";
+
+// ponytail: fixed bounds, generous for the fixtures. Set them from a measured Philadelphia pack.
+const MiB = 1024 * 1024;
+export const MAX_BLOCK_BYTES = 8 * MiB;
+export const MAX_FILE_BYTES = 128 * MiB;
+/** Everything one request may read from files. */
+export const MAX_REQUEST_BYTES = 256 * MiB;
+
+/** Every field but the code itself gates eligibility, in the policy's order. */
+export const GATE_FIELDS = POLICY.strict_match_fields.filter(
+  (f) => f !== "code_type" && f !== "billing_code",
+);
+
+/** The columns of each block file. A line is one JSON array in this order. */
+export const NATIVE_COLUMNS = {
+  /**
+   * Rates of one code that no hard rule excludes, counted by price. Rates without a payer or line
+   * of business are left out, as no request can name them. `eligibility` still counts them.
+   */
+  prices: [
+    ...["payer_canonical", "line_of_business", "code_set_signature", "setting", "billing_class"],
+    ...["amount_basis", "methodology", "modifiers", "drug_unit", "drug_type", "mrf_id"],
+    ...["amount_cents", "rate_count"],
+  ],
+  /** All rates of one code, across all payers, by hard exclusion and policy fields. */
+  eligibility: Object.keys(BLOCK_COLUMNS.eligibility).slice(2),
+  /** Distinct code provenance per file, for one code type. */
+  rights: Object.keys(BLOCK_COLUMNS.rights),
+  /** The billing choices of each searchable code. */
+  lists: ["code_type", "billing_code", "lists"],
+} as const satisfies Record<string, readonly string[]>;
+export type BlockFile = keyof typeof NATIVE_COLUMNS;
+export const BLOCK_FILES = Object.keys(NATIVE_COLUMNS) as BlockFile[];
+
+export const NATIVE_FILES = [
+  "codes.ndjson",
+  "prices.ndjson",
+  "eligibility.ndjson",
+  "rights.ndjson",
+  "lists.ndjson",
+  "search.json",
+  "pickers.json",
+  "code-types.json",
+  "first-codes.json",
+  "sources.json",
+  "quality.json",
+] as const;
+export type NativeFile = (typeof NATIVE_FILES)[number];
+
+const count = z.number().int().nonnegative();
+const sha256 = z.string().regex(/^[0-9a-f]{64}$/);
+const text = z.string();
+const blockParts = [
+  count,
+  count.positive().max(MAX_BLOCK_BYTES),
+  sha256,
+  count.positive(),
+] as const;
+/** [byte offset, byte length, SHA-256, rows]. */
+export const BlockSchema = z.tuple([...blockParts]);
+export type Block = z.infer<typeof BlockSchema>;
+/** A block, then the payer and line of business of its first and last row. */
+export const PriceBlockSchema = z.tuple([...blockParts, text, text, text, text]);
+export type PriceBlock = z.infer<typeof PriceBlockSchema>;
+
+/** One line of codes.ndjson: [type, code, rates before any rule, eligibility, rights, prices]. */
+export const CodeEntrySchema = z.tuple([
+  text,
+  text,
+  count,
+  z.array(BlockSchema),
+  z.array(BlockSchema),
+  z.array(PriceBlockSchema),
+]);
+export type CodeEntry = z.infer<typeof CodeEntrySchema>;
+
+const RightSchema = z.tuple([text, text, text, text.nullable(), text]);
+/** [code type, billing code, code system, source release, license rights]. */
+export type Right = z.infer<typeof RightSchema>;
+
+/** Rows are checked for what the reader itself uses. The shared render step checks the rest. */
+export const NATIVE_JSON = {
+  "search.json": z.strictObject({
+    blocks: z.array(BlockSchema),
+    rows: z.array(z.tuple([text, text, text.nullable(), count, count])),
+  }),
+  "pickers.json": z.strictObject({ payers: z.array(z.unknown()), measures: z.array(z.unknown()) }),
+  "code-types.json": z.array(z.tuple([text, z.array(BlockSchema)])),
+  /** Each file's first codes: enough for the capped list of any set of files. */
+  "first-codes.json": z.array(z.tuple([text, z.array(RightSchema)])),
+  "sources.json": z.strictObject({
+    sources: z.array(z.looseObject({ mrf_id: text, last_updated_on: text.nullable() })),
+    mappings: z.array(z.looseObject({ mrf_id: text, ccn: text })),
+    campuses: z.array(
+      z.strictObject({
+        mrf_id: text,
+        ccn: text,
+        campus_names: z.array(text),
+        hospital_name: text.nullable(),
+        health_system: text.nullable(),
+        lat: z.number().nullable(),
+        lon: z.number().nullable(),
+      }),
+    ),
+    policies: z.array(z.unknown()),
+    policyUrls: z.array(z.tuple([text, text])),
+    lookupFailures: z.array(z.tuple([text, z.looseObject({ requested_url_key: text.nullable() })])),
+  }),
+  "quality.json": z.array(
+    z.looseObject({ measure_id: text.nullable(), reporting_period: text.nullable() }),
+  ),
+};
+export type NativeJson = {
+  [K in keyof typeof NATIVE_JSON]: z.infer<(typeof NATIVE_JSON)[K]>;
+};
+
+const FileSchema = z.strictObject({ bytes: count.max(MAX_FILE_BYTES), sha256 });
+export const NativeManifestSchema = z.strictObject({
+  format: z.literal(NATIVE_FORMAT),
+  snapshot: z.strictObject({
+    snapshot_id: text.min(1),
+    created_at: z.iso.datetime(),
+    normalizer_version: text.min(1),
+    is_synthetic_demo: z.boolean(),
+  }),
+  /** The policy whose hard exclusions the files encode. */
+  policy_version: z.literal(POLICY.version),
+  limits: z.strictObject({
+    block_rows: count.positive(),
+    block_bytes: count.positive().max(MAX_BLOCK_BYTES),
+  }),
+  /** Every snapshot file that was packed. */
+  source: z.record(text, z.strictObject({ bytes: count, sha256 })),
+  /** `memberships` counts each rate once per code of its item. */
+  counts: z.strictObject({ rates: count, memberships: count, codes: count }),
+  catalog: z.strictObject({
+    depth: count.positive().max(16),
+    root: sha256,
+    nodes: count.positive(),
+    /** Of all stored rows, see `nodesDigest`. */
+    nodes_sha256: sha256,
+  }),
+  /** Block files have no size limit of their own: a request reads single blocks. */
+  files: z.strictObject(
+    Object.fromEntries(
+      NATIVE_FILES.map((name) => [
+        name,
+        name.endsWith(".ndjson") ? FileSchema.extend({ bytes: count }) : FileSchema,
+      ]),
+    ) as Record<NativeFile, typeof FileSchema>,
+  ),
+});
+export type NativeManifest = z.infer<typeof NativeManifestSchema>;
+
+/** The exact bytes of manifest.json. */
+export const nativeManifestText = (manifest: NativeManifest) =>
+  `${JSON.stringify(NativeManifestSchema.parse(manifest), null, 2)}\n`;
+
+/** Rejects a manifest that is too large, does not match the digest that names it, or has another format. */
+export function parseNativeManifest(text: string, digest: string): NativeManifest {
+  if (Buffer.byteLength(text) > MAX_MANIFEST_BYTES || sha256Hex(text) !== digest) {
+    throw new ReleaseUnavailableError("Release manifest does not match its digest");
+  }
+  try {
+    return NativeManifestSchema.parse(JSON.parse(text));
+  } catch {
+    throw new ReleaseUnavailableError("Unsupported release manifest");
+  }
+}
+
+/** Disposable local catalog. Its tables are apart from v1's, so both can share a database. */
+export const NATIVE_CATALOG_DDL = `
+CREATE TABLE native_releases (
+  digest text PRIMARY KEY CHECK (digest ~ '^[0-9a-f]{64}$'),
+  snapshot_id text NOT NULL UNIQUE,
+  manifest text NOT NULL
+);
+CREATE TABLE native_publications (
+  publication_id text PRIMARY KEY,
+  digest text NOT NULL REFERENCES native_releases,
+  replaced text REFERENCES native_publications
+);
+CREATE TABLE native_active_release (
+  singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+  digest text NOT NULL REFERENCES native_releases,
+  previous_digest text REFERENCES native_releases,
+  publication_id text NOT NULL REFERENCES native_publications
+);
+CREATE TABLE native_nodes (
+  digest text NOT NULL REFERENCES native_releases,
+  level integer NOT NULL,
+  code_type text COLLATE "C" NOT NULL,
+  billing_code text COLLATE "C" NOT NULL,
+  body text NOT NULL,
+  PRIMARY KEY (digest, level, code_type, billing_code)
+);`;
+
+/**
+ * One row of native_nodes. Level 0 holds the code entries, 32 to a node. Each level above lists
+ * [type, code, SHA-256 of body] of the nodes below, up to one root, whose hash is in the manifest.
+ * A node covers every code from its own first one, or from the start for the leftmost, up to the
+ * next node's. So one path of nodes proves a code's entry, or proves that there is none.
+ */
+export type CatalogNode = { level: number; code_type: string; billing_code: string; body: string };
+type Keyed = readonly [type: string, code: string, ...rest: unknown[]];
+const FANOUT = 32;
+
+export const compareCodes = (a: Keyed, b: Keyed) =>
+  compareText(a[0], b[0]) || compareText(a[1], b[1]);
+
+/** Builds the catalog of entries that are already in code order. */
+export function buildTree(entries: readonly CodeEntry[]) {
+  const nodes: CatalogNode[] = [];
+  let items: readonly Keyed[] = entries;
+  for (let level = 0; ; level++) {
+    const above: [string, string, string][] = [];
+    for (let i = 0; i === 0 || i < items.length; i += FANOUT) {
+      const [code_type, billing_code] = (i > 0 && items[i]) || ["", ""];
+      const body = JSON.stringify(items.slice(i, i + FANOUT));
+      nodes.push({ level, code_type, billing_code, body });
+      above.push([code_type, billing_code, sha256Hex(body)]);
+    }
+    const [root] = above;
+    if (root && above.length === 1) {
+      const digest = { nodes: nodes.length, nodes_sha256: nodesDigest(nodes) };
+      return { nodes, catalog: { depth: level + 1, root: root[2], ...digest } };
+    }
+    items = above;
+  }
+}
+
+/** Of rows in key order. `NODES_DIGEST_SQL` computes the same from what Postgres stores. */
+export const nodesDigest = (nodes: readonly CatalogNode[]) =>
+  sha256Hex(
+    nodes
+      .map(({ level, code_type, billing_code, body }) => {
+        const sizes = [code_type, billing_code].map((t) => Buffer.byteLength(t));
+        return sha256Hex(`${[level, ...sizes].join("|")}|${code_type}${billing_code}${body}`);
+      })
+      .join(""),
+  );
+export const NODES_DIGEST_SQL = `encode(sha256(convert_to(string_agg(encode(sha256(convert_to(
+  level || '|' || octet_length(code_type) || '|' || octet_length(billing_code) || '|'
+    || code_type || billing_code || body, 'UTF8')), 'hex'), ''
+  ORDER BY level, code_type, billing_code), 'UTF8')), 'hex')`;
+
+/** The path of nodes to each code in $2, for release $1 with $3 levels. */
+export const FIND_CODES_SQL = `SELECT DISTINCT n.body
+FROM json_to_recordset($2::json) AS k(code_type text, billing_code text)
+CROSS JOIN generate_series(0, $3::integer - 1) AS l(level)
+CROSS JOIN LATERAL (
+  SELECT body FROM native_nodes
+  WHERE digest = $1::text AND native_nodes.level = l.level
+    AND (native_nodes.code_type, native_nodes.billing_code)
+      <= (k.code_type COLLATE "C", k.billing_code COLLATE "C")
+  ORDER BY native_nodes.code_type DESC, native_nodes.billing_code DESC LIMIT 1
+) n`;
+
+const LeafSchema = z.array(CodeEntrySchema);
+const BranchSchema = z.array(z.tuple([text, text, sha256])).min(1);
+
+/**
+ * Follows the hashes from the root to one code. Only what hashes correctly is used, whatever the
+ * database says about it. Undefined means proven absent. A node that is missing or changed throws.
+ */
+export function findCode(
+  bodies: ReadonlyMap<string, string>,
+  { depth, root }: NativeManifest["catalog"],
+  key: Keyed,
+): CodeEntry | undefined {
+  const node = <T>(hash: string, schema: z.ZodType<T>) => {
+    const body = bodies.get(hash);
+    const parsed = body === undefined ? undefined : schema.safeParse(JSON.parse(body));
+    if (!parsed?.success) {
+      throw new ReleaseUnavailableError("The catalog does not match the release manifest");
+    }
+    return parsed.data;
+  };
+  let hash = root;
+  for (let level = depth - 1; level > 0; level--) {
+    const below = node(hash, BranchSchema).findLast((child) => compareCodes(child, key) <= 0);
+    if (!below) throw new ReleaseUnavailableError("The catalog does not cover a code");
+    hash = below[2];
+  }
+  return node(hash, LeafSchema).find((entry) => compareCodes(entry, key) === 0);
+}
+
+type Files = { location: Location; manifest: NativeManifest };
+
+export async function readJson<K extends keyof NativeJson>(
+  { location, manifest }: Files,
+  name: K,
+): Promise<NativeJson[K]> {
+  const data = await readVerified(location, name, manifest.files[name]);
+  let value: unknown;
+  try {
+    value = JSON.parse(data.toString("utf8"));
+  } catch {
+    throw new ReleaseUnavailableError("A release file is not valid JSON");
+  }
+  const parsed = NATIVE_JSON[name].safeParse(value);
+  if (!parsed.success) throw new ReleaseUnavailableError("A release file has the wrong shape");
+  return parsed.data as NativeJson[K];
+}
+
+/**
+ * Reads the named blocks in order from one opened file and verifies each in full. `use` gets one
+ * block's rows, and they are dropped before the next is read. Nothing may be answered until this
+ * returns: a later block can fail.
+ */
+export async function readBlocks(
+  { location, manifest }: Files,
+  kind: BlockFile,
+  blocks: readonly (Block | PriceBlock)[],
+  use: (rows: unknown[][], block: number) => void,
+) {
+  if (!blocks.length) return;
+  const name = `${kind}.ndjson` as const;
+  const { block_rows, block_bytes } = manifest.limits;
+  const isWhole = (size: number) => size === manifest.files[name].bytes;
+  await readFrom(location, name, isWhole, async (read) => {
+    for (const [i, [offset, bytes, sha256, rows]] of blocks.entries()) {
+      if (bytes > block_bytes || rows > block_rows) {
+        throw new ReleaseUnavailableError("A block exceeds the release limits");
+      }
+      const lines = parseLines(verified(await read(offset, bytes), sha256));
+      const width = NATIVE_COLUMNS[kind].length;
+      if (
+        lines.length !== rows ||
+        !lines.every((line) => Array.isArray(line) && line.length === width)
+      ) {
+        throw new ReleaseUnavailableError("A block has the wrong rows");
+      }
+      use(lines as unknown[][], i);
+    }
+  });
+}

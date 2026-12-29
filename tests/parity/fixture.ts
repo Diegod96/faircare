@@ -267,7 +267,7 @@ export const PARITY_LOOKUP_FAILURES = {
   "990004": { outcome: "failed", requested_url_key: sha256(`${HOST}/summit-aid.pdf`) },
 };
 
-const financialAid = {
+export const financialAid = {
   allowed_policy_hosts: ["policies.synthetic-health.example"],
   entries: [
     {
@@ -283,7 +283,7 @@ const financialAid = {
   ],
 };
 
-const hospitals: HospitalsConfig = {
+export const hospitals: HospitalsConfig = {
   region: "Synthetic region",
   verified_on: "2026-12-01",
   hospitals: TABLES.hospitals.rows.map(([ccn, name]) => ({

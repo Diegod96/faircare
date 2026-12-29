@@ -1,0 +1,739 @@
+/**
+ * The native reader on every recorded and hand-worked answer, then with damage, cancellation and
+ * publication faults. Runs on a stand-in catalog, and on Postgres when FAIRCARE_PARITY_PG names a
+ * disposable container.
+ */
+import {
+  cpSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  truncateSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { packNative } from "../src/cli/native-packer.js";
+import {
+  activateNative,
+  admitNative,
+  isNativePublished,
+  loadNative,
+  verifyNative,
+} from "../src/cli/native-release.js";
+import { loadManifest } from "../src/server/manifest.js";
+import {
+  buildTree,
+  compareCodes,
+  FIND_CODES_SQL,
+  MAX_BLOCK_BYTES,
+  NATIVE_FILES,
+  parseNativeManifest,
+} from "../src/server/native-format.js";
+import { type NativeCatalogClient, nativeReader } from "../src/server/native-reader.js";
+import { POLICY_LOOKUPS_FILENAME } from "../src/server/policy-lookups.js";
+import { ReleaseUnavailableError } from "../src/server/release-format.js";
+import type { ReleaseReader } from "../src/server/release-reader.js";
+import type { CatalogResult, ComparisonResult } from "../src/shared/schemas.js";
+import { buildWorkedFixture } from "./fixtures/worked-comparison/build-fixture.js";
+import { memoryCatalog, postgresCatalog, type TestCatalog } from "./native-catalog.js";
+import { deriveNative, editFile, packSmall, readEntries } from "./native-fixture.js";
+import {
+  answerCase,
+  comparePath,
+  J0001,
+  PARITY_SNAPSHOT_ID,
+  PARITY_TABLES,
+  type ParityCase,
+  SNAPSHOT_DIR,
+} from "./parity/fixture.js";
+import { REFERENCE_CASES } from "./parity/reference.js";
+import { CORPUS, captureOutput, recorded, UNAVAILABLE } from "./release-candidate-fixture.js";
+import { PG_CONTAINER } from "./release-candidate-pg.js";
+
+const TIMEOUT = 60_000;
+const worked = recorded("compare: worked example").request;
+const compareCode = (billing_code: string): ParityCase => ({
+  name: billing_code,
+  path: worked.path.replace("billing_code=00100", `billing_code=${billing_code}`),
+});
+const drug: ParityCase = { name: "drug", path: comparePath(J0001) };
+const search: ParityCase = { name: "search", path: "/api/catalog?q=knee" };
+const pinned = `/api/provenance?snapshot_id=${PARITY_SNAPSHOT_ID}`;
+
+let packed: string;
+let DIGEST: string;
+beforeAll(async () => {
+  packed = mkdtempSync(join(tmpdir(), "faircare-native-packed-"));
+  DIGEST = await packSmall(loadManifest(SNAPSHOT_DIR), packed);
+}, TIMEOUT);
+afterAll(() => rmSync(packed, { recursive: true, force: true }));
+
+/** The catalog node that proves CPT 00100, which is also where an unknown CPT 00101 would be. */
+function leafOf(dir: string) {
+  const { nodes } = buildTree(readEntries(dir));
+  const leaf = nodes.findLast(
+    (n) => n.level === 0 && compareCodes([n.code_type, n.billing_code], ["CPT", "00100"]) <= 0,
+  );
+  if (!leaf) throw new Error("No leaf");
+  return leaf;
+}
+
+describe("pack", () => {
+  it("packs the same bytes twice, and leaves a finished release alone", async () => {
+    const root = mkdtempSync(join(packed, "again-"));
+    expect(await packSmall(loadManifest(SNAPSHOT_DIR), root)).toBe(DIGEST);
+    expect(await packSmall(loadManifest(SNAPSHOT_DIR), root)).toBe(DIGEST);
+    expect(readdirSync(root)).toEqual([DIGEST]);
+    for (const name of [...NATIVE_FILES, "manifest.json"]) {
+      const [again, first] = [root, packed].map((r) => readFileSync(join(r, DIGEST, name)));
+      expect(again?.equals(first as Buffer), name).toBe(true);
+    }
+  });
+
+  it("publishes nothing when a row exceeds the block limit", async () => {
+    const root = mkdtempSync(join(packed, "refused-"));
+    const limits = { block_rows: 8, block_bytes: 3_000 };
+    await expect(packNative(loadManifest(SNAPSHOT_DIR), root, limits)).rejects.toThrow(
+      "One lists row exceeds 3000 bytes",
+    );
+    expect(readdirSync(root)).toEqual([]);
+  });
+
+  const { mrf_sources, mrf_to_ccn, item_codes } = PARITY_TABLES;
+  const [source = [], ...sources] = mrf_sources.rows;
+  it.each([
+    ["repeated file IDs", { mrf_sources: { ...mrf_sources, rows: [source, source, ...sources] } }],
+    [
+      "is BIGINT, not VARCHAR",
+      {
+        mrf_to_ccn: { ...mrf_to_ccn, columns: { ...mrf_to_ccn.columns, ccn: "BIGINT" } },
+      },
+    ],
+    [
+      "codes with a NUL character",
+      {
+        item_codes: {
+          ...item_codes,
+          rows: [...item_codes.rows, ["F2", "CPT", "9\0", "CPT", null, "x"]],
+        },
+      },
+    ],
+  ])("refuses a snapshot with %s", async (message, tableOverrides) => {
+    const dir = mkdtempSync(join(packed, "faulty-"));
+    await buildWorkedFixture(dir, { tableOverrides: { ...PARITY_TABLES, ...tableOverrides } });
+    const snapshot = loadManifest(dir);
+    writeFileSync(join(dirname(snapshot.files.rates), POLICY_LOOKUPS_FILENAME), "{}");
+    await expect(packSmall(snapshot, join(dir, "releases"))).rejects.toThrow(message);
+    expect(readdirSync(join(dir, "releases"))).toEqual([]);
+  });
+
+  it("splits codes over blocks and the catalog over levels, so tests exercise both", async () => {
+    const { catalog } = await verifyNative(packed, DIGEST);
+    expect(catalog.depth).toBeGreaterThan(1);
+    expect(readEntries(join(packed, DIGEST)).some((entry) => entry[5].length > 1)).toBe(true);
+  });
+});
+
+describe("verification", () => {
+  let root: string;
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), "faircare-native-verify-"));
+    cpSync(join(packed, DIGEST), join(root, DIGEST), { recursive: true });
+  });
+  afterEach(() => rmSync(root, { recursive: true, force: true }));
+
+  it.each([...NATIVE_FILES, "manifest.json"])("rejects one changed byte in %s", async (name) => {
+    const path = join(root, DIGEST, name);
+    const data = readFileSync(path);
+    data[data.length >> 1] = (data[data.length >> 1] as number) ^ 1;
+    writeFileSync(path, data);
+    await expect(verifyNative(root, DIGEST)).rejects.toThrow();
+  });
+
+  it("rejects a missing, added or linked file", async () => {
+    const dir = join(root, DIGEST);
+    writeFileSync(join(dir, "extra"), "");
+    await expect(verifyNative(root, DIGEST)).rejects.toThrow("unexpected or missing files");
+    rmSync(join(dir, "extra"));
+    renameSync(join(dir, "quality.json"), join(root, "quality.json"));
+    await expect(verifyNative(root, DIGEST)).rejects.toThrow("unexpected or missing files");
+    symlinkSync(join(root, "quality.json"), join(dir, "quality.json"));
+    await expect(verifyNative(root, DIGEST)).rejects.toThrow("not a regular file");
+  });
+
+  // These releases are consistent in every hash, so only the cross-checks can catch them.
+  it.each([
+    [
+      "a price moved to another file's rate count",
+      "a code's prices are not its eligible rates",
+      (dir: string) => editFile(join(dir, "prices.ndjson"), '"M1",100000,1]', '"M1",100000,2]'),
+    ],
+    [
+      "a wrong exclusion count",
+      "a code's eligibility does not add up to its rates",
+      (dir: string) =>
+        writeFileSync(
+          join(dir, "eligibility.ndjson"),
+          readFileSync(join(dir, "eligibility.ndjson"), "utf8").replace(/,1\]\n/, ",2]\n"),
+        ),
+    ],
+    [
+      "rights filed under another code",
+      "a code names the wrong rights",
+      (dir: string) => editFile(join(dir, "rights.ndjson"), '["CPT","10050"', '["CPT","1005x"'),
+    ],
+    [
+      "billing choices of another code",
+      "a searchable code has no billing choices",
+      (dir: string) => editFile(join(dir, "lists.ndjson"), '["CPT","00200"', '["CPT","0020x"'),
+    ],
+  ])("rejects %s", async (_, message, edit) => {
+    const damaged = deriveNative(root, DIGEST, edit);
+    await expect(verifyNative(root, damaged)).rejects.toThrow(message);
+  });
+
+  it("accepts a consistent copy, so the rejections above come from the edits", async () => {
+    const copy = deriveNative(root, DIGEST, (_, manifest) => {
+      manifest.snapshot.snapshot_id = "synthetic-parity-copy";
+    });
+    await expect(verifyNative(root, copy)).resolves.toMatchObject({
+      snapshot: { snapshot_id: "synthetic-parity-copy" },
+    });
+  });
+});
+
+describe.each([
+  { name: "stand-in catalog", open: async () => memoryCatalog(), skip: false },
+  { name: "Postgres", open: () => postgresCatalog(String(PG_CONTAINER)), skip: !PG_CONTAINER },
+])("$name", ({ open, skip }) => {
+  describe.skipIf(skip)("native release", () => {
+    const opened: TestCatalog[] = [];
+    const scratches: string[] = [];
+    afterAll(async () => {
+      for (const scratch of scratches) rmSync(scratch, { recursive: true, force: true });
+      await Promise.all(opened.map((catalog) => catalog.close()));
+    }, TIMEOUT);
+
+    /** A private release directory and catalog, with the frozen release active. */
+    async function publish() {
+      const scratch = mkdtempSync(join(tmpdir(), "faircare-native-"));
+      scratches.push(scratch);
+      const root = join(scratch, "releases");
+      cpSync(join(packed, DIGEST), join(root, DIGEST), { recursive: true });
+      const catalog = await open();
+      opened.push(catalog);
+      await admitNative(catalog, root, DIGEST, null);
+      return { scratch, root, catalog, file: (name: string) => join(root, DIGEST, name) };
+    }
+    const next = (root: string, snapshot_id: string) =>
+      deriveNative(root, DIGEST, (_, manifest) => {
+        manifest.snapshot.snapshot_id = snapshot_id;
+      });
+    const status = async (reader: ReleaseReader, request: ParityCase) =>
+      (await answerCase({ reader }, request)).status;
+
+    describe("parity", () => {
+      const statements: { sql: string; rows: number }[] = [];
+      let reader: ReleaseReader;
+      let depth: number;
+      beforeAll(async () => {
+        const { root, catalog, file } = await publish();
+        depth = parseNativeManifest(readFileSync(file("manifest.json"), "utf8"), DIGEST).catalog
+          .depth;
+        // From here on the catalog can come only from the database.
+        rmSync(file("codes.ndjson"));
+        rmSync(file("manifest.json"));
+        reader = nativeReader(
+          {
+            async query(sql, params) {
+              const result = await catalog.query(sql, params);
+              statements.push({ sql, rows: result.rows.length });
+              return result;
+            },
+          },
+          root,
+        );
+      }, TIMEOUT);
+      beforeEach(() => {
+        statements.length = 0;
+      });
+
+      it.each(CORPUS.map((c) => [c.request.name, c] as const))("%s", async (_, recorded) => {
+        const { request, response } = recorded;
+        const actual = await answerCase({ reader }, request);
+        expect(JSON.stringify(actual)).toBe(JSON.stringify(response));
+        // One statement resolves the release. At most one more finds codes, and only their paths.
+        const [resolved, found, ...more] = statements;
+        expect(more).toEqual([]);
+        expect(resolved === undefined).toBe(response.status === 400);
+        if (resolved) expect(resolved.rows).toBe(1);
+        if (found) {
+          expect(found.sql).toBe(FIND_CODES_SQL);
+          const codeTypes = request.path.includes("code_type") || request.body ? 1 : 7;
+          expect(found.rows).toBeLessThanOrEqual(depth * codeTypes);
+        }
+      });
+
+      // Statement by statement through docker exec, all of these would take minutes.
+      const references = REFERENCE_CASES.filter((_, i) => !PG_CONTAINER || skip || i % 7 === 0);
+      it(
+        "answers every hand-worked case",
+        async () => {
+          for (const { expected, ...request } of references) {
+            const { status, body } = await answerCase({ reader }, request);
+            expect({ status, body }, request.name).toEqual(expected);
+          }
+        },
+        TIMEOUT,
+      );
+    });
+
+    describe("damage", () => {
+      let release: Awaited<ReturnType<typeof publish>>;
+      let reader: ReleaseReader;
+      let printed: () => unknown[][];
+      beforeEach(async () => {
+        release = await publish();
+        reader = nativeReader(release.catalog, release.root);
+        printed = captureOutput();
+      }, TIMEOUT);
+      afterEach(() => {
+        const output = printed();
+        vi.restoreAllMocks();
+        expect(output).toEqual([]);
+      });
+      const unavailable = async (request: ParityCase) => {
+        const { status, body } = await answerCase({ reader }, request);
+        expect({ status, body }, request.name).toEqual(UNAVAILABLE);
+      };
+
+      it(
+        "answers 503 for a damaged file that a request needs, and only then",
+        async () => {
+          const provenance = (query: string) => ({ name: query, path: pinned + query });
+          const needs: Record<string, [ParityCase, ParityCase]> = {
+            "eligibility.ndjson": [worked, search],
+            "prices.ndjson": [worked, search],
+            "lists.ndjson": [search, worked],
+            "search.json": [search, worked],
+            "pickers.json": [search, worked],
+            "quality.json": [worked, search],
+            "sources.json": [worked, search],
+            "rights.ndjson": [provenance("&code_type=CPT"), provenance("")],
+            "code-types.json": [provenance("&code_type=CPT"), provenance("")],
+            "first-codes.json": [provenance(""), provenance("&code_type=CPT")],
+          };
+          for (const [name, [needing, other]] of Object.entries(needs)) {
+            const path = release.file(name);
+            const intact = readFileSync(path);
+            // Same size, every byte wrong somewhere in each block.
+            writeFileSync(path, Buffer.from(intact.map((byte) => (byte === 48 ? 49 : byte))));
+            reader = nativeReader(release.catalog, release.root);
+            await unavailable(needing);
+            expect(await status(reader, other), name).toBe(200);
+            truncateSync(path, intact.length - 1);
+            await unavailable(needing);
+            rmSync(path);
+            await unavailable(needing);
+            mkdirSync(path);
+            await unavailable(needing);
+            rmSync(path, { recursive: true });
+            writeFileSync(join(release.scratch, name), intact);
+            symlinkSync(join(release.scratch, name), path);
+            await unavailable(needing);
+            rmSync(path);
+            writeFileSync(path, intact);
+            expect(await status(reader, needing), `${name} restored`).toBe(200);
+          }
+        },
+        TIMEOUT,
+      );
+
+      it("reads only the blocks a request needs", async () => {
+        const [, , , , , blocks] =
+          readEntries(join(release.root, DIGEST)).find(([, code]) => code === "J0001") ?? [];
+        const [offset = 0] = blocks?.[0] ?? [];
+        const path = release.file("prices.ndjson");
+        const data = readFileSync(path);
+        data[offset + 2] = 0;
+        writeFileSync(path, data);
+        await unavailable({
+          ...drug,
+          path: comparePath({
+            ...J0001,
+            payer_canonical: "self_pay",
+            line_of_business: "self_pay",
+          }),
+        });
+        expect(await status(reader, worked)).toBe(200);
+      });
+
+      it("rejects a release directory that is a link", async () => {
+        const dir = join(release.root, DIGEST);
+        renameSync(dir, join(release.scratch, "moved"));
+        symlinkSync(join(release.scratch, "moved"), dir);
+        await unavailable(worked);
+      });
+
+      it(
+        "tells a missing code from a missing catalog row",
+        async () => {
+          const unknown = compareCode("00101");
+          const { status: found, body } = await answerCase({ reader }, unknown);
+          expect(found).toBe(200);
+          expect(body).toMatchObject({ price_cohort_n: 0, hospitals: [], excluded_counts: [] });
+          // The row that lists 00100 is also the only evidence that there is no 00101.
+          await release.catalog.removeNode(DIGEST, leafOf(join(release.root, DIGEST)));
+          await unavailable(unknown);
+          await unavailable(worked);
+          expect(await status(reader, search)).toBe(200);
+        },
+        TIMEOUT,
+      );
+
+      it(
+        "rejects an edited catalog row, however well-formed",
+        async () => {
+          await release.catalog.editNodes(DIGEST, '["CPT","00100"', '["CPT","00102"');
+          await unavailable(worked);
+          await unavailable(compareCode("00101"));
+          await unavailable(compareCode("00102"));
+        },
+        TIMEOUT,
+      );
+
+      it(
+        "rejects an edited manifest, and a pointer to nothing",
+        async () => {
+          await release.catalog.editManifest(DIGEST, "fixture-1", "fixture-2");
+          await unavailable({ name: "health", path: "/api/health" });
+          await unavailable(worked);
+          await release.catalog.editManifest(DIGEST, "fixture-2", "fixture-1");
+          expect(await status(reader, worked)).toBe(200);
+          await release.catalog.clearPointer();
+          await unavailable(worked);
+        },
+        TIMEOUT,
+      );
+
+      it("reveals nothing about a failure", async () => {
+        const secret = "postgres://user:secret@host/db SELECT 1";
+        reader = nativeReader({ query: () => Promise.reject(new Error(secret)) }, release.root);
+        await unavailable(worked);
+        const error = await reader().catch((e: unknown) => e);
+        expect(error).toBeInstanceOf(ReleaseUnavailableError);
+        expect(JSON.stringify([String(error), error, (error as Error).cause])).not.toContain(
+          "secret",
+        );
+        reader = nativeReader(release.catalog, join(release.root, "elsewhere"));
+        await unavailable(worked);
+      });
+    });
+
+    describe("requests", () => {
+      let release: Awaited<ReturnType<typeof publish>>;
+      beforeAll(async () => {
+        release = await publish();
+      }, TIMEOUT);
+
+      it(
+        "answers one request from one release while the pointer moves",
+        async () => {
+          const { root, catalog } = await publish();
+          const V2 = next(root, "synthetic-parity-v2");
+          let move: (() => Promise<void>) | undefined = () =>
+            admitNative(catalog, root, V2, DIGEST);
+          const client: NativeCatalogClient = {
+            async query(sql, params) {
+              const result = await catalog.query(sql, params);
+              const now = move;
+              move = undefined;
+              await now?.();
+              return result;
+            },
+          };
+          const reader = nativeReader(client, root);
+          const brief = recorded("brief: insured");
+          expect(await answerCase({ reader }, brief.request)).toEqual(brief.response);
+          // The next request sees the new release, and the old pin is stale.
+          const pin = recorded("compare: pinned").request;
+          expect(await status(reader, pin)).toBe(409);
+          const { body } = await answerCase({ reader }, worked);
+          expect(body).toMatchObject({ snapshot_id: "synthetic-parity-v2" });
+        },
+        TIMEOUT,
+      );
+
+      it(
+        "serves many requests at once",
+        async () => {
+          const reader = nativeReader(release.catalog, release.root);
+          const some = CORPUS.filter((_, i) => i % 5 === 0);
+          const answers = await Promise.all(some.map((c) => answerCase({ reader }, c.request)));
+          expect(answers).toEqual(some.map((c) => c.response));
+        },
+        TIMEOUT,
+      );
+
+      it(
+        "follows the pointer although it keeps the search index",
+        async () => {
+          const { root, catalog } = await publish();
+          const reader = nativeReader(catalog, root);
+          const first = (await answerCase({ reader }, search)).body as CatalogResult;
+          const V2 = deriveNative(root, DIGEST, (dir, manifest) => {
+            manifest.snapshot.snapshot_id = "synthetic-parity-v2";
+            editFile(
+              join(dir, "search.json"),
+              "Synthetic knee scan with",
+              "Synthetic knee scan WITH",
+            );
+          });
+          await admitNative(catalog, root, V2, DIGEST);
+          const second = (await answerCase({ reader }, search)).body as CatalogResult;
+          const texts = (r: CatalogResult) => r.procedures.map((p) => p.description).join();
+          expect(texts(first)).toContain("scan with");
+          expect(texts(second)).toContain("scan WITH");
+        },
+        TIMEOUT,
+      );
+
+      it(
+        "stops at every step once the client has gone",
+        async () => {
+          const wanted = [worked, search, { name: "codes", path: `${pinned}&code_type=CPT` }];
+          for (const request of skip || PG_CONTAINER ? wanted.slice(0, 1) : wanted) {
+            let completed = false;
+            for (let step = 1; !completed; step++) {
+              const controller = new AbortController();
+              const { signal } = controller;
+              const aborted = Object.getOwnPropertyDescriptor(AbortSignal.prototype, "aborted");
+              const isAborted = () => aborted?.get?.call(signal) as boolean;
+              let looks = 0;
+              Object.defineProperty(signal, "aborted", {
+                get() {
+                  if (++looks === step) controller.abort(new Error("private reason"));
+                  return isAborted();
+                },
+              });
+              let late = 0;
+              const reader = nativeReader(
+                {
+                  query(sql, params) {
+                    if (isAborted()) late++;
+                    return release.catalog.query(sql, params);
+                  },
+                },
+                release.root,
+              );
+              const { status, body } = await answerCase({ reader: () => reader(signal) }, request);
+              completed = !isAborted();
+              if (completed) {
+                expect(status).toBe(200);
+                expect(step).toBeGreaterThan(10);
+              } else {
+                expect({ status, body }).toEqual(UNAVAILABLE);
+                expect(late).toBe(0);
+              }
+            }
+          }
+        },
+        TIMEOUT,
+      );
+
+      it("gives up on a catalog that never answers, and tells the driver", async () => {
+        let given: AbortSignal | undefined;
+        const silent: NativeCatalogClient = {
+          query: (_, __, signal) => {
+            given = signal;
+            return new Promise(() => {});
+          },
+        };
+        const slow = nativeReader(silent, release.root, { queryTimeoutMs: 20 });
+        const { status, body } = await answerCase({ reader: slow }, worked);
+        expect({ status, body }).toEqual(UNAVAILABLE);
+        expect(given?.aborted).toBe(true);
+
+        const controller = new AbortController();
+        const left = nativeReader(silent, release.root)(controller.signal);
+        controller.abort();
+        await expect(left).rejects.toThrow("The request was cancelled");
+        expect(given?.aborted).toBe(true);
+      });
+    });
+
+    describe("publication", () => {
+      let release: Awaited<ReturnType<typeof publish>>;
+      let V2: string;
+      beforeEach(async () => {
+        release = await publish();
+        V2 = next(release.root, "synthetic-parity-v2");
+      }, TIMEOUT);
+      const active = async () => (await release.catalog.pointer())[0];
+      const snapshot = async () => {
+        const reader = nativeReader(release.catalog, release.root);
+        return ((await answerCase({ reader }, worked)).body as ComparisonResult).snapshot_id;
+      };
+
+      it(
+        "publishes, rolls back, and refuses a writer that missed a change",
+        async () => {
+          const { root, catalog } = release;
+          await admitNative(catalog, root, V2, DIGEST);
+          expect(await active()).toEqual({ digest: V2, previous_digest: DIGEST });
+          expect(await snapshot()).toBe("synthetic-parity-v2");
+          await admitNative(catalog, root, DIGEST, V2, "rollback-1");
+          expect(await active()).toEqual({ digest: DIGEST, previous_digest: V2 });
+          expect(await snapshot()).toBe(PARITY_SNAPSHOT_ID);
+          // The active digest is the first one again, but not the first publication.
+          await expect(admitNative(catalog, root, V2, DIGEST, "stale")).rejects.toThrow(
+            "the pointer moved",
+          );
+          await expect(admitNative(catalog, root, DIGEST, "rollback-1", "same")).rejects.toThrow(
+            "active already",
+          );
+          expect(await isNativePublished(catalog, V2, DIGEST)).toBe(true);
+          expect(await isNativePublished(catalog, V2, DIGEST, "stale")).toBe(false);
+          await expect(isNativePublished(catalog, V2, null, "rollback-1")).rejects.toThrow(
+            "used for another change",
+          );
+          expect(await active()).toEqual({ digest: DIGEST, previous_digest: V2 });
+        },
+        TIMEOUT,
+      );
+
+      it(
+        "finds out what happened when the acknowledgement is lost",
+        async () => {
+          const { root, catalog } = release;
+          const losing = (when: "before" | "after") => ({
+            async query(sql: string, params?: unknown[]) {
+              const publishes = sql.includes("INSERT INTO native_publications");
+              if (publishes && when === "before") throw new Error("connection lost");
+              const result = await catalog.query(sql, params);
+              if (publishes) throw new Error("connection lost");
+              return result;
+            },
+          });
+          await expect(admitNative(losing("before"), root, V2, DIGEST)).rejects.toThrow(
+            ReleaseUnavailableError,
+          );
+          expect(await isNativePublished(catalog, V2, DIGEST)).toBe(false);
+          await expect(admitNative(losing("after"), root, V2, DIGEST)).rejects.toThrow(
+            ReleaseUnavailableError,
+          );
+          // The same call again only confirms it, even without the files.
+          rmSync(join(root, V2), { recursive: true });
+          await admitNative(catalog, root, V2, DIGEST);
+          expect(await active()).toEqual({ digest: V2, previous_digest: DIGEST });
+        },
+        TIMEOUT,
+      );
+
+      it(
+        "keeps the active release when the next one is damaged in files or catalog",
+        async () => {
+          const { root, catalog } = release;
+          const path = join(root, V2, "prices.ndjson");
+          const intact = readFileSync(path);
+          writeFileSync(path, intact.toString().replace("100000", "100001"));
+          await expect(admitNative(catalog, root, V2, DIGEST)).rejects.toThrow();
+          writeFileSync(path, intact);
+
+          await loadNative(catalog, root, V2);
+          await catalog.editNodes(V2, '["CPT","00100"', '["CPT","00102"');
+          await expect(activateNative(catalog, V2, DIGEST)).rejects.toThrow("its rows are damaged");
+          await catalog.editNodes(V2, '["CPT","00102"', '["CPT","00100"');
+          await catalog.editManifest(V2, "fixture-1", "fixture-2");
+          await expect(activateNative(catalog, V2, DIGEST)).rejects.toThrow(
+            ReleaseUnavailableError,
+          );
+          await catalog.editManifest(V2, "fixture-2", "fixture-1");
+          await catalog.removeNode(V2, leafOf(join(root, V2)));
+          await expect(activateNative(catalog, V2, DIGEST)).rejects.toThrow("its rows are damaged");
+          expect(await active()).toMatchObject({ digest: DIGEST });
+          expect(await snapshot()).toBe(PARITY_SNAPSHOT_ID);
+          // Loading again does not repair a loaded release.
+          await expect(admitNative(catalog, root, V2, DIGEST)).rejects.toThrow("rows are damaged");
+        },
+        TIMEOUT,
+      );
+
+      it(
+        "refuses other bytes under a loaded snapshot ID, unusable IDs and unknown digests",
+        async () => {
+          const { root, catalog } = release;
+          const other = deriveNative(root, DIGEST, (dir) =>
+            editFile(
+              join(dir, "search.json"),
+              "Synthetic knee scan with",
+              "Synthetic knee scan WITH",
+            ),
+          );
+          await expect(admitNative(catalog, root, other, DIGEST)).rejects.toThrow(
+            ReleaseUnavailableError,
+          );
+          await expect(activateNative(catalog, V2, DIGEST)).rejects.toThrow("no such release");
+          await expect(activateNative(catalog, V2, DIGEST, "a\nb")).rejects.toThrow("Invalid");
+          await expect(loadNative(catalog, root, "../x")).rejects.toThrow("Invalid release digest");
+          expect(await active()).toMatchObject({ digest: DIGEST });
+        },
+        TIMEOUT,
+      );
+
+      it(
+        "recovers from a damaged release by rolling back",
+        async () => {
+          const { root, catalog } = release;
+          await admitNative(catalog, root, V2, DIGEST);
+          rmSync(join(root, V2, "sources.json"));
+          const reader = nativeReader(catalog, root);
+          expect(await status(reader, worked)).toBe(503);
+          await admitNative(catalog, root, DIGEST, V2, "rollback");
+          const { request, response } = recorded("compare: worked example");
+          expect(await answerCase({ reader }, request)).toEqual(response);
+        },
+        TIMEOUT,
+      );
+    });
+  });
+});
+
+it("refuses a request whose blocks exceed the memory budget before reading them", async () => {
+  const root = mkdtempSync(join(packed, "budget-"));
+  const huge = deriveNative(packed, DIGEST, (dir, manifest) => {
+    manifest.limits.block_bytes = MAX_BLOCK_BYTES;
+    writeFileSync(join(dir, "unused"), "");
+  });
+  renameSync(join(packed, huge), join(root, huge));
+  const entries = readEntries(join(root, huge));
+  const hash = "0".repeat(64);
+  for (const entry of entries) {
+    if (entry[1] !== "00100") continue;
+    entry[3] = Array.from({ length: 40 }, () => [0, MAX_BLOCK_BYTES, hash, 1]);
+  }
+  const { nodes, catalog } = buildTree(entries);
+  const { sha256Hex } = await import("../src/server/release-format.js");
+  const manifest = parseNativeManifest(
+    readFileSync(join(root, huge, "manifest.json"), "utf8"),
+    huge,
+  );
+  const text = JSON.stringify({ ...manifest, catalog });
+  const digest = sha256Hex(text);
+  renameSync(join(root, huge), join(root, digest));
+  const { snapshot_id } = manifest.snapshot;
+  const client: NativeCatalogClient = {
+    query: async (sql) => ({
+      rows: sql === FIND_CODES_SQL ? nodes : [{ digest, snapshot_id, manifest: text }],
+    }),
+  };
+  const query = { ...J0001, code_type: "CPT", billing_code: "00100" };
+  const { comparison } = await nativeReader(client, root)();
+  await expect(comparison(query)).rejects.toThrow("The request needs too much of the release");
+});

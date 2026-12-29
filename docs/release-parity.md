@@ -2,6 +2,8 @@
 
 A local experiment: can a Postgres catalog plus immutable files answer exactly what DuckDB answers today? DuckDB stays authoritative and is the only reader the server starts with. No setting selects another one; a reader can only be passed to `createApp` in code. Everything here is fictional, offline and AI-off.
 
+A later experiment answers the same requests without DuckDB, in a format of its own: [Native reader](native-reader.md).
+
 ## What is frozen
 
 `tests/parity/fixture-v1/` is frozen. Changing data, requests or format means a new fixture version, made by the foundation owner.

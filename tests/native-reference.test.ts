@@ -1,0 +1,402 @@
+/**
+ * The native reader against DuckDB itself: the formulas on random input, then whole answers on
+ * generated snapshots. Seeds are fixed, so a failure repeats.
+ */
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import type { DuckDBInstance } from "@duckdb/node-api";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { packNative } from "../src/cli/native-packer.js";
+import { admitNative } from "../src/cli/native-release.js";
+import { rows } from "../src/server/compare.js";
+import { createDb, withConnection } from "../src/server/db.js";
+import { loadManifest } from "../src/server/manifest.js";
+import { nativeReader, quantile } from "../src/server/native-reader.js";
+import { jaroWinkler, lower } from "../src/server/native-search.js";
+import { POLICY_LOOKUPS_FILENAME } from "../src/server/policy-lookups.js";
+import { duckDbReader, type ReleaseReader } from "../src/server/release-reader.js";
+import {
+  AMOUNT_BASES,
+  BILLING_CLASSES,
+  COMPARABILITY_POLICY_V1 as POLICY,
+  SETTINGS,
+} from "../src/shared/policy.js";
+import type { CompareQuery } from "../src/shared/schemas.js";
+import { buildWorkedFixture } from "./fixtures/worked-comparison/build-fixture.js";
+import { memoryCatalog } from "./native-catalog.js";
+import {
+  answerCase,
+  comparePath,
+  PARITY_LOOKUP_FAILURES,
+  PARITY_TABLES,
+  type ParityCase,
+} from "./parity/fixture.js";
+
+const TIMEOUT = 120_000;
+/** Small blocks, but one drug's generated billing choices must fit. */
+const LIMITS = { block_rows: 8, block_bytes: 64_000 };
+const SEEDS = [1, 2, 3];
+const REQUESTS = { comparisons: 250, searches: 200, provenance: 120, briefs: 30 };
+
+/** Mulberry32. */
+function random(seed: number) {
+  let state = seed;
+  const next = () => {
+    state = (state + 0x6d2b79f5) | 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  const below = (n: number) => Math.floor(next() * n);
+  return {
+    next,
+    below,
+    pick: <T>(from: readonly T[]) => from[below(from.length)] as T,
+    text: (alphabet: readonly string[], max: number) =>
+      Array.from({ length: below(max + 1) }, () => alphabet[below(alphabet.length)]).join(""),
+  };
+}
+type Random = ReturnType<typeof random>;
+
+describe("formulas", () => {
+  let db: DuckDBInstance;
+  beforeAll(async () => {
+    db = await createDb();
+  });
+  afterAll(() => db?.closeSync());
+  const ask = <T>(sql: string, params: Record<string, string>) =>
+    withConnection(db, (conn) => rows<T>(conn, sql, params));
+  const differences = <T>(input: T[], found: unknown[], own: (value: T) => unknown) => {
+    expect(found).toHaveLength(input.length);
+    return input.filter((value, i) => !Object.is(own(value), found[i]));
+  };
+
+  it("scores text similarity to the last bit", async () => {
+    const r = random(11);
+    const alphabet = [..."aabbccde019 ", "é", "\u{1f3e5}", "\u0301", "中"];
+    const pairs = Array.from({ length: 40_000 }, () => {
+      const a = r.text(alphabet, 14);
+      // Half are near copies, which is where the prefix bonus applies.
+      const near = [...a].filter(() => r.next() > 0.15).join("") + r.text(alphabet, 3);
+      return [a, r.next() < 0.5 ? near : r.text(alphabet, 14)] as const;
+    });
+    const [found] = await ask<{ s: number[] }>(
+      `SELECT list_transform(from_json($p, '[["VARCHAR"]]'),
+        lambda p: jaro_winkler_similarity(p[1], p[2])) AS s`,
+      { p: JSON.stringify(pairs) },
+    );
+    expect(differences(pairs, found?.s ?? [], ([a, b]) => jaroWinkler(a, b))).toEqual([]);
+  });
+
+  it("interpolates quantiles to the last bit", async () => {
+    const r = random(12);
+    const cohorts = Array.from({ length: 15_000 }, () =>
+      Array.from({ length: 1 + r.below(9) }, () => r.below(10 ** (2 + r.below(12))) / 1000).sort(
+        (a, b) => a - b,
+      ),
+    );
+    for (const q of [0.25, 0.5, 0.75]) {
+      const found = await ask<{ v: number }>(
+        `SELECT quantile_cont(x, ${q}) AS v FROM (
+          SELECT i, unnest(l) AS x FROM (
+            SELECT unnest(l) AS l, generate_subscripts(l, 1) AS i
+            FROM (SELECT from_json($p, '[["DOUBLE"]]') AS l)))
+        GROUP BY i ORDER BY i`,
+        { p: JSON.stringify(cohorts) },
+      );
+      const values = found.map((f) => f.v);
+      expect(differences(cohorts, values, (cohort) => quantile(cohort, q))).toEqual([]);
+    }
+  });
+
+  it("lowercases every character alike, but for letters newer than DuckDB's Unicode tables", async () => {
+    const points = Array.from({ length: 0x110000 }, (_, n) => n).filter(
+      (n) => n > 0 && (n < 0xd800 || n > 0xdfff),
+    );
+    // As numbers, because the driver drops a leading byte order mark from text.
+    const [found] = await ask<{ l: (number | null)[] }>(
+      `SELECT list_transform(range(1, 1114112), lambda n: CASE WHEN n < 55296 OR n > 57343
+        THEN unicode(lower(chr(n::INTEGER))) END) AS l`,
+      {},
+    );
+    const theirs = (found?.l ?? []).filter((n) => n !== null);
+    const newer = differences(points, theirs, (n) =>
+      lower(String.fromCodePoint(n)).codePointAt(0),
+    ).map((n) => n.toString(16));
+    // A newer Node may know more. Each is a letter that DuckDB leaves in upper case.
+    const known = ["1c89", "a7cb", "a7cc", "a7da", "a7dc"];
+    for (let n = 0x10d50; n <= 0x10d65; n++) known.push(n.toString(16));
+    expect(newer).toEqual(known);
+  });
+});
+
+const PAYERS = ["synthetic_payer_a", "synthetic_payer_b", "Payer É", "unmapped:plan"];
+const BUSINESS = ["commercial", "medicare", "self_pay"];
+const METHODS = ["fee_schedule", 'percent, of "total"'];
+const MODIFIERS = ["26", "JZ", "26|TC"];
+const UNITS = ["1", "10", "0.5"];
+const TYPES = ["ML", "UN"];
+const CODES = [
+  ...["CPT:00100", "CPT:00101", "CPT:0010", "HCPCS:J0001", "HCPCS:J0002", "NDC:00002-0800-01"],
+  ...["MS-DRG:001", "RC:001", "LOCAL:é_%\\1", "LOCAL:\u{1f3e5}", "LOCAL:\uff21", "local:a b"],
+];
+const WORDS = [
+  ...["knee", "Knee", "scan", "scam", "contrast", "without", "with", "anesthesia", "infusion"],
+  ...["100%", "a_b", "c\\d", "CAFÉ", "café", "İstanbul", "ΣΑΣ", "\u{1f3e5}", "中文", "x2", "2x"],
+];
+const nullable = <T>(r: Random, from: readonly T[]) => (r.next() < 0.3 ? null : r.pick(from));
+/** Usually the first value, so that cohorts are large enough to rank. */
+const often = <T>(r: Random, from: readonly T[]) =>
+  r.next() < 0.7 ? (from[0] as T) : r.pick(from);
+
+/** Few distinct values, so that cohorts, ties and near misses are common. */
+function generate(seed: number) {
+  const r = random(seed);
+  const files = Array.from({ length: 6 + r.below(4) }, (_, n) => `F${n}`);
+  const ccns = ["990001", "990002", "990003", "990004", "990005", "993301", "no hospital row"];
+  const items: (string | boolean | null)[][] = [];
+  const itemCodes: (string | null)[][] = [];
+  const rates: (string | boolean | null)[][] = [];
+  const add = (id: string, codes: string[], priced: number) => {
+    const describe = () => Array.from({ length: r.below(5) }, () => r.pick(WORDS)).join(" ");
+    items.push([
+      ...[id, r.pick(files), nullable(r, [describe()]), often(r, SETTINGS)],
+      ...[r.next() < 0.1 ? true : r.pick([false, null])],
+      ...[r.next() < 0.8 ? codes.join("|") : nullable(r, ["other"])],
+      ...(r.next() < 0.6 ? [null, null] : [nullable(r, UNITS), nullable(r, TYPES)]),
+    ]);
+    for (const code of codes) {
+      const [type = "", ...rest] = code.split(":");
+      const rights = r.pick(["public_domain", "public_hospital_mrf_code_only"]);
+      itemCodes.push([id, type, rest.join(":"), type, nullable(r, ["2025", "2026"]), rights]);
+    }
+    for (let n = 0; n < priced; n++) {
+      const cents = r.pick([10_000, 10_001, 10_003, 9_999, r.below(500), r.below(10 ** 12)]);
+      const odd = r.next();
+      rates.push([
+        ...[`${id}-${n}`, id, often(r, BILLING_CLASSES), often(r, AMOUNT_BASES)],
+        ...[often(r, [null, ...METHODS]), r.next() < 0.85 ? null : r.pick(MODIFIERS)],
+        ...[odd < 0.04 ? null : often(r, PAYERS), odd > 0.96 ? null : often(r, BUSINESS)],
+        ...[
+          r.next() < 0.04
+            ? null
+            : r.next() < 0.03
+              ? "999999999.00"
+              : `-${cents}`.slice(odd < 0.99 ? 1 : 0),
+          null,
+        ],
+        ...[
+          r.pick([null, null, null, null, false, true]),
+          r.next() < 0.04 ? true : r.pick([false, null]),
+        ],
+      ]);
+      const last = rates.at(-1) as (string | null)[];
+      const amount = last[8];
+      if (amount && !amount.includes(".")) last[8] = (Number(amount) / 100).toFixed(2);
+    }
+  };
+  for (let n = 0; n < 140; n++) {
+    const codes = new Set([often(r, CODES), ...(r.next() < 0.25 ? [r.pick(CODES)] : [])]);
+    add(`I${n}`, [...codes], r.below(14));
+  }
+  // Enough procedures for the reference to switch to its index of words, on one seed.
+  if (seed === 1) for (let n = 0; n < 1_300; n++) add(`P${n}`, [`CPT:${20_000 + n}`], 1);
+  const mappings = files.flatMap((file) =>
+    ccns
+      .filter(() => r.next() < 0.3)
+      .flatMap((ccn) =>
+        Array.from({ length: 1 + r.below(2) }, (_, n) => [
+          ...[file, ccn, r.pick([`Campus ${n}`, "Ärzte"]), "synthetic"],
+        ]),
+      ),
+  );
+  const [source = []] = PARITY_TABLES.mrf_sources.rows;
+  const tables = {
+    ...PARITY_TABLES,
+    items: { columns: PARITY_TABLES.items.columns, rows: items },
+    item_codes: { columns: PARITY_TABLES.item_codes.columns, rows: itemCodes },
+    rates: { columns: PARITY_TABLES.rates.columns, rows: rates },
+    mrf_to_ccn: { columns: PARITY_TABLES.mrf_to_ccn.columns, rows: mappings },
+    mrf_sources: {
+      columns: PARITY_TABLES.mrf_sources.columns,
+      rows: files.map((id) =>
+        source.with(0, id).with(6, nullable(r, ["2026-11-01", "2026-10-15"])),
+      ),
+    },
+  };
+  return { r, files, ccns, items, itemCodes, rates, tables };
+}
+
+type Generated = ReturnType<typeof generate>;
+
+function comparison({ r, items, itemCodes, rates }: Generated): CompareQuery {
+  // Around a real rate, so that most requests find something.
+  const rate = r.pick(rates.filter(([id]) => String(id).startsWith("I")));
+  const item = items.find(([id]) => id === rate[1]) ?? [];
+  const code = r.pick(itemCodes.filter(([id]) => id === rate[1]));
+  const change = <T>(value: unknown, others: readonly T[]) =>
+    (r.next() < 0.04 ? r.pick(others) : value) as T;
+  const relaxed_dimensions = POLICY.relaxable_fields.filter(() => r.next() < 0.45);
+  const strict = r.next() < 0.25 || relaxed_dimensions.length === 0;
+  return {
+    code_type: change(code[1], ["CPT", "NDC", "\ud800"]),
+    billing_code: change(code[2], ["00100", "zzz", "nul\0"]),
+    setting: change(item[3], SETTINGS),
+    billing_class: change(rate[2], BILLING_CLASSES),
+    amount_basis: change(rate[3], AMOUNT_BASES),
+    methodology: change(rate[4], [null, "fee_schedule"]),
+    modifiers: change(rate[5], [null, "26"]),
+    drug_unit: change(item[6], [null, "10"]),
+    drug_type: change(item[7], [null, "ML"]),
+    payer_canonical: change(rate[6] ?? "none", [...PAYERS, "none"]),
+    line_of_business: change(rate[7] ?? "none", [...BUSINESS, "none"]),
+    measure_id: r.pick(["PSI_90", "STARS", "NONE"]),
+    reporting_period: "2023-07-01/2025-06-30",
+    tier: strict ? "strict" : "relaxed",
+    relaxed_dimensions: strict ? [] : relaxed_dimensions,
+  };
+}
+
+function search({ r }: Generated): string {
+  const typo = (word: string) => {
+    const letters = [...word];
+    letters.splice(r.below(letters.length), 1, r.pick(["", "e", "s", "É"]));
+    return letters.join("");
+  };
+  const code = r.pick(CODES).split(":")[1] ?? "";
+  const q = r.pick([
+    () => r.pick(WORDS),
+    () => typo(r.pick(WORDS)),
+    () => [r.pick(WORDS), typo(r.pick(WORDS)), r.pick(WORDS)].join(" "),
+    () => code,
+    () => code.slice(0, 2),
+    () => typo(code),
+    () => r.pick(["%", "_", "\\", " ", "é", "É", "0", "20", "k\0", "synthetic visit", "İ", "ς"]),
+    () => undefined,
+  ])();
+  const params = new URLSearchParams({ limit: String(r.pick([1, 5, 25, 100])) });
+  if (q) params.set("q", q);
+  if (r.next() < 0.2) params.set("code_type", r.pick(["CPT", "HCPCS", "LOCAL", "none"]));
+  if (r.next() < 0.15) params.set("cms70_only", "true");
+  return `/api/catalog?${params}`;
+}
+
+function provenance({ r, files, ccns, itemCodes }: Generated, snapshot_id: string): string {
+  const [, type = "", code = ""] = r.pick(itemCodes);
+  const params = new URLSearchParams({ snapshot_id });
+  if (r.next() < 0.4) params.set("mrf_id", r.pick([...files, "none"]));
+  if (r.next() < 0.4) params.set("ccn", r.pick(ccns));
+  if (r.next() < 0.5) params.set("code_type", r.next() < 0.9 ? String(type) : "none");
+  if (r.next() < 0.5) params.set("billing_code", r.next() < 0.9 ? String(code) : "none");
+  return `/api/provenance?${params}`;
+}
+
+describe.each(SEEDS)("generated snapshot %i", (seed) => {
+  let scratch: string;
+  let db: DuckDBInstance;
+  let data: Generated;
+  let reference: ReleaseReader;
+  let native: ReleaseReader;
+  const snapshotId = `synthetic-generated-${seed}`;
+
+  beforeAll(async () => {
+    scratch = mkdtempSync(join(tmpdir(), "faircare-native-reference-"));
+    db = await createDb();
+    data = generate(seed);
+    const dir = join(scratch, "snapshot");
+    await buildWorkedFixture(dir, { snapshotId, tableOverrides: data.tables });
+    const snapshot = loadManifest(dir);
+    writeFileSync(
+      join(dirname(snapshot.files.rates), POLICY_LOOKUPS_FILENAME),
+      JSON.stringify(PARITY_LOOKUP_FAILURES),
+    );
+    const root = join(scratch, "releases");
+    const digest = await packNative(snapshot, root, LIMITS);
+    const catalog = memoryCatalog();
+    await admitNative(catalog, root, digest, null);
+    reference = duckDbReader(db, snapshot);
+    native = nativeReader(catalog, root);
+  }, TIMEOUT);
+  afterAll(() => {
+    db?.closeSync();
+    rmSync(scratch, { recursive: true, force: true });
+  });
+
+  /** Both readers' answers must be the same bytes. Returns how many `counts` accepts. */
+  async function same(requests: ParityCase[], counts: (body: never) => boolean) {
+    let counted = 0;
+    for (let at = 0; at < requests.length; at += 8) {
+      const answers = requests.slice(at, at + 8).map(async (request) => {
+        const [expected, actual] = await Promise.all(
+          [reference, native].map((reader) => answerCase({ reader }, request)),
+        );
+        expect(JSON.stringify(actual), request.path + (request.body ?? "")).toBe(
+          JSON.stringify(expected),
+        );
+        if (expected?.status === 200 && counts(expected.body as never)) counted++;
+      });
+      await Promise.all(answers);
+    }
+    return counted;
+  }
+  const times = (n: number, path: () => string) =>
+    Array.from({ length: n }, () => ({ name: "generated", path: path() }));
+
+  it(
+    "compares alike",
+    async () => {
+      const requests = times(REQUESTS.comparisons, () => comparePath(comparison(data)));
+      const ranked = await same(
+        requests,
+        (body: { price_cohort_n: number }) => body.price_cohort_n > 1,
+      );
+      expect(ranked).toBeGreaterThan(REQUESTS.comparisons / 5);
+    },
+    TIMEOUT,
+  );
+
+  it(
+    "searches alike",
+    async () => {
+      const requests = times(REQUESTS.searches, () => search(data));
+      const hits = await same(
+        requests,
+        (body: { procedures: unknown[] }) => body.procedures.length > 0,
+      );
+      expect(hits).toBeGreaterThan(REQUESTS.searches / 3);
+    },
+    TIMEOUT,
+  );
+
+  it(
+    "reports provenance alike",
+    async () => {
+      const requests = times(REQUESTS.provenance, () => provenance(data, snapshotId));
+      const found = await same(
+        requests,
+        (body: { code_provenance: unknown[] }) => body.code_provenance.length > 0,
+      );
+      expect(found).toBeGreaterThan(REQUESTS.provenance / 4);
+    },
+    TIMEOUT,
+  );
+
+  it(
+    "briefs alike",
+    async () => {
+      const requests = Array.from({ length: REQUESTS.briefs }, () => ({
+        name: "generated",
+        path: "/api/brief",
+        body: JSON.stringify({
+          snapshot_id: snapshotId,
+          comparison_params: comparison(data),
+          insurance_mode: "insured",
+        }),
+      }));
+      const answered = await same(requests, () => true);
+      expect(answered).toBeGreaterThan(REQUESTS.briefs / 2);
+    },
+    TIMEOUT,
+  );
+});

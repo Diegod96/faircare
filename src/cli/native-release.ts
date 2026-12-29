@@ -1,0 +1,331 @@
+/**
+ * Verifies, loads and publishes native releases. Needs no DuckDB, so a rollback needs none either.
+ * Publication works as in docs/release-parity.md#publication, on tables of its own.
+ */
+import { lstatSync, readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import {
+  BLOCK_FILES,
+  type Block,
+  type BlockFile,
+  buildTree,
+  type CodeEntry,
+  CodeEntrySchema,
+  compareCodes,
+  NATIVE_COLUMNS,
+  NATIVE_FILES,
+  type NativeFile,
+  type NativeManifest,
+  NODES_DIGEST_SQL,
+  nativeManifestText,
+  parseNativeManifest,
+  readBlocks,
+  readJson,
+} from "../server/native-format.js";
+import {
+  ask,
+  type CatalogClient,
+  checkIds,
+  type Location,
+  parseLines,
+  readFrom,
+  readVerified,
+  verified,
+} from "../server/release-files.js";
+import { MAX_MANIFEST_BYTES, ReleaseUnavailableError } from "../server/release-format.js";
+
+const fail = (problem: string): never => {
+  throw new Error(`Native release: ${problem}`);
+};
+
+async function readManifest(location: Location) {
+  if (!/^[0-9a-f]{64}$/.test(location.digest)) throw new Error("Invalid release digest");
+  const data = await readFrom(
+    location,
+    "manifest.json",
+    (size) => size <= MAX_MANIFEST_BYTES,
+    (read, size) => read(0, size),
+  );
+  // Before decoding, which can repair invalid bytes.
+  return parseNativeManifest(verified(data, location.digest).toString("utf8"), location.digest);
+}
+
+/** The catalog the release's code entries build, if it is the one its manifest names. */
+async function readTree(location: Location, manifest: NativeManifest) {
+  const data = await readVerified(location, "codes.ndjson", manifest.files["codes.ndjson"]);
+  const entries = parseLines(data).map((line) => {
+    const parsed = CodeEntrySchema.safeParse(line);
+    return parsed.success ? parsed.data : fail("a code entry has the wrong shape");
+  });
+  for (const [i, entry] of entries.entries()) {
+    const last = entries[i - 1];
+    if (last && compareCodes(last, entry) >= 0) fail("codes are unsorted or repeated");
+  }
+  const { nodes, catalog } = buildTree(entries);
+  if (JSON.stringify(catalog) !== JSON.stringify(manifest.catalog)) {
+    fail("the code entries do not match the manifest");
+  }
+  return { entries, nodes };
+}
+
+/** Checks that the blocks, each named once or more, cover their file without gaps or overlaps. */
+function checkCoverage(kind: BlockFile, named: Iterable<readonly unknown[]>, bytes: number) {
+  const byOffset = new Map<number, string>();
+  for (const block of named) {
+    const [offset, ...rest] = block.slice(0, 4) as Block;
+    const text = JSON.stringify(rest);
+    if ((byOffset.get(offset) ?? text) !== text) fail(`${kind} blocks disagree`);
+    byOffset.set(offset, text);
+  }
+  let end = 0;
+  for (const [offset, text] of [...byOffset].sort(([a], [b]) => a - b)) {
+    if (offset !== end) fail(`${kind} blocks leave a gap or overlap`);
+    end += JSON.parse(text)[0];
+  }
+  if (end !== bytes) fail(`${kind} has bytes outside its blocks`);
+}
+
+const add = (totals: Map<string, number>, key: unknown[], n: unknown) => {
+  if (!Number.isSafeInteger(n) || (n as number) < 1) fail("a rate count is impossible");
+  const text = JSON.stringify(key);
+  totals.set(text, (totals.get(text) ?? 0) + (n as number));
+};
+
+/**
+ * Rechecks every hash, block, count and reference on disk, and that the prices of each code are
+ * exactly the eligible rates counted for it. Throws on the first fault. Descriptions, billing
+ * choices, quality and sources are covered by their hashes only: the packer copies them from the
+ * reference.
+ */
+export async function verifyNative(root: string, digest: string): Promise<NativeManifest> {
+  const location = { root, digest };
+  const manifest = await readManifest(location);
+  const dir = join(root, digest);
+  if (readFileSync(join(dir, "manifest.json"), "utf8") !== nativeManifestText(manifest)) {
+    fail("the manifest is not in its exact form");
+  }
+  const expected = ["manifest.json", ...NATIVE_FILES].sort().join();
+  if (readdirSync(dir).sort().join() !== expected) fail("unexpected or missing files");
+  for (const name of NATIVE_FILES) {
+    if (!lstatSync(join(dir, name)).isFile()) fail(`${name} is not a regular file`);
+  }
+
+  const files = { location, manifest };
+  const { entries } = await readTree(location, manifest);
+  const codeTypes = await readJson(files, "code-types.json");
+  const search = await readJson(files, "search.json");
+  for (const name of [
+    "pickers.json",
+    "first-codes.json",
+    "sources.json",
+    "quality.json",
+  ] as const) {
+    await readJson(files, name);
+  }
+  const named: Record<BlockFile, readonly unknown[][]> = {
+    prices: entries.flatMap((e) => e[5]),
+    eligibility: entries.flatMap((e) => e[3]),
+    rights: codeTypes.flatMap(([, blocks]) => blocks),
+    lists: search.blocks,
+  };
+  for (const kind of BLOCK_FILES) {
+    checkCoverage(kind, named[kind], manifest.files[`${kind}.ndjson` as NativeFile].bytes);
+  }
+
+  // Rights name every code, and each code names exactly the blocks that hold its rights.
+  const rights = new Map<string, Block[]>();
+  for (const [type, blocks] of codeTypes) {
+    await readBlocks(files, "rights", blocks, (rows, i) => {
+      const block = blocks[i] as Block;
+      for (const row of rows) {
+        if (row[0] !== type) fail("rights are filed under another code type");
+        const key = JSON.stringify([row[0], row[1]]);
+        const found = rights.get(key) ?? [];
+        rights.set(key, found);
+        if (found.at(-1) !== block) found.push(block);
+      }
+    });
+  }
+  if (rights.size !== entries.length) fail("codes and rights differ");
+
+  const payer = NATIVE_COLUMNS.eligibility.indexOf("payer_canonical");
+  // Eligibility rows are [hard reason, the ten policy fields, count], in the policy's field order.
+  const priceFields = NATIVE_COLUMNS.eligibility
+    .slice(1, -1)
+    .map((name) => (NATIVE_COLUMNS.prices as readonly string[]).indexOf(name));
+  let memberships = 0;
+  for (const [type, code, rateCount, eligibility, codeRights, prices] of entries) {
+    if (JSON.stringify(rights.get(JSON.stringify([type, code]))) !== JSON.stringify(codeRights)) {
+      fail("a code names the wrong rights");
+    }
+    let rates = 0;
+    const eligible = new Map<string, number>();
+    await readBlocks(files, "eligibility", eligibility, (rows) => {
+      for (const row of rows) {
+        const n = row.at(-1);
+        rates += Number(n);
+        const reachable = row[payer] !== null && row[payer + 1] !== null;
+        if (row[0] === null && reachable) add(eligible, row.slice(1, -1), n);
+      }
+    });
+    if (rates !== rateCount) fail("a code's eligibility does not add up to its rates");
+    memberships += rates;
+    const priced = new Map<string, number>();
+    await readBlocks(files, "prices", prices, (rows, i) => {
+      const [, , , , ...[firstPayer, firstBusiness, lastPayer, lastBusiness]] = prices[
+        i
+      ] as CodeEntry[5][number];
+      for (const row of rows) {
+        const at = [String(row[0]), String(row[1])] as const;
+        if (
+          compareCodes([firstPayer, firstBusiness], at) > 0 ||
+          compareCodes(at, [lastPayer, lastBusiness]) > 0
+        ) {
+          fail("a price is outside its block's payers");
+        }
+        if (typeof row.at(-3) !== "string" || !Number.isSafeInteger(row.at(-2))) {
+          fail("a price has no file or whole cents");
+        }
+        const fields = priceFields.map((column) => row[column]);
+        add(priced, fields, row.at(-1));
+      }
+    });
+    if (
+      priced.size !== eligible.size ||
+      [...priced].some(([fields, n]) => eligible.get(fields) !== n)
+    ) {
+      fail("a code's prices are not its eligible rates");
+    }
+  }
+  const { counts } = manifest;
+  if (counts.codes !== entries.length || counts.memberships !== memberships) {
+    fail("the codes do not add up to the manifest's counts");
+  }
+
+  // Every searchable code is in the catalog, and its block holds its billing choices.
+  const known = new Set(entries.map(([type, code]) => JSON.stringify([type, code])));
+  const wanted = new Map(search.rows.map((row) => [JSON.stringify([row[0], row[1]]), row[4]]));
+  if (wanted.size !== search.rows.length) fail("a searchable code is repeated");
+  await readBlocks(files, "lists", search.blocks, (rows, i) => {
+    for (const row of rows) {
+      const key = JSON.stringify([row[0], row[1]]);
+      if (wanted.get(key) === i) wanted.delete(key);
+    }
+  });
+  if (wanted.size > 0) fail("a searchable code has no billing choices");
+  if (search.rows.some((row) => !known.has(JSON.stringify([row[0], row[1]])))) {
+    fail("a searchable code is not in the catalog");
+  }
+  return manifest;
+}
+
+/**
+ * Loads the manifest and catalog in one statement. A digest that is already loaded stays as it is,
+ * so a lost acknowledgement can be retried. Other bytes under a loaded snapshot ID are refused.
+ */
+export async function loadNative(client: CatalogClient, root: string, digest: string) {
+  const location = { root, digest };
+  const manifest = await readManifest(location);
+  const { nodes } = await readTree(location, manifest);
+  await ask(
+    client,
+    `WITH new_release AS (
+  INSERT INTO native_releases (digest, snapshot_id, manifest) VALUES ($1::text, $2::text, $3::text)
+  ON CONFLICT (digest) DO NOTHING RETURNING digest
+)
+INSERT INTO native_nodes (digest, level, code_type, billing_code, body)
+SELECT r.digest, n.* FROM new_release r, json_to_recordset($4::json) AS n(level integer,
+  code_type text, billing_code text, body text)`,
+    [
+      ...[digest, manifest.snapshot.snapshot_id, nativeManifestText(manifest)],
+      JSON.stringify(nodes),
+    ],
+  );
+}
+
+/** Whether exactly this change was committed. False can also mean not yet. */
+export async function isNativePublished(
+  client: CatalogClient,
+  digest: string,
+  expected: string | null,
+  publication = digest,
+) {
+  checkIds(publication, expected);
+  const [receipt] = await ask(
+    client,
+    "SELECT digest, replaced FROM native_publications WHERE publication_id = $1",
+    [publication],
+  );
+  if (receipt && (receipt.digest !== digest || receipt.replaced !== expected)) {
+    throw new Error("The publication ID was used for another change");
+  }
+  return receipt !== undefined;
+}
+
+/**
+ * True while the stored rows of release $1 are exactly those its manifest names. Postgres hashes
+ * them itself, in the statement that moves the pointer. FOR SHARE waits for an open transaction
+ * that is changing one and sees its result.
+ */
+const INTACT_SQL = `(SELECT r.snapshot_id = $2
+    AND encode(sha256(convert_to(r.manifest, 'UTF8')), 'hex') = r.digest
+    AND (SELECT ${NODES_DIGEST_SQL}
+      FROM (SELECT * FROM native_nodes WHERE digest = $1 FOR SHARE) n) = $3
+  FROM (SELECT * FROM native_releases WHERE digest = $1 FOR SHARE) r)`;
+
+/**
+ * Publishes a loaded release, or rolls back to one: checks the stored rows, moves the pointer and
+ * records the publication in one statement, if the pointer still names the publication `expected`.
+ * Never reads the release's files, so `verifyNative` must come first, every time. After a
+ * `ReleaseUnavailableError` the change may or may not be committed. Any other error means it is not.
+ */
+export async function activateNative(
+  client: CatalogClient,
+  digest: string,
+  expected: string | null,
+  publication = digest,
+) {
+  checkIds(publication, expected);
+  const [stored] = await ask(client, "SELECT manifest FROM native_releases WHERE digest = $1", [
+    digest,
+  ]);
+  if (!stored) throw new ReleaseUnavailableError("The catalog has no such release");
+  const { snapshot, catalog } = parseNativeManifest(String(stored.manifest), digest);
+  const move =
+    expected === null
+      ? `INSERT INTO native_active_release (digest, publication_id)
+  SELECT $1::text, $4::text WHERE ${INTACT_SQL}
+  ON CONFLICT DO NOTHING`
+      : `UPDATE native_active_release
+  SET digest = $1, previous_digest = digest, publication_id = $4
+  WHERE publication_id = $5 AND digest <> $1 AND ${INTACT_SQL}`;
+  await ask(
+    client,
+    `WITH moved AS (
+  ${move} RETURNING digest, publication_id
+)
+INSERT INTO native_publications (publication_id, digest, replaced)
+SELECT publication_id, digest, ${expected === null ? "NULL" : "$5"} FROM moved`,
+    [
+      ...[digest, snapshot.snapshot_id, catalog.nodes_sha256, publication],
+      ...(expected === null ? [] : [expected]),
+    ],
+  );
+  if (!(await isNativePublished(client, digest, expected, publication))) {
+    throw new Error("The release is active already, its rows are damaged, or the pointer moved");
+  }
+}
+
+/** The only order in which a release may become readable, first or again as a rollback. */
+export async function admitNative(
+  client: CatalogClient,
+  root: string,
+  digest: string,
+  expected: string | null,
+  publication = digest,
+) {
+  if (await isNativePublished(client, digest, expected, publication)) return;
+  await verifyNative(root, digest);
+  await loadNative(client, root, digest);
+  await activateNative(client, digest, expected, publication);
+}
