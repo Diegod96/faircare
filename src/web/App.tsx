@@ -459,7 +459,7 @@ function LoadingLayout({ controls = false }: { controls?: boolean }) {
   return (
     <div aria-hidden="true" className="space-y-5 print:hidden">
       {controls ? (
-        <div className="card grid min-h-[53.5rem] content-start gap-6 md:min-h-[25.5rem] md:grid-cols-2 lg:min-h-[23.1875rem]">
+        <div className="card grid min-h-[56.375rem] content-start gap-6 md:min-h-[27.0625rem] md:grid-cols-2 lg:min-h-[23.1875rem]">
           {["procedure", "coverage"].map((part) => (
             <div key={part} className="space-y-4">
               <div className="placeholder-block h-6 w-1/2" />
