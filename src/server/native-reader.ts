@@ -497,7 +497,10 @@ function createCohort(query: CompareQuery) {
   const relaxed = relaxedDimensions(query).map((dim) => ({ dim, at: column("prices", dim) }));
   type Badge = ComparisonRows["badges"][number];
   /** Per file: how many rates have each amount, and the values its relaxed fields took. */
-  const files = new Map<string, { counts: Map<number, number>; values: Set<string | null>[] }>();
+  const files = new Map<
+    string,
+    { counts: Map<number, number>; values: Set<string | null>[]; last: (string | null)[] }
+  >();
 
   return {
     add(rows: unknown[][]) {
@@ -506,13 +509,18 @@ function createCohort(query: CompareQuery) {
         const mrf_id = String(row[FILE]);
         let file = files.get(mrf_id);
         if (!file) {
-          file = { counts: new Map(), values: relaxed.map(() => new Set()) };
+          file = { counts: new Map(), values: relaxed.map(() => new Set()), last: [] };
           files.set(mrf_id, file);
         }
         const cents = Number(row[CENTS]);
         file.counts.set(cents, (file.counts.get(cents) ?? 0) + Number(row[PRICE_COUNT]));
-        for (const [i, { at }] of relaxed.entries()) {
-          file.values[i]?.add(row[at] as string | null);
+        // Rows are sorted, so most repeat the value before them, and comparing is cheaper than
+        // adding.
+        for (let i = 0; i < relaxed.length; i++) {
+          const value = row[(relaxed[i] as { at: number }).at] as string | null;
+          if (value === file.last[i]) continue;
+          file.last[i] = value;
+          file.values[i]?.add(value);
         }
       }
     },

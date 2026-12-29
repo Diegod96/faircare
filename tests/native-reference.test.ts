@@ -465,6 +465,8 @@ describe("a cohort with repeated prices", () => {
         const path = comparePath({
           ...CPT_00200,
           billing_code: "55555",
+          // No rate has a unit, so each file's first value of that field, and only one, is null.
+          drug_unit: "10",
           tier: "relaxed",
           relaxed_dimensions: [...POLICY.relaxable_fields],
         });
@@ -477,6 +479,7 @@ describe("a cohort with repeated prices", () => {
         expect([counts.get("M1"), counts.get("M2")]).toEqual([6, 7]);
         const badges = hospitals.find((h) => h.mrf_id === "M1")?.relaxed_badges ?? [];
         expect(badges.some((badge) => badge.includes("methodology"))).toBe(true);
+        expect(badges).toContain("drug_unit: null (requested 10)");
       } finally {
         db.closeSync();
         rmSync(dir, { recursive: true, force: true });
