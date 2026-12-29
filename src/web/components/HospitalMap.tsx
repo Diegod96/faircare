@@ -188,7 +188,7 @@ export function HospitalMap({
           role="alert"
           className="space-y-2 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-100"
         >
-          <p>The map couldn't load. Use the hospital list below.</p>
+          <p>The map couldn't load. Use the hospital list above.</p>
           <button
             type="button"
             className="btn-secondary"
@@ -277,7 +277,7 @@ export function HospitalMap({
       {unlocated > 0 && (
         <p className="text-xs text-slate-500 dark:text-slate-400">
           {unlocated} hospital{unlocated === 1 ? "" : "s"} without map coordinates{" "}
-          {unlocated === 1 ? "is" : "are"} still listed below.
+          {unlocated === 1 ? "is" : "are"} in the hospital list above.
         </p>
       )}
       {all.length > 6 && (

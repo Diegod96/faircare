@@ -360,7 +360,7 @@ test("tabs through keyboard selection and source disclosure with the map offline
   };
 
   await expect(map.getByRole("alert")).toContainText(
-    "The map couldn't load. Use the hospital list below.",
+    "The map couldn't load. Use the hospital list above.",
   );
   await tabTo(map.getByRole("button", { name: "Retry map" }));
   await page.keyboard.press("Enter");
@@ -531,8 +531,6 @@ test("jumps between filters and results and sorts within each group without losi
       page.getByRole("heading", { name: /Synthetic anesthesia service A/ }),
     ).toBeFocused();
   }
-  await page.getByRole("button", { name: "View hospitals" }).press("Enter");
-  await expect(page.getByRole("heading", { name: "Hospitals", exact: true })).toBeFocused();
   const sort = page.getByRole("combobox", { name: "Sort each hospital group by" });
   const rated = page.getByRole("radiogroup", { name: "Rated hospitals", exact: true });
   const radios = rated.getByRole("radio");

@@ -316,15 +316,6 @@ export function ComparisonView(props: {
             </p>
             <SummaryChips comparison={c} query={query} />
           </div>
-          {c.price_cohort_n > 0 && (
-            <button
-              type="button"
-              className="btn-primary justify-center gap-3 max-sm:w-full"
-              onClick={() => jumpTo("hospitals-heading")}
-            >
-              View hospitals <span aria-hidden="true">↓</span>
-            </button>
-          )}
         </div>
         {props.actions}
         {c.price_cohort_n > 0 &&
@@ -338,30 +329,6 @@ export function ComparisonView(props: {
       <CohortStateNotice comparison={c} onReset={props.onReset} onTryRelaxed={props.onTryRelaxed} />
       {c.price_cohort_n > 0 && (
         <>
-          <div
-            className={
-              c.price_cohort_n === 1 ? "print:hidden" : "grid gap-6 lg:grid-cols-3 print:hidden"
-            }
-          >
-            {c.price_cohort_n > 1 && (
-              <section aria-labelledby="chart-heading" className="card space-y-3 lg:col-span-2">
-                <h2 id="chart-heading" className="text-lg font-semibold">
-                  Price vs. quality
-                </h2>
-                <ParetoChart
-                  comparison={c}
-                  selectedKey={props.selectedKey}
-                  onSelect={props.onSelect}
-                />
-              </section>
-            )}
-            <HospitalMap
-              comparison={c}
-              selectedKey={props.selectedKey}
-              onSelect={props.onSelect}
-              initialStatus={props.mapInitialStatus}
-            />
-          </div>
           <section aria-labelledby="hospitals-heading" className="space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <h2
@@ -427,6 +394,30 @@ export function ComparisonView(props: {
               </section>
             )}
           </section>
+          <div
+            className={
+              c.price_cohort_n === 1 ? "print:hidden" : "grid gap-6 lg:grid-cols-3 print:hidden"
+            }
+          >
+            {c.price_cohort_n > 1 && (
+              <section aria-labelledby="chart-heading" className="card space-y-3 lg:col-span-2">
+                <h2 id="chart-heading" className="text-lg font-semibold">
+                  Price vs. quality
+                </h2>
+                <ParetoChart
+                  comparison={c}
+                  selectedKey={props.selectedKey}
+                  onSelect={props.onSelect}
+                />
+              </section>
+            )}
+            <HospitalMap
+              comparison={c}
+              selectedKey={props.selectedKey}
+              onSelect={props.onSelect}
+              initialStatus={props.mapInitialStatus}
+            />
+          </div>
         </>
       )}
       <BriefAndScripts

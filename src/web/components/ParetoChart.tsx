@@ -288,7 +288,7 @@ export function ParetoChart(props: {
   if (unrankedPrices(c))
     return (
       <Notice>
-        Drug quantities or unit types differ or are missing. See published amounts below. No price
+        Drug quantities or unit types differ or are missing. See published amounts above. No price
         ranking or conversion is available.
       </Notice>
     );
@@ -306,7 +306,7 @@ export function ParetoChart(props: {
     return (
       <Notice>
         Price–quality chart N/A: {c.rated_ccn_count === 1 ? "only one hospital" : "no hospital"} in
-        this comparison has a quality rating for this measure. Price positions below still compare
+        this comparison has a quality rating for this measure. Price positions above still compare
         all {c.price_cohort_n} price files.
       </Notice>
     );

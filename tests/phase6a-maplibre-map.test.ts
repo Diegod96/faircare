@@ -263,7 +263,7 @@ describe("HospitalMap", () => {
     expect(t).toContain("Median published rate: $1,000.00");
     expect(t).toContain("Quality: 0.8 (lower is better)");
     expect(t).not.toContain("On frontier");
-    expect(t).toContain("1 hospital without map coordinates is still listed below.");
+    expect(t).toContain("1 hospital without map coordinates is in the hospital list above.");
     // Every hospital, located or not, stays reachable from the keyboard list.
     expect(out.match(/<button type="button" aria-pressed=/g)).toHaveLength(4);
   });
@@ -297,7 +297,7 @@ describe("HospitalMap", () => {
       }),
     );
     expect(out).toContain('data-map-status="offline"');
-    expect(out).toMatch(/role="alert"[^>]*>[\s\S]*Use the hospital list below/);
+    expect(out).toMatch(/role="alert"[^>]*>[\s\S]*Use the hospital list above/);
     expect(text(out)).not.toContain("scripts still work");
     expect(text(out)).toContain("Retry map");
     expect(text(out)).not.toContain("Test offline fallback");
