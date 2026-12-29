@@ -8,10 +8,11 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import type { DuckDBConnection, DuckDBInstance } from "@duckdb/node-api";
 import { compareText } from "../shared/compare-text.js";
+import { PARQUET_TABLE_COLUMNS } from "../shared/ingest-schemas.js";
 import { COMPARABILITY_POLICY_V1 as POLICY } from "../shared/policy.js";
 import type { CompareQuery } from "../shared/schemas.js";
 import { MEASURES_SQL, searchProcedures, WORD_INDEX_SQL } from "./catalog.js";
-import { createSnapshotViews, type PolicyFiles, readComparisonRows, rows } from "./compare.js";
+import { type PolicyFiles, readComparisonRows, rows } from "./compare.js";
 import { createDb, literalDir, sqlString, toSafeNumber, withConnection } from "./db.js";
 import { readProvenanceRows } from "./provenance.js";
 import {
@@ -73,13 +74,12 @@ const MAX_MANIFEST_BYTES = 64 * 1024;
 
 type Location = { root: string; digest: string };
 
-/** Reads `bytes` at `offset`, or all, of a regular file that is really inside the release. */
-async function readFrom(
+/** Opens a regular file that is really inside the release, and gives `use` its exact reads. */
+async function readFrom<T>(
   { root, digest }: Location,
   name: string,
   acceptsSize: (size: number) => boolean,
-  offset = 0,
-  bytes?: number,
+  use: (read: (offset: number, bytes: number) => Promise<Buffer>, size: number) => Promise<T>,
 ) {
   const path = join(await realpath(root), digest, name);
   // Never follow a link in the last component or block on a pipe.
@@ -96,28 +96,41 @@ async function readFrom(
     if (!inside || inside.ino !== stat.ino || inside.dev !== stat.dev) {
       throw new ReleaseUnavailableError("A release file is outside its release");
     }
-    const data = Buffer.alloc(bytes ?? stat.size);
-    const { bytesRead } = await file.read(data, 0, data.length, offset);
-    if (bytesRead !== data.length) throw new ReleaseUnavailableError("A release file is truncated");
-    return data;
+    return await use(async (offset, bytes) => {
+      const data = Buffer.alloc(bytes);
+      const { bytesRead } = await file.read(data, 0, bytes, offset);
+      if (bytesRead !== bytes) throw new ReleaseUnavailableError("A release file is truncated");
+      return data;
+    }, stat.size);
   } finally {
     await file.close();
   }
 }
 
-/** Exactly the expected bytes: a whole file, or the part at `offset` of a `size` byte one. */
-async function readVerified(
-  release: Location,
-  name: string,
-  expected: { bytes: number; sha256: string },
-  offset = 0,
-  size = expected.bytes,
-) {
-  const data = await readFrom(release, name, (actual) => actual === size, offset, expected.bytes);
-  if (sha256Hex(data) !== expected.sha256) {
+function verified(data: Buffer, sha256: string) {
+  if (sha256Hex(data) !== sha256) {
     throw new ReleaseUnavailableError("Release bytes do not match their digest");
   }
   return data;
+}
+
+/** A whole file with exactly the expected bytes. */
+const readVerified = (
+  release: Location,
+  name: string,
+  { bytes, sha256 }: { bytes: number; sha256: string },
+) =>
+  readFrom(
+    release,
+    name,
+    (size) => size === bytes,
+    async (read) => verified(await read(0, bytes), sha256),
+  );
+
+/** `Promise.all`, except that a failure waits for the rest, so cleanup cannot race their work. */
+async function all<T extends readonly unknown[]>(work: T) {
+  await Promise.allSettled(work);
+  return Promise.all(work);
 }
 
 /** JSON escapes newlines inside strings, so every raw one ends a row. */
@@ -134,7 +147,12 @@ export async function loadRelease(client: CatalogClient, root: string, digest: s
   if (!/^[0-9a-f]{64}$/.test(digest)) throw new ReleaseUnavailableError("Invalid release digest");
   const { text, manifest, blocks, codes } = await guard(async () => {
     const release = { root, digest };
-    const data = await readFrom(release, "manifest.json", (size) => size <= MAX_MANIFEST_BYTES);
+    const data = await readFrom(
+      release,
+      "manifest.json",
+      (size) => size <= MAX_MANIFEST_BYTES,
+      (read, size) => read(0, size),
+    );
     // Before decoding, which turns any malformed UTF-8 into the same replacement character.
     if (sha256Hex(data) !== digest) {
       throw new ReleaseUnavailableError("Release manifest does not match its digest");
@@ -258,6 +276,14 @@ function countExclusions(eligibility: BlockRecord<"eligibility">[], query: Compa
     .map(([reason, count]) => ({ reason, count: BigInt(count) }));
 }
 
+/** Decodes a verified copy once. An older file lacks later columns, which become typed NULLs. */
+function copyTableSql(path: string) {
+  const table = basename(path, ".parquet") as keyof typeof PARQUET_TABLE_COLUMNS;
+  const nulls = Object.entries(PARQUET_TABLE_COLUMNS[table]).map(([c, t]) => `NULL::${t} AS ${c}`);
+  return `CREATE TEMP TABLE ${table} AS SELECT * FROM read_parquet(${sqlString(path)})
+    UNION ALL BY NAME SELECT ${nulls.join(", ")} WHERE false`;
+}
+
 /** Creates a temporary table named after the block kind. */
 async function loadRows(conn: DuckDBConnection, kind: BlockKind, records: unknown[]) {
   const structure = Object.fromEntries(
@@ -336,33 +362,34 @@ function openRelease(
   async function blockRows<K extends BlockKind>(kind: K, ids: Iterable<number>) {
     const columns = Object.keys(BLOCK_COLUMNS[kind]);
     const records: BlockRecord<K>[] = [];
-    for (const id of ids) {
-      const block = byId.get(id);
-      if (block?.kind !== kind) throw new ReleaseUnavailableError("A code names a wrong block");
-      const data = await readVerified(
-        location,
-        `${kind}.ndjson`,
-        { bytes: block.byte_length, sha256: block.sha256 },
-        block.byte_offset,
-        manifest.blocks[kind].bytes,
-      );
-      const lines = parseLines(data);
-      if (
-        lines.length !== block.row_count ||
-        !lines.every((line) => Array.isArray(line) && line.length === columns.length)
-      ) {
-        throw new ReleaseUnavailableError("A block has the wrong rows");
+    const named = [...ids];
+    if (!named.length) return records;
+    const isWhole = (size: number) => size === manifest.blocks[kind].bytes;
+    await readFrom(location, `${kind}.ndjson`, isWhole, async (read) => {
+      for (const id of named) {
+        const block = byId.get(id);
+        if (block?.kind !== kind) throw new ReleaseUnavailableError("A code names a wrong block");
+        const lines = parseLines(
+          verified(await read(block.byte_offset, block.byte_length), block.sha256),
+        );
+        if (
+          lines.length !== block.row_count ||
+          !lines.every((line) => Array.isArray(line) && line.length === columns.length)
+        ) {
+          throw new ReleaseUnavailableError("A block has the wrong rows");
+        }
+        for (const line of lines as unknown[][]) {
+          records.push(Object.fromEntries(columns.map((c, i) => [c, line[i]])) as BlockRecord<K>);
+        }
       }
-      for (const line of lines as unknown[][]) {
-        records.push(Object.fromEntries(columns.map((c, i) => [c, line[i]])) as BlockRecord<K>);
-      }
-    }
+    });
     return records;
   }
 
   /**
    * Runs `fn` on a connection that sees only verified data. DuckDB opens files by path, so it gets
    * private copies of the bytes that were hashed, and a file replaced later cannot reach an answer.
+   * ponytail: holds all its copies in memory for a moment. Fine for lookup tables; stream big ones.
    */
   const read = <T>(
     copies: readonly Copy[],
@@ -372,16 +399,16 @@ function openRelease(
       const temporary = await mkdtemp(join(safeTmpdir(), "faircare-release-"));
       const path = (copy: Copy) => join(temporary, copy);
       try {
-        for (const copy of copies) {
-          await writeFile(path(copy), await readVerified(location, copy, manifest.copies[copy]));
-        }
+        await all(
+          copies.map(async (copy) =>
+            writeFile(path(copy), await readVerified(location, copy, manifest.copies[copy])),
+          ),
+        );
         const tables = copies.filter(
           (c) => c.endsWith(".parquet") && c !== "catalog-lists.parquet",
         );
         return await withConnection(await engine(), async (conn) => {
-          await createSnapshotViews(conn, {
-            files: Object.fromEntries(tables.map((c) => [basename(c, ".parquet"), path(c)])),
-          });
+          await conn.run(tables.map((copy) => copyTableSql(path(copy))).join(";"));
           const financial_aid_policies = path("financial_aid_policies.parquet");
           return fn(conn, { files: { financial_aid_policies } }, path);
         });
@@ -394,26 +421,25 @@ function openRelease(
     snapshot: manifest.snapshot,
     digest: location.digest,
 
-    catalog: (query, cms70) =>
-      read(
-        ["mrf_to_ccn.parquet", "quality_measures.parquet", "catalog-lists.parquet"],
-        async (conn, _, path) => {
+    // Two reads of this one release at once, as neither half needs the other's files or tables.
+    catalog: async (query, cms70) => {
+      const [measures, found] = await all([
+        read(["mrf_to_ccn.parquet", "quality_measures.parquet"], (conn) =>
+          rows(conn, MEASURES_SQL),
+        ),
+        read(["catalog-lists.parquet"], async (conn, _, path) => {
           const payers = await blockRows("payers", allOf("payers"));
           await loadRows(conn, "search", await blockRows("search", allOf("search")));
           await conn.run(`CREATE TEMP TABLE catalog_procedures AS
-            SELECT *, dense_rank() OVER (ORDER BY description)::INTEGER AS description_id FROM search`);
-          await conn.run(`CREATE TEMP TABLE catalog_words AS ${WORD_INDEX_SQL}`);
-          await conn.run(
-            `CREATE TEMP VIEW catalog_lists AS
-            SELECT * FROM read_parquet(${sqlString(path("catalog-lists.parquet"))})`,
-          );
-          return {
-            procedures: await searchProcedures(conn, query, cms70),
-            payers,
-            measures: await rows(conn, MEASURES_SQL),
-          };
-        },
-      ),
+            SELECT *, dense_rank() OVER (ORDER BY description)::INTEGER AS description_id FROM search;
+            CREATE TEMP VIEW catalog_words AS ${WORD_INDEX_SQL};
+            CREATE TEMP VIEW catalog_lists AS
+            SELECT * FROM read_parquet(${sqlString(path("catalog-lists.parquet"))})`);
+          return { payers, procedures: await searchProcedures(conn, query, cms70) };
+        }),
+      ] as const);
+      return { ...found, measures };
+    },
 
     comparison: (query) =>
       read([...AID_COPIES, "quality_measures.parquet"], async (conn, files) => {
@@ -431,7 +457,7 @@ function openRelease(
         });
         const eligibility = await blockRows("eligibility", code?.eligibility_blocks ?? []);
         await loadRows(conn, "prices", await blockRows("prices", priceBlocks));
-        for (const view of PRICE_VIEWS) await conn.run(view);
+        await conn.run(PRICE_VIEWS.join(";"));
         const compared = await readComparisonRows(conn, files, query);
         const excluded = countExclusions(eligibility, query);
 
@@ -454,7 +480,7 @@ function openRelease(
           )
           .flatMap((c) => c.rights_blocks);
         await loadRows(conn, "rights", await blockRows("rights", new Set(rightsBlocks)));
-        for (const view of RIGHTS_VIEWS) await conn.run(view);
+        await conn.run(RIGHTS_VIEWS.join(";"));
         return readProvenanceRows(conn, { ...manifest.snapshot, ...files }, query);
       }),
 

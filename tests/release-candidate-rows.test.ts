@@ -1,21 +1,23 @@
 /** Compares the candidate's rows with live DuckDB beyond the recorded corpus. */
-import { rmSync } from "node:fs";
+import { copyFileSync, readFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import type { DuckDBInstance } from "@duckdb/node-api";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
-import { createDb } from "../src/server/db.js";
+import { createDb, sqlString, withConnection } from "../src/server/db.js";
 import { loadManifest } from "../src/server/manifest.js";
 import { activateRelease, candidateReader, loadRelease } from "../src/server/release-candidate.js";
-import type { CodeRow } from "../src/server/release-format.js";
-import { duckDbRelease, type Release } from "../src/server/release-reader.js";
+import { type CodeRow, sha256Hex } from "../src/server/release-format.js";
+import { duckDbRelease, type Release, type ReleaseReader } from "../src/server/release-reader.js";
 import { COMPARABILITY_POLICY_V1 as POLICY } from "../src/shared/policy.js";
 import type { CompareQuery } from "../src/shared/schemas.js";
 import { CPT_00200, CPT_00300, J0001, SNAPSHOT_DIR } from "./parity/fixture.js";
-import { DIGEST, memoryCatalog, releaseRoot } from "./release-candidate-fixture.js";
+import { DIGEST, derive, memoryCatalog, releaseRoot } from "./release-candidate-fixture.js";
 
 const { scratch, root } = releaseRoot();
 const catalog = memoryCatalog();
 let db: DuckDBInstance;
 let reference: Release;
+let reader: ReleaseReader;
 let candidate: Release;
 
 beforeAll(async () => {
@@ -25,7 +27,8 @@ beforeAll(async () => {
   reference = duckDbRelease(db, loadManifest(SNAPSHOT_DIR));
   await loadRelease(catalog, root, DIGEST);
   await activateRelease(catalog, DIGEST, null);
-  candidate = await candidateReader(catalog, root)();
+  reader = candidateReader(catalog, root);
+  candidate = await reader();
 });
 afterAll(() => {
   db?.closeSync();
@@ -75,3 +78,52 @@ it("matches every code's comparison and provenance", async () => {
     expect(await candidate.provenance(query)).toEqual(await reference.provenance(query));
   });
 }, 60_000);
+
+it("fills columns that older copies lack, apart from another generation read with it", async () => {
+  const snapshot = loadManifest(SNAPSHOT_DIR);
+  const lacks = {
+    mrf_sources: "last_updated_on",
+    mrf_to_ccn: "campus_name",
+    hospitals: "health_system",
+    quality_measures: "footnote",
+    financial_aid_policies: "doc_type",
+  } as const;
+  const tables = Object.keys(lacks) as (keyof typeof lacks)[];
+  const older = (table: string) => join(scratch, `${table}.parquet`);
+  await withConnection(db, async (conn) => {
+    for (const table of tables) {
+      await conn.run(`COPY (SELECT * EXCLUDE (${lacks[table]}) FROM read_parquet(${sqlString(snapshot.files[table])}))
+        TO ${sqlString(older(table))} (FORMAT parquet)`);
+    }
+  });
+  // DuckDB's reader looks for it beside the policies.
+  copyFileSync(
+    join(root, DIGEST, "financial-aid-lookups.json"),
+    join(scratch, "financial-aid-lookups.json"),
+  );
+  const digest = derive(root, (manifest, dir) => {
+    for (const table of tables) {
+      const data = readFileSync(older(table));
+      copyFileSync(older(table), join(dir, `${table}.parquet`));
+      manifest.copies[`${table}.parquet`] = { bytes: data.length, sha256: sha256Hex(data) };
+    }
+  });
+  await loadRelease(catalog, root, digest);
+  await activateRelease(catalog, digest, DIGEST);
+  const actual = await reader();
+  const files = { ...snapshot.files, ...Object.fromEntries(tables.map((t) => [t, older(t)])) };
+  const expected = duckDbRelease(db, { ...snapshot, files });
+  const { snapshot_id } = snapshot;
+  const read = async (release: Release) => ({
+    dates: await release.sourceDates(),
+    comparison: await release.comparison(CPT_00200),
+    provenance: await release.provenance({ snapshot_id }),
+    measures: (await release.catalog({ cms70_only: false, limit: 20 })).measures,
+  });
+  const [found, foundOther, wanted, wantedOther] = await Promise.all(
+    [actual, candidate, expected, reference].map(read),
+  );
+  expect(found).toEqual(wanted);
+  expect(foundOther).toEqual(wantedOther);
+  expect(foundOther).not.toEqual(found);
+});

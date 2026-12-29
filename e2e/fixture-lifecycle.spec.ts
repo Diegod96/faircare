@@ -361,8 +361,11 @@ serverTest.describe("the candidate server started directly", () => {
       const answer = fetch(`${await server.url()}/api/catalog`, { signal: connection.signal });
       answer.catch(() => {}); // Checked below, and expected when the client goes.
       await server.held();
+      // The catalog is two reads at once, each held with a private directory.
+      const reads = async () =>
+        (await server.files()).filter((name) => name.startsWith("faircare-release-"));
+      await expect.poll(reads).toHaveLength(2);
       const copies = await server.files();
-      expect(copies.filter((name) => name.startsWith("faircare-release-"))).toHaveLength(1);
       if (client === "has gone") {
         connection.abort();
         await expect(answer).rejects.toThrow("aborted");

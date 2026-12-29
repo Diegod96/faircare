@@ -13,6 +13,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { inspect } from "node:util";
+import { DuckDBConnection, DuckDBInstance } from "@duckdb/node-api";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   activateRelease,
@@ -40,8 +41,9 @@ import {
   UNAVAILABLE,
 } from "./release-candidate-fixture.js";
 
-/** Lets a test act right before and after the reader opens a file. */
-const opening = vi.hoisted(() => ({ before: () => {}, after: () => {} }));
+/** Lets a test act right before and after the reader opens a file, and count unfinished copies. */
+const opening = vi.hoisted(() => ({ before: () => {}, after: (_path: string) => {} }));
+const copying = vi.hoisted(() => ({ delay: 0, unfinished: 0 }));
 vi.mock("node:fs/promises", async (original) => {
   const fs = await original<typeof import("node:fs/promises")>();
   return {
@@ -49,8 +51,13 @@ vi.mock("node:fs/promises", async (original) => {
     open: async (...args: Parameters<typeof fs.open>) => {
       opening.before();
       const file = await fs.open(...args);
-      opening.after();
+      opening.after(String(args[0]));
       return file;
+    },
+    writeFile: async (...args: Parameters<typeof fs.writeFile>) => {
+      copying.unfinished++;
+      if (copying.delay) await new Promise((done) => setTimeout(done, copying.delay));
+      await fs.writeFile(...args).finally(() => copying.unfinished--);
     },
   };
 });
@@ -74,6 +81,7 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
   Object.assign(opening, { before: () => {}, after: () => {} });
+  copying.delay = 0;
   // Whatever happened, no private copy stays behind.
   expect(readdirSync(temporary)).toEqual([]);
   rmSync(scratch, { recursive: true, force: true });
@@ -188,6 +196,105 @@ describe("file faults", () => {
     expect(await release.catalog(query, cms70)).toEqual(expected);
     expect(readdirSync(root)).toEqual([]);
     await expect(release.catalog(query)).rejects.toBeInstanceOf(ReleaseUnavailableError);
+  });
+});
+
+describe("reads that share one reader", () => {
+  const answerRoutes = async () => {
+    for (const route of ROUTES)
+      expect(await answer(route), route).toEqual(recorded(route).response);
+  };
+
+  it.each([
+    ["prices.ndjson", "compare: worked example"],
+    ["search.ndjson", "catalog: blank"],
+    ["rights.ndjson", "provenance: whole snapshot"],
+    ["quality_measures.parquet", "catalog: blank"],
+    ["hospitals.parquet", "compare: worked example"],
+    ["financial-aid-lookups.json", "provenance: whole snapshot"],
+  ])("notices damage to %s after a warm read, and recovers", async (name, route) => {
+    const { response } = recorded(route);
+    expect(await answer(route)).toEqual(response);
+    const intact = readFileSync(file(name));
+    // Every byte, because a request reads only the blocks it needs.
+    const changed = intact.map((byte) => byte ^ 1);
+    for (const damage of [() => rmSync(file(name)), () => writeFileSync(file(name), changed)]) {
+      damage();
+      expect(await answer(route)).toMatchObject(UNAVAILABLE);
+      writeFileSync(file(name), intact);
+      expect(await answer(route)).toEqual(response);
+    }
+  });
+
+  it("notices a changed catalog row after warm reads, and recovers", async () => {
+    await answerRoutes();
+    const row = catalog.state.releases.get(DIGEST) as { blocks: { sha256: string }[] };
+    const [block = { sha256: "" }] = row.blocks;
+    const { sha256 } = block;
+    block.sha256 = "0".repeat(64);
+    for (const route of ROUTES) expect(await answer(route), route).toMatchObject(UNAVAILABLE);
+    block.sha256 = sha256;
+    await answerRoutes();
+  });
+
+  it("answers simultaneous requests exactly, whichever of them fail, and closes up", async () => {
+    const connect = vi.spyOn(DuckDBInstance.prototype, "connect");
+    const close = vi.spyOn(DuckDBConnection.prototype, "closeSync");
+    rmSync(file("prices.ndjson"));
+    const routes = Array.from({ length: 4 }, () => ROUTES).flat();
+    const answers = await Promise.all(routes.map(answer));
+    for (const [i, route] of routes.entries()) {
+      const failed = route === "compare: worked example" || route === "brief: insured";
+      if (failed) expect(answers[i], route).toMatchObject(UNAVAILABLE);
+      else expect(answers[i], route).toEqual(recorded(route).response);
+    }
+    expect(catalog.state.queries).toBe(routes.length);
+    expect(connect.mock.calls.length).toBeGreaterThan(0);
+    expect(close).toHaveBeenCalledTimes(connect.mock.calls.length);
+  });
+
+  it.each(["hospitals.parquet", "quality_measures.parquet"])(
+    "finishes its other copies before it reports a missing %s",
+    async (name) => {
+      const release = await reader();
+      rmSync(file(name));
+      copying.delay = 20;
+      const reads =
+        name === "hospitals.parquet"
+          ? release.comparison(CPT_00200)
+          : release.catalog({ cms70_only: false, limit: 20 });
+      await expect(reads).rejects.toBeInstanceOf(ReleaseUnavailableError);
+      expect(copying.unfinished).toBe(0);
+      expect(readdirSync(temporary)).toEqual([]);
+    },
+  );
+
+  it("reads all blocks of a kind from one opened file, and hashes each after opening it", async () => {
+    const path = file("rights.ndjson");
+    const intact = readFileSync(path);
+    const opened: string[] = [];
+    opening.after = (name) => opened.push(name);
+    await answer("provenance: whole snapshot");
+    expect(opened.filter((name) => name.endsWith("rights.ndjson"))).toHaveLength(1);
+
+    // The last block changes, so checking only the first one read would miss it.
+    const changed = Buffer.from(intact);
+    changed[intact.length - 4] = (changed[intact.length - 4] ?? 0) ^ 1;
+    for (const damage of [
+      () => writeFileSync(path, changed),
+      () => truncateSync(path, intact.length - 1),
+      () => rmSync(path),
+    ]) {
+      opening.after = (name) => {
+        if (name.endsWith("rights.ndjson")) damage();
+      };
+      expect(await answer("provenance: whole snapshot")).toMatchObject(UNAVAILABLE);
+      opening.after = () => {};
+      writeFileSync(path, intact);
+    }
+    expect(await answer("provenance: whole snapshot")).toEqual(
+      recorded("provenance: whole snapshot").response,
+    );
   });
 });
 
