@@ -282,10 +282,10 @@ FROM releases r WHERE r.digest = ${which}`,
  */
 const UNCHANGED_SQL = `(SELECT jsonb_build_array(r.snapshot_id, r.manifest,
     (SELECT coalesce(jsonb_agg(to_jsonb(b) - 'digest' ORDER BY b.block_id), '[]')
-      FROM (SELECT * FROM blocks WHERE digest = $1 FOR SHARE) b),
+      FROM (SELECT * FROM blocks WHERE blocks.digest = $1 FOR SHARE) b),
     (SELECT coalesce(jsonb_agg(to_jsonb(c) - 'digest'
         ORDER BY c.code_type COLLATE "C", c.billing_code COLLATE "C"), '[]')
-      FROM (SELECT * FROM codes WHERE digest = $1 FOR SHARE) c))
+      FROM (SELECT * FROM codes WHERE codes.digest = $1 FOR SHARE) c))
   FROM (SELECT * FROM releases WHERE digest = $1 FOR SHARE) r) = $2::jsonb`;
 
 /**

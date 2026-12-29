@@ -6,11 +6,12 @@ import { randomUUID } from "node:crypto";
 import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { inspect } from "node:util";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, onTestFinished } from "vitest";
 import {
   activateRelease,
   type CatalogClient,
   candidateReader,
+  loadRelease,
 } from "../src/server/release-candidate.js";
 import { ReleaseUnavailableError, sha256Hex } from "../src/server/release-format.js";
 import { answerCase } from "./parity/fixture.js";
@@ -506,6 +507,46 @@ describe.skipIf(!PG_CONTAINER)("Postgres publication under way", () => {
         { digest: V2, previous_digest: expected, publication_id: "change" },
       ]);
       expect((await receiptsOf(db)).change).toEqual({ digest: V2, replaced: expected });
+    },
+    TIMEOUT,
+  );
+
+  // Without that column, an unqualified `digest` would mean the release's, and match every row.
+  it.each([
+    ["the first release", "blocks", null],
+    ["the first release", "codes", null],
+    ["a later release", "blocks", V1],
+    ["a later release", "codes", V1],
+  ] as const)(
+    "refuses %s when its %s become another release's and lose their digest column",
+    async (_, kind, expected) => {
+      const db = await database();
+      onTestFinished(() => db.drop());
+      if (expected) await admitRelease(db, root, V1, null);
+      else await loadRelease(db, root, V1);
+      const before = { pointer: await pointer(db), receipts: await receiptsOf(db) };
+      const damaging: CatalogClient = {
+        async query(sql, params) {
+          if (isPublish(sql))
+            await db.script(`DELETE FROM ${kind} WHERE digest = '${V2}';
+              ALTER TABLE ${kind} DROP COLUMN digest`);
+          return db.query(sql, params);
+        },
+      };
+      const work = admitRelease(damaging, root, V2, expected);
+      await work.catch(() => {});
+      expect.soft(await pointer(db)).toEqual(before.pointer);
+      expect.soft(await receiptsOf(db)).toEqual(before.receipts);
+      await expectUnknown(work);
+      // Every row left is V1's, and identical to the one V2 lost.
+      const left = await db.query(`SELECT to_jsonb(t) AS row FROM ${kind} t`);
+      const packed = readFileSync(join(root, V2, `${kind}.ndjson`), "utf8")
+        .trimEnd()
+        .split("\n");
+      expect(left.rows).toHaveLength(packed.length);
+      expect(left.rows).toEqual(
+        expect.arrayContaining(packed.map((row) => ({ row: JSON.parse(row) }))),
+      );
     },
     TIMEOUT,
   );
