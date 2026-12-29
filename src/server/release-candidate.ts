@@ -254,8 +254,11 @@ async function readCatalog(
   const [stored] = await ask(
     client,
     `SELECT r.digest, r.snapshot_id, r.manifest,
-  (SELECT coalesce(json_agg(b), '[]') FROM blocks b WHERE b.digest = r.digest) AS blocks,
-  (SELECT coalesce(json_agg(c), '[]') FROM codes c WHERE c.digest = r.digest) AS codes
+  (SELECT coalesce(json_agg(b), '[]') FROM (SELECT block_id, kind, byte_offset, byte_length, sha256,
+    row_count, payer_canonical, line_of_business FROM blocks
+    WHERE blocks.digest = r.digest) b) AS blocks,
+  (SELECT coalesce(json_agg(c), '[]') FROM (SELECT code_type, billing_code, rate_count, price_blocks,
+    eligibility_blocks, rights_blocks FROM codes WHERE codes.digest = r.digest) c) AS codes
 FROM releases r WHERE r.digest = ${which}`,
     params,
   );
