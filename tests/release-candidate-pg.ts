@@ -13,12 +13,20 @@ import { RELEASE_CATALOG_DDL } from "../src/server/release-format.js";
 /** The container to use, or undefined to skip Postgres tests. */
 export const PG_CONTAINER = process.env.FAIRCARE_PARITY_PG || undefined;
 
+/**
+ * Runs in its own process group, so a signal to the caller's group cannot cut a statement off
+ * between its commit and its acknowledgement.
+ */
 function psql(container: string, database: string, input: string): Promise<string> {
   return new Promise((resolve, reject) => {
-    const child = spawn("docker", [
-      ...["exec", "-i", container, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1"],
-      ...["-U", "postgres", "-d", database],
-    ]);
+    const child = spawn(
+      "docker",
+      [
+        ...["exec", "-i", container, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1"],
+        ...["-U", "postgres", "-d", database],
+      ],
+      { detached: true, timeout: 30_000 },
+    );
     let out = "";
     let err = "";
     child.stdout.setEncoding("utf8").on("data", (text: string) => {
@@ -53,15 +61,25 @@ export type TestDatabase = CatalogClient & {
 /** A new database with the release catalog's tables. Every statement is its own connection. */
 export async function createTestDatabase(container: string): Promise<TestDatabase> {
   const name = `parity_${randomUUID().replaceAll("-", "")}`;
-  await psql(container, "postgres", `CREATE DATABASE ${name};`);
   const script = (sql: string) => psql(container, name, sql);
   const drop = async () => {
-    await psql(container, "postgres", `DROP DATABASE ${name} WITH (FORCE);`);
+    // A creation whose client died may still be running, so it ends first. The name is unique.
+    await psql(
+      container,
+      "postgres",
+      `SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity
+WHERE query LIKE 'CREATE DATABASE ${name}%';
+DROP DATABASE IF EXISTS ${name} WITH (FORCE);`,
+    );
   };
   try {
+    await psql(container, "postgres", `CREATE DATABASE ${name};`);
     await script(RELEASE_CATALOG_DDL);
   } catch (error) {
-    await drop();
+    // A failed creation may have committed, so the database is dropped by name either way.
+    await drop().catch((cause) => {
+      throw new AggregateError([error, cause], `Could not drop ${name}`);
+    });
     throw error;
   }
   return {

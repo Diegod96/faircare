@@ -150,99 +150,192 @@ test("a manifest that names another file with the same name is refused, not swap
   }
 });
 
-test.describe("the candidate server started directly", () => {
-  test.skip(!PG_CONTAINER, "Needs the disposable Postgres container");
-  test.skip(process.platform === "win32", "Uses POSIX signals and a shell script");
+/** What to hold until `release()`: a copy just written, a creation just committed, or a drop. */
+type Hold = "read" | "creation" | "drop";
+type CandidateServer = {
+  output(): string;
+  url(): Promise<string>;
+  /** Signals the whole process group, as Playwright does. The group is the server's own. */
+  signal(signal: NodeJS.Signals): void;
+  held(): Promise<void>;
+  release(): Promise<void>;
+  closed: Promise<unknown>;
+  databases(): Promise<string[]>;
+  existing(): string[];
+  files(): Promise<string[]>;
+  expectCleanExit(code: number): Promise<void>;
+};
 
-  /** Starts it with its own temporary directory, and records the databases its client names. */
-  async function start(env: NodeJS.ProcessEnv) {
-    const scratch = await mkdtemp(join(tmpdir(), "faircare-candidate-server-"));
-    const data = join(scratch, "data");
-    const temporary = join(scratch, "tmp");
-    const log = join(scratch, "docker.log");
-    await buildWorkedFixture(data);
-    await mkdir(temporary);
-    await writeFile(log, "");
-    await writeFile(
-      join(scratch, "docker"),
-      '#!/bin/sh\necho "$@" >> "$DOCKER_LOG"\nPATH="$REAL_PATH" exec docker "$@"\n',
-      { mode: 0o755 },
-    );
-    // Prints the tracing settings that the server ended with.
-    const report = `data:text/javascript,process.on("exit", () =>
-      console.log("tracing", process.env.LANGSMITH_TRACING, process.env.LANGCHAIN_TRACING_V2))`;
-    const child = spawn(
-      process.execPath,
-      ["--import", "tsx", "--import", report, "e2e/serve-candidate.ts"],
-      {
-        env: {
-          ...process.env,
-          FAIRCARE_DATA_DIR: data,
-          TMPDIR: temporary,
-          DOCKER_LOG: log,
-          REAL_PATH: process.env.PATH,
-          PATH: `${scratch}:${process.env.PATH}`,
-          PORT: "0",
-          ...env,
-        },
-      },
-    );
-    let output = "";
-    for (const stream of [child.stdout, child.stderr]) {
-      stream.setEncoding("utf8").on("data", (text: string) => {
-        output += text;
-      });
-    }
-    const closed = once(child, "close");
-    const databases = async () => [
-      ...new Set((await readFile(log, "utf8")).match(/parity_[0-9a-f]{32}/g)),
-    ];
-    return {
-      child,
-      databases,
-      output: () => output,
-      /** Waits for the exit, then checks that its one database and its files are gone. */
-      async expectCleanExit(code: number) {
-        try {
-          expect(await closed, output).toEqual([code, null]);
-          const [database = "none", ...others] = await databases();
-          expect(others).toEqual([]);
-          expect(database).toMatch(/^parity_/);
-          const list = ["psql", "-U", "postgres", "-Atc", "SELECT datname FROM pg_database"];
-          const left = execFileSync("docker", ["exec", String(PG_CONTAINER), ...list]).toString();
-          expect(left).toContain("postgres");
-          expect(left).not.toContain(database);
-          const files = await readdir(temporary);
-          expect(files.filter((name) => name.startsWith("faircare-"))).toEqual([]);
-        } finally {
-          child.kill("SIGKILL");
-          await rm(scratch, { recursive: true, force: true });
-        }
-      },
+// Stands in for docker. Records each database that is created, and can hold a drop, or hold or
+// fail a creation after Postgres commits it. A hold ends with the test's directory at the latest.
+const dockerShim = `#!/bin/sh
+hold() {
+  touch "$SCRATCH/held"
+  while [ -e "$SCRATCH/held" ] && [ ! -e "$SCRATCH/open" ]; do sleep 0.05; done
+}
+input="$SCRATCH/input.$$"
+cat > "$input"
+statement=$(grep -Eo '^(CREATE|DROP) DATABASE' "$input")
+[ "$statement" = "CREATE DATABASE" ] && cat "$input" >> "$SCRATCH/created"
+[ "$statement" = "DROP DATABASE" ] && [ "$HOLD" = drop ] && hold
+PATH="$REAL_PATH" docker "$@" < "$input"
+code=$?
+if [ "$statement" = "CREATE DATABASE" ]; then
+  [ "$HOLD" = creation ] && hold
+  [ "$LOSE_CREATION" ] && exit 1
+fi
+exit $code
+`;
+
+// Holds the reader after it writes a private copy, and prints the tracing settings on exit.
+const preload = `
+  import { existsSync, writeFileSync } from "node:fs";
+  import fs from "node:fs/promises";
+  import { syncBuiltinESMExports } from "node:module";
+  const { HOLD, SCRATCH } = process.env;
+  const { writeFile } = fs;
+  if (HOLD === "read") {
+    fs.writeFile = async (path, ...rest) => {
+      await writeFile(path, ...rest);
+      if (!String(path).includes("/faircare-release-")) return;
+      writeFileSync(SCRATCH + "/held", "");
+      while (!existsSync(SCRATCH + "/open")) await new Promise((done) => setTimeout(done, 20));
     };
+    syncBuiltinESMExports();
   }
+  process.on("exit", () =>
+    console.log("tracing", process.env.LANGSMITH_TRACING, process.env.LANGCHAIN_TRACING_V2));
+`;
 
-  test("keeps AI and tracing off whatever its environment says, and stops once", async () => {
-    const calls: unknown[] = [];
-    const provider = createServer((request, response) => {
-      calls.push(request.url);
-      response.writeHead(500).end();
+const psql = (sql: string) =>
+  execFileSync("docker", ["exec", String(PG_CONTAINER), "psql", "-U", "postgres", "-Atc", sql])
+    .toString()
+    .split("\n");
+
+// A fixture, so that a test that fails or times out still removes its server, database and files.
+const serverTest = test.extend<{
+  start: (env?: NodeJS.ProcessEnv, hold?: Hold) => Promise<CandidateServer>;
+}>({
+  start: async ({ browserName }, use) => {
+    const cleanups: (() => Promise<void>)[] = [];
+    await use(async (env = {}, hold) => {
+      const scratch = await mkdtemp(join(tmpdir(), `faircare-${browserName}-server-`));
+      cleanups.push(() => rm(scratch, { recursive: true, force: true }));
+      const data = join(scratch, "data");
+      const temporary = join(scratch, "tmp");
+      await buildWorkedFixture(data);
+      await mkdir(temporary);
+      await writeFile(join(scratch, "created"), "");
+      await writeFile(join(scratch, "docker"), dockerShim, { mode: 0o755 });
+      const child = spawn(
+        process.execPath,
+        [
+          ...["--import", "tsx", "--import"],
+          `data:text/javascript,${encodeURIComponent(preload)}`,
+          "e2e/serve-candidate.ts",
+        ],
+        {
+          detached: true,
+          env: {
+            ...process.env,
+            FAIRCARE_DATA_DIR: data,
+            TMPDIR: temporary,
+            SCRATCH: scratch,
+            HOLD: hold,
+            REAL_PATH: process.env.PATH,
+            PATH: `${scratch}:${process.env.PATH}`,
+            PORT: "0",
+            ...env,
+          },
+        },
+      );
+      let output = "";
+      for (const stream of [child.stdout, child.stderr]) {
+        stream.setEncoding("utf8").on("data", (text: string) => {
+          output += text;
+        });
+      }
+      const closed = once(child, "close");
+      const running = () => child.exitCode === null && child.signalCode === null;
+      const signal = (name: NodeJS.Signals) => {
+        if (child.pid && running()) process.kill(-child.pid, name);
+      };
+      const databases = async () =>
+        (await readFile(join(scratch, "created"), "utf8")).match(/parity_[0-9a-f]{32}/g) ?? [];
+      const existing = () => psql("SELECT datname FROM pg_database");
+      const files = async () =>
+        (await readdir(temporary)).filter((name) => name.startsWith("faircare-"));
+      const release = () => writeFile(join(scratch, "open"), "");
+
+      cleanups[cleanups.length - 1] = async () => {
+        await release();
+        signal("SIGTERM");
+        const kill = setTimeout(() => signal("SIGKILL"), 10_000);
+        await closed;
+        clearTimeout(kill);
+        const left = existing();
+        for (const name of await databases()) {
+          if (left.includes(name)) psql(`DROP DATABASE ${name} WITH (FORCE)`);
+        }
+        await rm(scratch, { recursive: true, force: true });
+      };
+      return {
+        output: () => output,
+        signal,
+        closed,
+        release,
+        databases,
+        existing,
+        files,
+        async url() {
+          await expect.poll(() => output, { timeout: 15_000 }).toContain("on http://127.0.0.1:");
+          return output.match(/http:\S+/)?.[0] ?? "";
+        },
+        async held() {
+          await expect.poll(() => readdir(scratch), { timeout: 15_000 }).toContain("held");
+        },
+        /** Waits for the exit, then checks that its one database and its files are gone. */
+        async expectCleanExit(code) {
+          expect(await closed, output).toEqual([code, null]);
+          const [created = "none", ...others] = await databases();
+          expect(others).toEqual([]);
+          expect(created).toMatch(/^parity_/);
+          const left = existing();
+          expect(left).toContain("postgres");
+          expect(left).not.toContain(created);
+          expect(await files()).toEqual([]);
+        },
+      };
     });
-    const endpoint = await listenOnLoopback(provider);
-    try {
-      const server = await start({
-        FAIRCARE_AI_MODEL: "openai:synthetic-model",
-        OPENAI_API_KEY: "synthetic",
-        OPENAI_BASE_URL: endpoint,
-        FAIRCARE_ENABLE_TRACING: "true",
-        LANGSMITH_TRACING: "true",
-        LANGCHAIN_TRACING_V2: "true",
-        LANGSMITH_API_KEY: "synthetic",
-        LANGSMITH_ENDPOINT: endpoint,
+    await Promise.all(cleanups.map((cleanup) => cleanup()));
+  },
+});
+
+serverTest.describe("the candidate server started directly", () => {
+  serverTest.skip(!PG_CONTAINER, "Needs the disposable Postgres container");
+  serverTest.skip(process.platform === "win32", "Uses POSIX signals and a shell script");
+
+  serverTest(
+    "keeps AI and tracing off whatever its environment says, and stops once",
+    async ({ start }) => {
+      const calls: unknown[] = [];
+      const provider = createServer((request, response) => {
+        calls.push(request.url);
+        response.writeHead(500).end();
       });
+      const endpoint = await listenOnLoopback(provider);
       try {
-        await expect.poll(server.output, { timeout: 15_000 }).toContain("on http://127.0.0.1:");
-        const url = server.output().match(/http:\S+/)?.[0];
+        const server = await start({
+          FAIRCARE_AI_MODEL: "openai:synthetic-model",
+          OPENAI_API_KEY: "synthetic",
+          OPENAI_BASE_URL: endpoint,
+          FAIRCARE_ENABLE_TRACING: "true",
+          LANGSMITH_TRACING: "true",
+          LANGCHAIN_TRACING_V2: "true",
+          LANGSMITH_API_KEY: "synthetic",
+          LANGSMITH_ENDPOINT: endpoint,
+        });
+        const url = await server.url();
         const health = await (await fetch(`${url}/api/health`)).json();
         expect(health.ai).toMatchObject({ enabled: false, provider: null, model: null });
         const interpreted = await fetch(`${url}/api/query/interpret`, {
@@ -252,26 +345,79 @@ test.describe("the candidate server started directly", () => {
         });
         expect(interpreted.status).toBe(200);
         expect(calls).toEqual([]);
-      } finally {
-        for (const signal of ["SIGTERM", "SIGINT", "SIGTERM"] as const) server.child.kill(signal);
+        for (const signal of ["SIGTERM", "SIGINT", "SIGTERM"] as const) server.signal(signal);
         await server.expectCleanExit(0);
+        expect(server.output()).toContain("tracing false false");
+      } finally {
+        await closeLoopback(provider);
       }
-      expect(server.output()).toContain("tracing false false");
-    } finally {
-      await closeLoopback(provider);
-    }
-  });
+    },
+  );
 
-  test("cleans up when signalled while it is still starting", async () => {
-    const server = await start({});
+  for (const client of ["waits", "has gone"]) {
+    serverTest(`finishes a read whose client ${client} before it stops`, async ({ start }) => {
+      const server = await start({}, "read");
+      const connection = new AbortController();
+      const answer = fetch(`${await server.url()}/api/catalog`, { signal: connection.signal });
+      answer.catch(() => {}); // Checked below, and expected when the client goes.
+      await server.held();
+      const copies = await server.files();
+      expect(copies.filter((name) => name.startsWith("faircare-release-"))).toHaveLength(1);
+      if (client === "has gone") {
+        connection.abort();
+        await expect(answer).rejects.toThrow("aborted");
+      }
+      server.signal("SIGTERM");
+      server.signal("SIGINT");
+
+      // Long enough for a server that doesn't wait to drop its database and exit.
+      const waited = new Promise((resolve) => setTimeout(resolve, 1_000, "still running"));
+      expect(await Promise.race([server.closed, waited])).toBe("still running");
+      expect(server.existing()).toEqual(expect.arrayContaining(await server.databases()));
+      expect(await server.files()).toEqual(copies);
+
+      await server.release();
+      if (client === "waits") {
+        const response = await answer;
+        expect(response.status).toBe(200);
+        expect((await response.json()).procedures.length).toBeGreaterThan(0);
+      }
+      await server.expectCleanExit(0);
+    });
+  }
+
+  serverTest("cleans up when signalled while it is still starting", async ({ start }) => {
+    const server = await start();
     await expect.poll(server.databases, { intervals: [5], timeout: 15_000 }).toHaveLength(1);
-    server.child.kill("SIGTERM");
-    server.child.kill("SIGINT");
+    server.signal("SIGTERM");
+    server.signal("SIGINT");
     await server.expectCleanExit(0);
     expect(server.output()).not.toContain("on http://");
   });
 
-  test("cleans up when its port is taken or invalid", async () => {
+  for (const hold of ["creation", "drop"] as const) {
+    serverTest(`its group can be signalled during a database's ${hold}`, async ({ start }) => {
+      const server = await start({}, hold);
+      if (hold === "drop") {
+        await server.url();
+        server.signal("SIGTERM");
+      }
+      await server.held();
+      expect(server.existing()).toEqual(expect.arrayContaining(await server.databases()));
+      server.signal("SIGTERM");
+      server.signal("SIGINT");
+      await server.release();
+      await server.expectCleanExit(0);
+    });
+  }
+
+  serverTest("drops a database whose creation committed but failed", async ({ start }) => {
+    const server = await start({ LOSE_CREATION: "1" });
+    await server.expectCleanExit(1);
+    expect(server.output()).toContain("psql exited with 1");
+  });
+
+  serverTest("cleans up when its port is taken or invalid", async ({ start }) => {
     const occupant = createServer();
     const port = new URL(await listenOnLoopback(occupant)).port;
     try {
