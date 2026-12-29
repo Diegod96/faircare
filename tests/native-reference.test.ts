@@ -7,7 +7,6 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { DuckDBInstance } from "@duckdb/node-api";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { packNative } from "../src/cli/native-packer.js";
 import { admitNative } from "../src/cli/native-release.js";
 import { rows } from "../src/server/compare.js";
 import { createDb, withConnection } from "../src/server/db.js";
@@ -25,6 +24,7 @@ import {
 import type { CompareQuery } from "../src/shared/schemas.js";
 import { buildWorkedFixture } from "./fixtures/worked-comparison/build-fixture.js";
 import { memoryCatalog } from "./native-catalog.js";
+import { packSmall } from "./native-fixture.js";
 import {
   answerCase,
   comparePath,
@@ -34,8 +34,6 @@ import {
 } from "./parity/fixture.js";
 
 const TIMEOUT = 120_000;
-/** Small blocks, but one drug's generated billing choices must fit. */
-const LIMITS = { block_rows: 8, block_bytes: 64_000 };
 const SEEDS = [1, 2, 3];
 const REQUESTS = { comparisons: 250, searches: 200, provenance: 120, briefs: 30 };
 
@@ -312,7 +310,7 @@ describe.each(SEEDS)("generated snapshot %i", (seed) => {
       JSON.stringify(PARITY_LOOKUP_FAILURES),
     );
     const root = join(scratch, "releases");
-    const digest = await packNative(snapshot, root, LIMITS);
+    const digest = await packSmall(snapshot, root);
     const catalog = memoryCatalog();
     await admitNative(catalog, root, digest, null);
     reference = duckDbReader(db, snapshot);

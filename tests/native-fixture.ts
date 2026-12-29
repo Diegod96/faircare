@@ -15,8 +15,8 @@ import {
 } from "../src/server/native-format.js";
 import { sha256Hex } from "../src/server/release-format.js";
 
-/** Small enough that codes span blocks and both limits cut some, yet one drug's choices fit. */
-export const NATIVE_TEST_LIMITS = { block_rows: 8, block_bytes: 6_000 };
+/** Small enough that codes span blocks, both limits cut some, and one drug's choices exceed them. */
+export const NATIVE_TEST_LIMITS = { block_rows: 8, block_bytes: 3_000 };
 export const packSmall = (snapshot: Snapshot, root: string) =>
   packNative(snapshot, root, NATIVE_TEST_LIMITS);
 

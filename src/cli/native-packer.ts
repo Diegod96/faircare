@@ -17,8 +17,7 @@ import {
   writeFileSync,
   writeSync,
 } from "node:fs";
-import { join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { basename, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { DuckDBConnection } from "@duckdb/node-api";
 import { MEASURES_SQL } from "../server/catalog.js";
@@ -31,6 +30,7 @@ import {
   type BlockFile,
   buildTree,
   type CodeEntry,
+  MAX_BLOCK_BYTES,
   MAX_FILE_BYTES,
   NATIVE_COLUMNS,
   NATIVE_FORMAT,
@@ -112,7 +112,7 @@ async function checkColumns(conn: DuckDBConnection) {
 
 /**
  * Streams rows to `<kind>.ndjson`, holding one block and one DuckDB chunk. A block ends at either
- * limit or when `group` changes. `onBlock` gets each block with the rows as the query gave them.
+ * limit or when `group` changes, so a row larger than `block_bytes` gets a block of its own. `onBlock` gets each block with the rows as the query gave them.
  */
 async function writeBlocks(
   dir: string,
@@ -153,8 +153,8 @@ async function writeBlocks(
         const values = line(row);
         if (values.length !== NATIVE_COLUMNS[kind].length) throw new Error(`Bad ${kind} row`);
         const data = Buffer.from(`${JSON.stringify(values)}\n`);
-        if (data.length > block_bytes) {
-          throw new Error(`One ${kind} row exceeds ${block_bytes} bytes`);
+        if (data.length > MAX_BLOCK_BYTES) {
+          throw new Error(`One ${kind} row exceeds ${MAX_BLOCK_BYTES} bytes`);
         }
         const next = group(row);
         if (next !== current || lines.length === block_rows || size + data.length > block_bytes) {
@@ -435,7 +435,8 @@ export async function packNative(
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+// By name, because a bundle gives this module the URL of the script that includes it.
+if (/^native-packer\.[jt]s$/.test(basename(process.argv[1] ?? ""))) {
   const [dataDir, root] = process.argv.slice(2);
   if (!dataDir || !root) throw new Error("usage: native-packer.ts <data directory> <release root>");
   console.log(await packNative(loadManifest(dataDir), root));

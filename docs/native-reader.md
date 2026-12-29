@@ -26,7 +26,7 @@ The [reader contract](release-parity.md#reader-contract) applies in full: one ge
 
 **A missing code is proven missing.** The catalog is a tree of rows, 32 entries to each, in which every row carries the hashes of the rows below and the manifest carries the root's. The path to a code proves its entry, or proves that the neighbours have nothing between them. A deleted or edited row on that path is a 503 and never an empty answer. A damaged row elsewhere doesn't affect the request.
 
-**Bounds.** A block is at most 8 MiB, a JSON file 128 MiB, and one request reads at most 256 MiB, checked before reading. A catalog statement gets 15 seconds. These are guesses that suit the fixtures; set them from a measured pack.
+**Bounds.** A block closes at 4,096 rows or 512 KiB. A row that is larger gets a block of its own, up to 8 MiB. A JSON file is at most 128 MiB, and one request reads at most 256 MiB, checked before reading. A catalog statement gets 15 seconds. These are guesses that suit the fixtures; set them from a measured pack.
 
 **Cancellation.** After the client leaves, no further statement or file read starts, and the answer is the usual 503. The signal is also passed to the catalog client, so a driver that can cancel a statement should. If it can't, the request still ends, but the statement may run on. A long search checks between query words.
 
@@ -60,7 +60,7 @@ A release is `<root>/<digest>/`, where the digest is the SHA-256 of `manifest.js
 | `first-codes.json` | Each file's first 100 codes, which is enough for the capped list of any set of files |
 | `pickers.json`, `sources.json`, `quality.json` | Payers and measures; files, campuses and assistance policies; quality rows |
 
-The packer refuses a snapshot it could not reproduce exactly: other column types, repeated IDs, rates or codes without an item, codes with a NUL character, text that a response cannot show, a missing lookups file, or a row larger than a block. It also refuses a snapshot that changes while it is packed. Nothing is left behind.
+The packer refuses a snapshot it could not reproduce exactly: other column types, repeated IDs, rates or codes without an item, codes with a NUL character, text that a response cannot show, a missing lookups file, or a row larger than 8 MiB. It also refuses a snapshot that changes while it is packed. Nothing is left behind.
 
 ## Publication
 
@@ -84,7 +84,7 @@ FAIRCARE_PARITY_PG=<container> pnpm vitest run tests/native --maxWorkers=1
 
 Start the container as described in [Release parity](release-parity.md#candidate-reader). With it, every seventh hand-worked case runs on Postgres and the rest on the stand-in only.
 
-The process test blocks every DuckDB module and also lists the libraries that the process really loaded. Its positive controls show that the block stops each kind of import, that the list names DuckDB when the block is off and DuckDB is loaded, and that the server alone loads none.
+The process test first traces everything that `routes.ts`, the reader and the publisher can load, packages and lazy imports included, and finds no DuckDB. The same trace finds it from `app.ts`. The test then blocks every DuckDB module and lists the libraries that the process really loaded. Its positive controls show that the block stops each kind of import, that the list names DuckDB when the block is off and DuckDB is loaded, and that the server alone loads none.
 
 `FAIRCARE_PARITY_READER=native`, together with `FAIRCARE_PARITY_PG`, runs the [browser suite](browser-tests.md) on this reader. Only tests read it.
 

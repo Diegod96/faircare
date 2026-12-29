@@ -18,7 +18,6 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { packNative } from "../src/cli/native-packer.js";
 import {
   activateNative,
   admitNative,
@@ -96,13 +95,11 @@ describe("pack", () => {
     }
   });
 
-  it("publishes nothing when a row exceeds the block limit", async () => {
-    const root = mkdtempSync(join(packed, "refused-"));
-    const limits = { block_rows: 8, block_bytes: 3_000 };
-    await expect(packNative(loadManifest(SNAPSHOT_DIR), root, limits)).rejects.toThrow(
-      "One lists row exceeds 3000 bytes",
-    );
-    expect(readdirSync(root)).toEqual([]);
+  it("gives a row that is larger than a block one of its own", async () => {
+    const { limits } = await verifyNative(packed, DIGEST);
+    const { blocks } = JSON.parse(readFileSync(join(packed, DIGEST, "search.json"), "utf8"));
+    const large = blocks.filter(([, bytes]: number[]) => Number(bytes) > limits.block_bytes);
+    expect(large.map((block: unknown[]) => block[3])).toEqual([1]);
   });
 
   const { mrf_sources, mrf_to_ccn, item_codes } = PARITY_TABLES;
@@ -113,6 +110,15 @@ describe("pack", () => {
       "is BIGINT, not VARCHAR",
       {
         mrf_to_ccn: { ...mrf_to_ccn, columns: { ...mrf_to_ccn.columns, ccn: "BIGINT" } },
+      },
+    ],
+    [
+      "One rights row exceeds 8388608 bytes",
+      {
+        item_codes: {
+          ...item_codes,
+          rows: [...item_codes.rows, ["F2", "CPT", "9", "CPT", "x".repeat(MAX_BLOCK_BYTES), "x"]],
+        },
       },
     ],
     [

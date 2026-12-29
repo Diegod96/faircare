@@ -5,7 +5,8 @@
  */
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
@@ -116,6 +117,59 @@ function same(request: ParityCase, answer: Answer | undefined, expected: ParityR
   expect(answer?.headers, request.path).toMatchObject(expected.headers);
   expect(answer?.engines).toEqual([]);
 }
+
+/**
+ * Everything that `code` can load, packages included, whether by import, a lazy import() or
+ * require(): the DuckDB paths, and whatever opens a native library.
+ */
+async function trace(code: string) {
+  // tsx runs on esbuild, so this needs no dependency of its own.
+  const { build } = createRequire(realpathSync("node_modules/tsx/package.json"))("esbuild");
+  const { metafile } = await build({
+    stdin: { contents: code, resolveDir: import.meta.dirname, loader: "ts" },
+    ...{ bundle: true, write: false, metafile: true, platform: "node", format: "esm" },
+    ...{ logLevel: "silent", external: ["*.node", "@duckdb/*"] },
+  });
+  const inputs = metafile.inputs as Record<string, { imports: { path: string }[] }>;
+  const files = Object.keys(inputs);
+  const paths = [...files, ...Object.values(inputs).flatMap((i) => i.imports.map((m) => m.path))];
+  const source = (file: string) => (file === "<stdin>" ? code : readFileSync(file, "utf8"));
+  return {
+    files: files.length,
+    duckdb: [...new Set(paths.filter((path) => path.includes("@duckdb/")))],
+    native: [
+      ...paths.filter((path) => path.endsWith(".node")),
+      ...files.filter((file) => /\bdlopen\s*\(/.test(source(file))),
+    ],
+  };
+}
+
+it(
+  "reaches no DuckDB from the request entry, through any package or lazy import",
+  async () => {
+    const server = await trace(`
+      export * from "../src/server/routes.js";
+      export * from "../src/server/native-reader.js";
+      export * from "../src/cli/native-release.js";`);
+    expect(server).toMatchObject({ duckdb: [], native: [] });
+    // Hono, zod and LangChain were really followed.
+    expect(server.files).toBeGreaterThan(1_000);
+
+    for (const code of [
+      'export * from "../src/server/app.js"',
+      'export const later = () => import("@duckdb/node-api")',
+      'export const later = () => require("@duckdb/node-api")',
+      'export const later = () => import("../src/server/release-reader.js")',
+    ]) {
+      expect((await trace(code)).duckdb, code).toEqual(["@duckdb/node-api"]);
+    }
+    const addon = await trace('export const later = () => require("./some-engine.node")');
+    expect(addon.native).toEqual(["./some-engine.node"]);
+    const direct = await trace('export const later = () => process.dlopen({ exports: {} }, "x")');
+    expect(direct.native).toEqual(["<stdin>"]);
+  },
+  TIMEOUT,
+);
 
 it.each(["../src/server/app.js", "../src/cli/native-packer.js", "@duckdb/node-api"])(
   "the trap stops %s",

@@ -337,7 +337,8 @@ export async function readBlocks(
   const isWhole = (size: number) => size === manifest.files[name].bytes;
   await readFrom(location, name, isWhole, async (read) => {
     for (const [i, [offset, bytes, sha256, rows]] of blocks.entries()) {
-      if (bytes > block_bytes || rows > block_rows) {
+      // A row cannot be split, so one alone may be larger. BlockSchema bounds that too.
+      if ((bytes > block_bytes && rows > 1) || rows > block_rows) {
         throw new ReleaseUnavailableError("A block exceeds the release limits");
       }
       const lines = parseLines(verified(await read(offset, bytes), sha256));
