@@ -218,9 +218,15 @@ type Entry = {
 
 /**
  * A chunk's lowercased codes and descriptions, a newline after each. Entry `i` of the chunk starts
- * at `starts[i]`, and its description after the newline at `codeEnds[i]`.
+ * at `starts[i]`, and its description after the newline at `codeEnds[i]`. `codeLetters` holds the
+ * letters of each code, or 0 if it is not ASCII.
  */
-type ChunkText = { text: string; starts: Uint32Array; codeEnds: Uint32Array };
+type ChunkText = {
+  text: string;
+  starts: Uint32Array;
+  codeEnds: Uint32Array;
+  codeLetters: Int32Array;
+};
 /** The words of entry `i` of the chunk are `numbers` from `starts[i]` to `starts[i + 1]`. */
 type ChunkWords = { numbers: Uint32Array; starts: Uint32Array };
 type Chunk = { first: number; end: number; text?: ChunkText; words?: ChunkWords };
@@ -262,6 +268,7 @@ function textOf({ entries }: SearchIndex, chunk: Chunk) {
   if (chunk.text) return chunk.text;
   const starts = new Uint32Array(chunk.end - chunk.first + 1);
   const codeEnds = new Uint32Array(chunk.end - chunk.first);
+  const codeLetters = new Int32Array(chunk.end - chunk.first);
   const fields: string[] = [];
   let at = 0;
   for (let i = 0; i < codeEnds.length; i++) {
@@ -270,10 +277,11 @@ function textOf({ entries }: SearchIndex, chunk: Chunk) {
     const rest = lower(description ?? "");
     fields.push(code, rest);
     codeEnds[i] = at + code.length;
+    codeLetters[i] = isAscii(code) ? letters(code) : 0;
     at += code.length + rest.length + 2;
     starts[i + 1] = at;
   }
-  chunk.text = { text: `${fields.join("\n")}\n`, starts, codeEnds };
+  chunk.text = { text: `${fields.join("\n")}\n`, starts, codeEnds, codeLetters };
   return chunk.text;
 }
 
@@ -298,14 +306,6 @@ function wordsOf({ entries, words, ids }: SearchIndex, chunk: Chunk) {
 
 const chunkOf = ({ chunks }: SearchIndex, position: number) =>
   chunks[Math.floor(position / CHUNK)] as Chunk;
-
-/** The lowercased code of an entry whose chunk has its text. */
-function lowerCodeOf(index: SearchIndex, position: number) {
-  const chunk = chunkOf(index, position);
-  const { text, starts, codeEnds } = textOf(index, chunk);
-  const i = position - chunk.first;
-  return text.slice(starts[i], codeEnds[i]);
-}
 
 /** Adds the entries of a chunk whose search text holds `needle`, which is not empty. */
 function findIn({ text, starts }: ChunkText, needle: string, found: Set<number>, first: number) {
@@ -455,9 +455,14 @@ async function wordMeans(
   for (let word = 0; word < count; word++) {
     const text = words[word] as string;
     const mask = letters(text);
-    for (const [id, token] of distinct.entries()) {
+    for (let id = 0; id < distinct.length; id++) {
       if (turn.isOver()) await turn.next();
-      const bound = jaroBound(token.length, masks[id] as number, text.length, mask);
+      const bound = jaroBound(
+        (distinct[id] as string).length,
+        masks[id] as number,
+        text.length,
+        mask,
+      );
       if (bound < BONUS_FROM - EPS) continue;
       const score = (similar[id] as (second: string) => number)(text);
       scores[id * count + word] = score;
@@ -471,12 +476,19 @@ async function wordMeans(
     const chunk = chunkOf(index, position);
     const { numbers, starts } = chunk.words as ChunkWords;
     const i = position - chunk.first;
-    const own = numbers.subarray(starts[i], starts[i + 1]);
-    if (!own.some((word) => isHot[word])) return 0;
+    const end = starts[i + 1] as number;
+    const from = starts[i] as number;
+    // Most procedures end here, so these loops make nothing and call nothing.
+    let hot = from;
+    while (hot < end && !isHot[numbers[hot] as number]) hot++;
+    if (hot === end) return 0;
     let cap = 0;
     for (let id = 0; id < best.length; id++) {
       let score = 0;
-      for (const word of own) score = Math.max(score, scores[id * count + word] as number);
+      for (let at = from; at < end; at++) {
+        const known = scores[id * count + (numbers[at] as number)] as number;
+        if (known > score) score = known;
+      }
       best[id] = score;
     }
     for (const id of order) cap += Math.max(best[id] as number, BONUS_FROM);
@@ -484,7 +496,7 @@ async function wordMeans(
     for (let id = 0; id < best.length; id++) {
       // A word that was not scored cannot beat 0.7.
       if ((best[id] as number) >= BONUS_FROM) continue;
-      for (const word of own) {
+      for (const word of numbers.subarray(from, end)) {
         const at = id * count + word;
         if ((scores[at] as number) < 0) {
           scores[at] = (similar[id] as (second: string) => number)(words[word] as string);
@@ -607,8 +619,7 @@ export async function searchProcedures(
   if (!unmatched.length) return ranking.kept;
 
   const queryTokens = tokens(q);
-  for (const position of unmatched) {
-    const chunk = chunkOf(index, position);
+  for (const chunk of index.chunks) {
     if (chunk.words) continue;
     if (turn.isDue()) await turn.next();
     wordsOf(index, chunk);
@@ -630,12 +641,14 @@ export async function searchProcedures(
   const similarCode = prepareJaro(q);
   const codeMask = isAscii(q) ? letters(q) : undefined;
   /** The most that a code can score, or 1 where the letters cannot tell. */
-  const codeBound = (code: string) => {
-    if (codeMask === undefined || !isAscii(code)) return 1;
-    const jaro = jaroBound(q.length, codeMask, code.length, letters(code));
+  const codeBound = (length: number, mask: number) => {
+    if (codeMask === undefined || !mask) return 1;
+    if (!(codeMask & mask)) return 0;
+    const jaro = jaroBound(q.length, codeMask, length, mask);
     return (jaro < BONUS_FROM - EPS ? jaro : jaro + 0.4 * (1 - jaro)) + EPS;
   };
-  for (const [i, position] of unmatched.entries()) {
+  for (let i = 0; i < unmatched.length; i++) {
+    const position = unmatched[i] as number;
     if (turn.isOver()) await turn.next();
     // The lowest score that can still enter the result. Equal ones can, by the order of ties.
     const last = ranking.kept.length === query.limit ? ranking.kept.at(-1) : undefined;
@@ -647,12 +660,18 @@ export async function searchProcedures(
       labelMeans.set(label, known);
       fuzzy = Math.max(fuzzy, known);
     }
-    const lowerCode = lowerCodeOf(index, position);
+    const chunk = chunkOf(index, position);
+    const { text, starts, codeEnds, codeLetters } = textOf(index, chunk);
+    const at = position - chunk.first;
+    const start = starts[at] as number;
+    const length = (codeEnds[at] as number) - start;
     // A query over ten times as long as a code scores at most 0.7, which is too little to count.
     // Twenty, because a code point can take two units.
-    if (q.length <= 20 * lowerCode.length) {
-      const bound = codeBound(lowerCode);
-      if (bound > fuzzy && bound >= floor - EPS) fuzzy = Math.max(fuzzy, similarCode(lowerCode));
+    if (q.length <= 20 * length) {
+      const bound = codeBound(length, codeLetters[at] as number);
+      if (bound > fuzzy && bound >= floor - EPS) {
+        fuzzy = Math.max(fuzzy, similarCode(text.slice(start, start + length)));
+      }
     }
     if (fuzzy >= FUZZY_MIN) ranking.add(found(position, fuzzy * 0.8));
   }
