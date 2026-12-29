@@ -7,6 +7,7 @@ import { createHash } from "node:crypto";
 import {
   closeSync,
   copyFileSync,
+  fstatSync,
   fsyncSync,
   lstatSync,
   mkdirSync,
@@ -41,6 +42,7 @@ import {
   type BlockKind,
   type BlockRow,
   type CodeRow,
+  MAX_MANIFEST_BYTES,
   manifestText,
   parseReleaseManifest,
   RELEASE_COPIES,
@@ -556,6 +558,9 @@ export async function verifyRelease(root: string, digest: string): Promise<Relea
   for (const { name } of found) names.delete(name);
   if (names.size > 0) throw new Error(`Missing release files: ${[...names].join(", ")}`);
 
+  if (lstatSync(join(dir, "manifest.json")).size > MAX_MANIFEST_BYTES) {
+    throw new Error("The release manifest is too large");
+  }
   const bytes = readFileSync(join(dir, "manifest.json"));
   // Decoding hides invalid bytes, so hash first.
   if (sha256Hex(bytes) !== digest) throw new Error("Release manifest does not match its digest");
@@ -599,9 +604,14 @@ export async function verifyRelease(root: string, digest: string): Promise<Relea
     let last: readonly unknown[] | undefined;
     const fd = openSync(join(dir, `${kind}.ndjson`), "r");
     try {
+      const { size } = fstatSync(fd);
       for (let block = blocks[id]; block?.kind === kind; block = blocks[++id]) {
         if (block.block_id !== id || block.byte_offset !== total.bytes) {
           throw new Error(`${kind} block ${id} leaves a gap or overlaps`);
+        }
+        // Before allocating for a length the file cannot hold.
+        if (block.byte_length > size - block.byte_offset) {
+          throw new Error(`${kind} block ${id} is damaged`);
         }
         const data = Buffer.alloc(block.byte_length);
         const read = readSync(fd, data, 0, data.length, block.byte_offset);

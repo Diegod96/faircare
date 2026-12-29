@@ -18,6 +18,7 @@ import { readProvenanceRows } from "./provenance.js";
 import {
   BLOCK_COLUMNS,
   type BlockKind,
+  MAX_MANIFEST_BYTES,
   parseReleaseManifest,
   type RELEASE_COPIES,
   type ReleaseManifest,
@@ -100,9 +101,6 @@ const stoppable = (conn: DuckDBConnection, signal: AbortSignal) =>
     },
   });
 
-/** Format v1 manifests have fixed keys and take about 3 KB. Checked before anything is allocated. */
-const MAX_MANIFEST_BYTES = 64 * 1024;
-
 type Location = { root: string; digest: string; signal?: AbortSignal };
 
 /** Opens a regular file that is really inside the release, and gives `use` its exact reads. */
@@ -136,6 +134,10 @@ async function readFrom<T>(
     }
     result = await use(async (offset, bytes) => {
       checkAbort(signal);
+      // Before allocating for a length the file cannot hold.
+      if (bytes > stat.size - offset) {
+        throw new ReleaseUnavailableError("A release file is truncated");
+      }
       const data = Buffer.alloc(bytes);
       const { bytesRead } = await file.read(data, 0, bytes, offset);
       checkAbort(signal);

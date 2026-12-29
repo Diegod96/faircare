@@ -91,6 +91,10 @@ Block IDs run from 0 across the kinds in `BLOCK_KINDS` order. Offsets are relati
 
 Both limits are hard. A row whose encoded line, including its `\n`, is larger than `block_bytes` fails the pack before anything is published. A line of exactly `block_bytes` is allowed.
 
+`manifest.json` is at most 65,536 bytes of UTF-8, final newline included. Pack, verify, load and the reader all refuse a larger one, so it is never published. The reader checks the stored manifest after the catalog query returns it, so this does not bound what Postgres sends.
+
+A block's range must fit in the file that was opened, checked before memory is allocated for it. That is no limit on memory: `limits` come from the release itself, and there is no fixed limit on a file's size, on all the blocks one request reads, or on decoded Parquet.
+
 Uncompressed blocks keep the bytes independent of the zlib build. They are too large for real data, so a capacity run needs a compressed format v2.
 
 ## Lanes

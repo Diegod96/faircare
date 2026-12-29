@@ -213,8 +213,14 @@ export const sha256Hex = (data: string | Uint8Array) =>
 export const manifestText = (manifest: ReleaseManifest) =>
   `${JSON.stringify(ReleaseManifestSchema.parse(manifest), null, 2)}\n`;
 
-/** Rejects a manifest whose bytes do not match the digest that names it, or of another format. */
+/** For manifest.json as UTF-8, with its final newline. Its keys are fixed and take about 3 KB. */
+export const MAX_MANIFEST_BYTES = 64 * 1024;
+
+/** Rejects a manifest that is too large, does not match the digest that names it, or has another format. */
 export function parseReleaseManifest(text: string, digest: string): ReleaseManifest {
+  if (Buffer.byteLength(text) > MAX_MANIFEST_BYTES) {
+    throw new ReleaseUnavailableError("The release manifest is too large");
+  }
   if (sha256Hex(text) !== digest) {
     throw new ReleaseUnavailableError("Release manifest does not match its digest");
   }
