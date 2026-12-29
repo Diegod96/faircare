@@ -133,6 +133,7 @@ const ROUTES = {
   health: "health",
   catalog: "catalog: blank",
   compare: "compare: worked example",
+  unlisted: "compare: unknown code",
   provenance: "provenance: whole snapshot",
   interpret: "interpret: cash and setting",
   brief: "brief: insured",

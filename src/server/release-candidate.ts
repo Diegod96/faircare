@@ -369,16 +369,25 @@ SELECT publication_id, digest, ${expected === null ? "NULL" : "$4"} FROM moved`,
 const GATE_FIELDS = POLICY.strict_match_fields.filter(
   (f) => f !== "code_type" && f !== "billing_code",
 );
+/**
+ * Loads the rows read so far once their blocks reach this many bytes. A trigger, not a cap: a block
+ * is verified whole, so a batch also holds all of the block that crosses it, and only the release's
+ * own `block_bytes` limits that one.
+ */
+const BATCH_BYTES = 256 * 1024;
 type BlockRecord<K extends BlockKind> = Record<keyof (typeof BLOCK_COLUMNS)[K], unknown>;
 
-/** Counts the code's excluded rates over every payer. The first failing rule wins, as in SQL. */
-function countExclusions(eligibility: BlockRecord<"eligibility">[], query: CompareQuery) {
+/** Adds one batch of the code's excluded rates to `counts`. The first failing rule wins, as in SQL. */
+function countExclusions(
+  counts: Map<string, number>,
+  eligibility: BlockRecord<"eligibility">[],
+  query: CompareQuery,
+) {
   const relaxed: readonly string[] = query.tier === "relaxed" ? query.relaxed_dimensions : [];
   const requested = {
     ...query,
     code_set_signature: `${query.code_type}:${query.billing_code}`,
   };
-  const counts = new Map<string, number>();
   for (const row of eligibility) {
     if (row.code_type !== query.code_type || row.billing_code !== query.billing_code) continue;
     const mismatch = GATE_FIELDS.find((f) => !relaxed.includes(f) && row[f] !== requested[f]);
@@ -386,9 +395,6 @@ function countExclusions(eligibility: BlockRecord<"eligibility">[], query: Compa
     if (typeof reason !== "string") continue;
     counts.set(reason, (counts.get(reason) ?? 0) + Number(row.rate_count));
   }
-  return [...counts]
-    .sort(([a], [b]) => compareText(a, b))
-    .map(([reason, count]) => ({ reason, count: BigInt(count) }));
 }
 
 /** Decodes a verified copy once, typed as the file has it. As in the snapshot views, only a column it lacks becomes a typed NULL. */
@@ -413,20 +419,16 @@ async function loadCopy(conn: DuckDBConnection, path: string, signal?: AbortSign
   await conn.run(`CREATE TEMP TABLE ${table} AS SELECT *${nulls} FROM ${source}`);
 }
 
-/** Creates a temporary table named after the block kind. */
-async function loadRows(conn: DuckDBConnection, kind: BlockKind, records: unknown[]) {
+/** Creates an empty temporary table named after the block kind, and returns what adds rows to it. */
+async function createTable(conn: DuckDBConnection, kind: BlockKind) {
+  const columns = Object.entries(BLOCK_COLUMNS[kind]);
+  await conn.run(`CREATE TEMP TABLE ${kind} (${columns.map((c) => c.join(" ")).join(", ")})`);
   const structure = Object.fromEntries(
-    Object.entries(BLOCK_COLUMNS[kind]).map(([column, type]) => [
-      column,
-      type === "VARCHAR[][]" ? [["VARCHAR"]] : type,
-    ]),
+    columns.map(([column, type]) => [column, type === "VARCHAR[][]" ? [["VARCHAR"]] : type]),
   );
-  await rows(
-    conn,
-    `CREATE TEMP TABLE ${kind} AS SELECT r.* FROM (
-      SELECT unnest(from_json_strict($records, ${sqlString(JSON.stringify([structure]))})) AS r)`,
-    { records: JSON.stringify(records) },
-  );
+  const insert = `INSERT INTO ${kind} SELECT r.* FROM (
+    SELECT unnest(from_json_strict($records, ${sqlString(JSON.stringify([structure]))})) AS r)`;
+  return (records: unknown[]) => rows(conn, insert, { records: JSON.stringify(records) });
 }
 
 // The tables the shared comparison reads. A price row carries its item, so each is its own item.
@@ -490,15 +492,23 @@ function openRelease(
   const byId = new Map(blocks.map((b) => [b.block_id, b]));
   const allOf = (kind: BlockKind) => blocks.filter((b) => b.kind === kind).map((b) => b.block_id);
 
-  // ponytail: holds every named block in memory. Fine for v1's small blocks; stream them for v2.
-  async function blockRows<K extends BlockKind>(kind: K, ids: Iterable<number>) {
+  /**
+   * Verifies every named block in full. `use` gets their rows in order, and each batch is dropped
+   * before the next is read. Nothing may be answered until this returns: a later block can fail.
+   */
+  async function readBlocks<K extends BlockKind>(
+    kind: K,
+    ids: Iterable<number>,
+    use: (records: BlockRecord<K>[]) => unknown,
+  ) {
     const columns = Object.keys(BLOCK_COLUMNS[kind]);
-    const records: BlockRecord<K>[] = [];
     const named = [...ids];
-    if (!named.length) return records;
+    if (!named.length) return;
     const isWhole = (size: number) => size === manifest.blocks[kind].bytes;
     await readFrom(location, `${kind}.ndjson`, isWhole, async (read) => {
-      for (const id of named) {
+      let records: BlockRecord<K>[] = [];
+      let bytes = 0;
+      for (const [at, id] of named.entries()) {
         const block = byId.get(id);
         if (block?.kind !== kind) throw new ReleaseUnavailableError("A code names a wrong block");
         const lines = parseLines(
@@ -513,9 +523,13 @@ function openRelease(
         for (const line of lines as unknown[][]) {
           records.push(Object.fromEntries(columns.map((c, i) => [c, line[i]])) as BlockRecord<K>);
         }
+        bytes += block.byte_length;
+        if (bytes < BATCH_BYTES && at < named.length - 1) continue;
+        await use(records);
+        records = [];
+        bytes = 0;
       }
     });
-    return records;
   }
 
   /**
@@ -569,8 +583,11 @@ function openRelease(
           rows(conn, MEASURES_SQL),
         ),
         read(["catalog-lists.parquet"], async (conn, _, path) => {
-          const payers = await blockRows("payers", allOf("payers"));
-          await loadRows(conn, "search", await blockRows("search", allOf("search")));
+          const payers: BlockRecord<"payers">[] = [];
+          await readBlocks("payers", allOf("payers"), (batch) => {
+            for (const row of batch) payers.push(row);
+          });
+          await readBlocks("search", allOf("search"), await createTable(conn, "search"));
           await conn.run(`CREATE TEMP TABLE catalog_procedures AS
             SELECT *, dense_rank() OVER (ORDER BY description)::INTEGER AS description_id FROM search;
             CREATE TEMP VIEW catalog_words AS ${WORD_INDEX_SQL};
@@ -597,11 +614,16 @@ function openRelease(
             block.line_of_business === query.line_of_business
           );
         });
-        const eligibility = await blockRows("eligibility", code?.eligibility_blocks ?? []);
-        await loadRows(conn, "prices", await blockRows("prices", priceBlocks));
+        const counts = new Map<string, number>();
+        await readBlocks("eligibility", code?.eligibility_blocks ?? [], (batch) =>
+          countExclusions(counts, batch, query),
+        );
+        await readBlocks("prices", priceBlocks, await createTable(conn, "prices"));
         await conn.run(PRICE_VIEWS.join(";"));
         const compared = await readComparisonRows(conn, files, query);
-        const excluded = countExclusions(eligibility, query);
+        const excluded = [...counts]
+          .sort(([a], [b]) => compareText(a, b))
+          .map(([reason, count]) => ({ reason, count: BigInt(count) }));
 
         const perFile = new Map(compared.prices.map((p) => [p.mrf_id, p.eligible_row_count]));
         const counted = [...perFile.values(), ...excluded.map((e) => e.count)];
@@ -621,7 +643,7 @@ function openRelease(
               c.billing_code === (query.billing_code ?? c.billing_code),
           )
           .flatMap((c) => c.rights_blocks);
-        await loadRows(conn, "rights", await blockRows("rights", new Set(rightsBlocks)));
+        await readBlocks("rights", new Set(rightsBlocks), await createTable(conn, "rights"));
         await conn.run(RIGHTS_VIEWS.join(";"));
         return readProvenanceRows(conn, { ...manifest.snapshot, ...files }, query);
       }),
