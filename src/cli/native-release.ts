@@ -15,6 +15,7 @@ import {
   CodeEntrySchema,
   compareCodes,
   MAX_BLOCK_BYTES,
+  MAX_NODE_BYTES,
   NATIVE_COLUMNS,
   NATIVE_FILES,
   type NativeManifest,
@@ -64,6 +65,9 @@ async function readTree(location: Location, manifest: NativeManifest) {
     if (last && compareCodes(last, entry) >= 0) fail("codes are unsorted or repeated");
   }
   const { nodes, catalog } = buildTree(entries);
+  if (nodes.some(({ body }) => Buffer.byteLength(body) > MAX_NODE_BYTES)) {
+    fail("a catalog row is too large");
+  }
   if (JSON.stringify(catalog) !== JSON.stringify(manifest.catalog)) {
     fail("the code entries do not match the manifest");
   }
@@ -279,7 +283,8 @@ export async function isNativePublished(
   checkIds(publication, expected);
   const [receipt] = await ask(
     client,
-    "SELECT digest, replaced FROM native_publications WHERE publication_id = $1",
+    // One character more than an ID can have, so a longer one still differs from every ID.
+    "SELECT digest, left(replaced, 201) AS replaced FROM native_publications WHERE publication_id = $1",
     [publication],
   );
   if (receipt && (receipt.digest !== digest || receipt.replaced !== expected)) {
@@ -313,10 +318,17 @@ export async function activateNative(
   publication = digest,
 ) {
   checkIds(publication, expected);
-  const [stored] = await ask(client, "SELECT manifest FROM native_releases WHERE digest = $1", [
-    digest,
-  ]);
-  if (!stored) throw new ReleaseUnavailableError("The catalog has no such release");
+  const [stored] = await ask(
+    client,
+    `SELECT manifest FROM native_releases
+WHERE digest = $1 AND octet_length(manifest) <= ${MAX_MANIFEST_BYTES}`,
+    [digest],
+  );
+  if (!stored) {
+    throw new ReleaseUnavailableError(
+      "The catalog has no such release, or its manifest is too large",
+    );
+  }
   const { snapshot, catalog } = parseNativeManifest(String(stored.manifest), digest);
   const move =
     expected === null

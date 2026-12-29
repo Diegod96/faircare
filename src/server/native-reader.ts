@@ -14,6 +14,7 @@ import {
   FIND_CODES_SQL,
   findCode,
   GATE_FIELDS,
+  MAX_NODES_BYTES,
   MAX_REQUEST_BYTES,
   NATIVE_COLUMNS,
   type NativeJson,
@@ -31,8 +32,14 @@ import {
   searchProcedures,
   wellFormed,
 } from "./native-search.js";
-import { all, type CatalogClient, checkAbort } from "./release-files.js";
-import { ReleaseUnavailableError, sha256Hex } from "./release-format.js";
+import {
+  all,
+  CancelledError,
+  type CatalogClient,
+  checkAbort,
+  type Location,
+} from "./release-files.js";
+import { MAX_MANIFEST_BYTES, ReleaseUnavailableError, sha256Hex } from "./release-format.js";
 import type { Release, ReleaseReader } from "./release-reader.js";
 import {
   type ComparisonRows,
@@ -90,17 +97,52 @@ async function guard<T>(work: () => Promise<T>): Promise<T> {
   }
 }
 
+type IndexBuild = {
+  digest: string;
+  /** Requests that wait for it now. */
+  waiting: number;
+  isDone: boolean;
+  stop: AbortController;
+  /**
+   * `usable` holds the entries whose billing choices had the right shape. Their bytes are still
+   * verified on every request, so the shape cannot have changed.
+   */
+  result: Promise<{ index: SearchIndex; blocks: Block[]; usable: Set<object> }>;
+};
+
+/** Has a signal of its own, because the request that starts it can leave before the others. */
+function startIndex(location: Location, manifest: NativeManifest): IndexBuild {
+  const stop = new AbortController();
+  const { signal } = stop;
+  const build = async () => {
+    const { blocks, rows } = await readJson(
+      { location: { ...location, signal }, manifest },
+      "search.json",
+    );
+    const index = await buildSearchIndex(rows, () => checkAbort(signal));
+    return { index, blocks, usable: new Set<object>() };
+  };
+  return { digest: location.digest, waiting: 0, isDone: false, stop, result: build() };
+}
+
+/** The result of shared work, unless this request's client leaves first. */
+function orCancelled<T>(work: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  if (!signal) return work;
+  return new Promise((resolve, reject) => {
+    const leave = () => reject(new CancelledError("The request was cancelled"));
+    signal.addEventListener("abort", leave, { once: true });
+    if (signal.aborted) leave();
+    work.then(resolve, reject).finally(() => signal.removeEventListener("abort", leave));
+  });
+}
+
 export function nativeReader(
   client: NativeCatalogClient,
   root: string,
   { queryTimeoutMs = QUERY_TIMEOUT_MS } = {},
 ): ReleaseReader {
   // The active release's verified procedures, never an answer. Its digest names its exact content.
-  // `usable` holds its entries whose billing choices had the right shape. Their bytes are still
-  // verified on every request, so the shape cannot have changed.
-  let indexed:
-    | { digest: string; index: SearchIndex; blocks: Block[]; usable: Set<object> }
-    | undefined;
+  let indexed: IndexBuild | undefined;
 
   return async (signal) => {
     const query = (sql: string, params?: unknown[]) =>
@@ -111,9 +153,15 @@ export function nativeReader(
       `SELECT r.digest, r.snapshot_id, r.manifest
 FROM native_active_release a
 JOIN native_publications p ON p.publication_id = a.publication_id AND p.digest = a.digest
-JOIN native_releases r ON r.digest = a.digest`,
+JOIN native_releases r ON r.digest = a.digest
+WHERE octet_length(r.manifest) <= ${MAX_MANIFEST_BYTES}
+  AND octet_length(r.snapshot_id) <= octet_length(r.manifest)`,
     );
-    if (!active) throw new ReleaseUnavailableError("No published release is active");
+    if (!active) {
+      throw new ReleaseUnavailableError(
+        "No published release is active, or its manifest is too large",
+      );
+    }
     const digest = String(active.digest);
     const manifest = parseNativeManifest(String(active.manifest), digest);
     if (active.snapshot_id !== manifest.snapshot.snapshot_id) {
@@ -121,7 +169,7 @@ JOIN native_releases r ON r.digest = a.digest`,
     }
     const files = { location: { root, digest, signal }, manifest };
 
-    let spent = 0;
+    let spent = Buffer.byteLength(String(active.manifest));
     const spend = (bytes: number) => {
       spent += bytes;
       if (spent > MAX_REQUEST_BYTES) {
@@ -141,12 +189,34 @@ JOIN native_releases r ON r.digest = a.digest`,
       await readBlocks(files, kind, named, use);
     };
     const codes = (keys: [type: string, code: string][]) =>
-      findCodes(query, digest, manifest, keys);
+      findCodes(query, digest, manifest, keys, spend);
+    /** One build per release, whoever needs it. It ends early only if they all leave. */
     const search = async () => {
-      if (indexed?.digest === digest) return indexed;
-      const { blocks, rows } = await json("search.json");
-      indexed = { digest, index: buildSearchIndex(rows), blocks, usable: new Set() };
-      return indexed;
+      if (indexed?.digest !== digest) {
+        spend(manifest.files["search.json"].bytes);
+        const started = startIndex({ root, digest }, manifest);
+        indexed = started;
+        const settled = (keep: boolean) => {
+          started.isDone = true;
+          if (!keep && indexed === started) indexed = undefined;
+        };
+        started.result.then(
+          () => settled(true),
+          () => settled(false),
+        );
+      }
+      const build = indexed;
+      build.waiting++;
+      try {
+        return await orCancelled(build.result, signal);
+      } finally {
+        build.waiting--;
+        if (!build.waiting && !build.isDone) {
+          build.stop.abort();
+          // At once, so that no later request joins a build that is being stopped.
+          if (indexed === build) indexed = undefined;
+        }
+      }
     };
     const read = <T>(work: () => Promise<T>) =>
       guard(async () => {
@@ -326,13 +396,24 @@ async function findCodes(
   digest: string,
   { catalog }: NativeManifest,
   keys: [type: string, code: string][],
+  spend: (bytes: number) => void,
 ): Promise<(CodeEntry | undefined)[]> {
   // Postgres text cannot hold NUL, so no loaded release has such a code.
   const possible = keys.filter((key) => !key.join("").includes("\0"));
   if (!possible.length) return keys.map(() => undefined);
   const wanted = possible.map(([code_type, billing_code]) => ({ code_type, billing_code }));
   const rows = await query(FIND_CODES_SQL, [digest, JSON.stringify(wanted), catalog.depth]);
-  const bodies = new Map(rows.map(({ body }) => [sha256Hex(String(body)), String(body)]));
+  let bytes = 0;
+  const bodies = new Map<string, string>();
+  for (const { body } of rows) {
+    bytes += Buffer.byteLength(String(body));
+    // The catalog withholds rows that are too large. That proves nothing about a code.
+    if (typeof body !== "string" || bytes > MAX_NODES_BYTES) {
+      throw new ReleaseUnavailableError("The catalog's rows for a code are too large");
+    }
+    bodies.set(sha256Hex(body), body);
+  }
+  spend(bytes);
   return keys.map((key) => (possible.includes(key) ? findCode(bodies, catalog, key) : undefined));
 }
 

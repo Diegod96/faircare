@@ -32,13 +32,18 @@ import {
   compareCodes,
   FIND_CODES_SQL,
   MAX_BLOCK_BYTES,
+  MAX_NODE_BYTES,
   NATIVE_FILES,
   nativeManifestText,
   parseNativeManifest,
 } from "../src/server/native-format.js";
 import { type NativeCatalogClient, nativeReader } from "../src/server/native-reader.js";
 import { POLICY_LOOKUPS_FILENAME } from "../src/server/policy-lookups.js";
-import { ReleaseUnavailableError, sha256Hex } from "../src/server/release-format.js";
+import {
+  MAX_MANIFEST_BYTES,
+  ReleaseUnavailableError,
+  sha256Hex,
+} from "../src/server/release-format.js";
 import type { ReleaseReader } from "../src/server/release-reader.js";
 import type { CatalogResult, ComparisonResult } from "../src/shared/schemas.js";
 import { buildWorkedFixture } from "./fixtures/worked-comparison/build-fixture.js";
@@ -347,6 +352,14 @@ describe("verification", () => {
       (dir) => editFile(join(dir, "prices.ndjson"), '"M1",100000,1]', '"M1","1000",1]'),
     ],
     [
+      "more code types than a request may look up",
+      { name: "every type", path: `${pinned}&billing_code=J0001` },
+      (dir) =>
+        editJson(dir, "code-types.json", (types) => {
+          for (let n = 0; n < 60; n++) types.push([`TYPE-${n}`, []]);
+        }),
+    ],
+    [
       "billing choices under another name",
       { name: "tie", path: "/api/catalog?q=00200" },
       (dir) => {
@@ -371,6 +384,18 @@ describe("verification", () => {
     await activateNative(forced, damaged, null);
     const { status, body } = await answerCase({ reader: nativeReader(forced, root) }, request);
     expect({ status, body }).toEqual(UNAVAILABLE);
+  });
+
+  it("rejects a code entry too large for a catalog row", async () => {
+    const large = deriveNative(root, DIGEST, (dir) => {
+      const path = join(dir, "codes.ndjson");
+      const lines = readFileSync(path, "utf8").trimEnd().split("\n");
+      const [type, code, ...rest] = JSON.parse(String(lines.at(-1)));
+      const last = JSON.stringify([type, code + "x".repeat(MAX_NODE_BYTES), ...rest]);
+      writeFileSync(path, [...lines.with(-1, last), ""].join("\n"));
+    });
+    await expect(verifyNative(root, large)).rejects.toThrow("a catalog row is too large");
+    await expect(loadNative(memoryCatalog(), root, large)).rejects.toThrow("too large");
   });
 
   it("accepts a consistent copy, so the rejections above come from the edits", async () => {
@@ -583,6 +608,51 @@ describe.each([
           await unavailable(worked);
           await unavailable(compareCode("00101"));
           await unavailable(compareCode("00102"));
+        },
+        TIMEOUT,
+      );
+
+      it(
+        "never gets catalog rows that are too large, nor takes them for missing codes",
+        async () => {
+          const { root, catalog } = release;
+          let largest = 0;
+          const seen: NativeCatalogClient = {
+            async query(sql, params) {
+              const result = await catalog.query(sql, params);
+              largest = Math.max(largest, JSON.stringify(result.rows).length);
+              return result;
+            },
+          };
+          reader = nativeReader(seen, root);
+          const unknown = compareCode("00101");
+          const absent = await answerCase({ reader }, unknown);
+          expect(absent).toMatchObject({ status: 200, body: { hospitals: [] } });
+          const intact = largest;
+          const grow = async (edit: typeof catalog.editNodes, text: string, by: number) => {
+            await edit(DIGEST, text, text + " ".repeat(by));
+            largest = 0;
+            return () => edit(DIGEST, text + " ".repeat(by), text);
+          };
+
+          // JSON allows the spaces, so only the size is wrong at first sight.
+          const node = await grow(catalog.editNodes, '["CPT","00100"', MAX_NODE_BYTES);
+          await unavailable(unknown);
+          await unavailable(worked);
+          await unavailable({ name: "provenance", path: `${pinned}&billing_code=00101` });
+          expect(largest).toBeLessThanOrEqual(intact);
+          expect(await status(reader, search)).toBe(200);
+          await node();
+          expect(await answerCase({ reader }, unknown)).toEqual(absent);
+
+          const manifest = await grow(catalog.editManifest, "fixture-1", MAX_MANIFEST_BYTES);
+          await unavailable({ name: "health", path: "/api/health" });
+          await unavailable(worked);
+          expect(largest).toBeLessThan(100);
+          await expect(activateNative(seen, DIGEST, DIGEST, "again")).rejects.toThrow("too large");
+          expect(largest).toBeLessThan(100);
+          await manifest();
+          expect(await answerCase({ reader }, unknown)).toEqual(absent);
         },
         TIMEOUT,
       );

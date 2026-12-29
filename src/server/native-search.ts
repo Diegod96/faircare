@@ -7,6 +7,25 @@ import { compareText } from "../shared/compare-text.js";
 import type { CatalogQuery, ShoppableCms70Config } from "../shared/schemas.js";
 
 const FUZZY_MIN = 0.72;
+/** How long a search may hold the thread before other requests get a turn. */
+const TURN_MS = 5;
+/** Similarities kept at once, of query words to the release's words: at most 32 MB. */
+const MAX_SIMILARITIES = 4_000_000;
+
+/** After a turn, I/O and timers run, and `check` may throw to stop. */
+function takeTurns(check: () => unknown) {
+  let end = performance.now() + TURN_MS;
+  let steps = 0;
+  return {
+    // The clock costs as much as a short step, so only every sixteenth looks at it.
+    isOver: () => ++steps % 16 === 0 && performance.now() >= end,
+    async next() {
+      await setImmediate();
+      check();
+      end = performance.now() + TURN_MS;
+    },
+  };
+}
 
 /** Text as a database receives it: UTF-8, in which a lone surrogate becomes U+FFFD. */
 export const wellFormed = (text: string) => Buffer.from(text).toString();
@@ -106,50 +125,113 @@ export function jaroWinkler(first: string, second: string): number {
 export type SearchRow = [string, string, string | null, number, number];
 
 /** One release's searchable procedures. Descriptions share few distinct words, so those are numbered. */
-export function buildSearchIndex(rows: readonly SearchRow[]) {
+export async function buildSearchIndex(rows: readonly SearchRow[], check: () => unknown) {
+  const turn = takeTurns(check);
   const ids = new Map<string, number>();
   const id = (word: string) => {
     const known = ids.get(word) ?? ids.size;
     ids.set(word, known);
     return known;
   };
-  const entries = rows.map(
-    ([code_type, billing_code, description, available_mrf_count, block]) => ({
+  const entries = [];
+  for (const [code_type, billing_code, description, available_mrf_count, block] of rows) {
+    if (turn.isOver()) await turn.next();
+    entries.push({
       ...{ code_type, billing_code, description, available_mrf_count, block },
       key: JSON.stringify([code_type, billing_code]),
       lowerCode: lower(billing_code),
       lowerDescription: lower(description ?? ""),
       words: tokens(description ?? "").map(id),
-    }),
-  );
+    });
+  }
   return { entries, words: [...ids.keys()] };
 }
-export type SearchIndex = ReturnType<typeof buildSearchIndex>;
+export type SearchIndex = Awaited<ReturnType<typeof buildSearchIndex>>;
 
-/** The first `limit` items in `order`, which must be total. */
-function top<T>(items: Iterable<T>, limit: number, order: (a: T, b: T) => number): T[] {
+/** Keeps the first `limit` of the items it is given in `order`, which must be total. */
+function createTop<T>(limit: number, order: (a: T, b: T) => number) {
   const kept: T[] = [];
-  for (const item of items) {
-    let at = kept.length;
-    while (at > 0 && order(item, kept[at - 1] as T) < 0) at--;
-    if (at === limit) continue;
-    kept.splice(at, 0, item);
-    if (kept.length > limit) kept.pop();
+  return {
+    kept,
+    add(item: T) {
+      let at = kept.length;
+      while (at > 0 && order(item, kept[at - 1] as T) < 0) at--;
+      if (at === limit) return;
+      kept.splice(at, 0, item);
+      if (kept.length > limit) kept.pop();
+    },
+  };
+}
+
+type Entry = SearchIndex["entries"][number];
+type Found = {
+  entry: Entry;
+  consumer_label: string | null;
+  cms70_category: string | null;
+  match_score: number;
+};
+
+/**
+ * Per entry, the sum over query words, in the query's order, of the best match among the words of
+ * its description. Adding in another order would change the last bits. A query with more distinct
+ * words than fit in memory at once is taken in parts.
+ */
+async function sumSimilarities(
+  { words }: SearchIndex,
+  entries: readonly Entry[],
+  queryTokens: readonly string[],
+  turn: ReturnType<typeof takeTurns>,
+) {
+  const sums = new Float64Array(entries.length);
+  const most = Math.max(1, Math.floor(MAX_SIMILARITIES / Math.max(1, words.length)));
+  for (let next = 0; next < queryTokens.length; ) {
+    const distinct = new Map<string, number>();
+    const order: number[] = [];
+    for (; next < queryTokens.length; next++) {
+      const token = queryTokens[next] as string;
+      const id = distinct.get(token) ?? distinct.size;
+      if (id === most) break;
+      distinct.set(token, id);
+      order.push(id);
+    }
+    const scores = new Float64Array(distinct.size * words.length);
+    let at = 0;
+    for (const token of distinct.keys()) {
+      for (const word of words) {
+        if (turn.isOver()) await turn.next();
+        scores[at++] = jaroWinkler(token, word);
+      }
+    }
+    const best = new Float64Array(distinct.size);
+    for (const [i, entry] of entries.entries()) {
+      if (turn.isOver()) await turn.next();
+      for (let id = 0; id < best.length; id++) {
+        let score = 0;
+        for (const word of entry.words) {
+          score = Math.max(score, scores[id * words.length + word] as number);
+        }
+        best[id] = score;
+      }
+      let sum = sums[i] as number;
+      for (const id of order) sum += best[id] as number;
+      sums[i] = sum;
+    }
   }
-  return kept;
+  return sums;
 }
 
 /**
  * Ranks procedures. Fuzzy scores never exceed 0.8, so they are only computed when direct matches
  * (0.85 and up) cannot fill the limit. The current CMS-70 labels are applied per request.
- * `pause` runs between query words, whose number is unlimited, and may throw to stop.
+ * A query can be long, so every scan takes turns with other requests, and `check` may throw to stop.
  */
 export async function searchProcedures(
   index: SearchIndex,
   query: CatalogQuery,
   cms70?: ShoppableCms70Config,
-  pause: () => unknown = () => {},
+  check: () => unknown = () => {},
 ) {
+  const turn = takeTurns(check);
   const q = wellFormed(query.q?.trim().toLowerCase() ?? "") || null;
   const labels = new Map<string, { consumer_label: string; category: string }>();
   for (const { billing_codes, code_type, ...service } of cms70?.services ?? []) {
@@ -159,7 +241,7 @@ export async function searchProcedures(
     }
   }
   const needle = q === null ? "" : lower(q);
-  const direct = (entry: SearchIndex["entries"][number], label: string | null) => {
+  const direct = (entry: Entry, label: string | null) => {
     if (q === null) return 0;
     if (entry.lowerCode === q) return 1;
     if (entry.lowerCode.startsWith(needle)) return 0.95;
@@ -168,58 +250,7 @@ export async function searchProcedures(
     return null;
   };
 
-  const codeType = query.code_type === undefined ? undefined : wellFormed(query.code_type);
-  const matched = [];
-  const unmatched = [];
-  for (const entry of index.entries) {
-    if (codeType !== undefined && entry.code_type !== codeType) continue;
-    const service = labels.get(entry.key);
-    if (query.cms70_only && !service) continue;
-    const consumer_label = service?.consumer_label ?? null;
-    const found = { entry, consumer_label, cms70_category: service?.category ?? null };
-    const match_score = direct(entry, consumer_label);
-    if (match_score === null) unmatched.push(found);
-    else matched.push({ ...found, match_score });
-  }
-
-  if (q !== null && matched.length < query.limit && unmatched.length > 0) {
-    const queryTokens = tokens(q);
-    const similar = new Map<string, Float64Array>();
-    for (const token of new Set(queryTokens)) {
-      await setImmediate();
-      pause();
-      similar.set(
-        token,
-        Float64Array.from(index.words, (word) => jaroWinkler(token, word)),
-      );
-    }
-    /** Mean over query words of the best match among the text's words. */
-    const mean = (best: (token: string) => number) =>
-      queryTokens.length ? queryTokens.reduce((n, t) => n + best(t), 0) / queryTokens.length : 0;
-    for (const found of unmatched) {
-      const { entry, consumer_label } = found;
-      let fuzzy = Math.max(
-        jaroWinkler(q, entry.lowerCode),
-        mean((token) => {
-          const scores = similar.get(token) as Float64Array;
-          let best = 0;
-          for (const word of entry.words) best = Math.max(best, scores[word] as number);
-          return best;
-        }),
-      );
-      if (consumer_label !== null) {
-        const words = tokens(consumer_label);
-        fuzzy = Math.max(
-          fuzzy,
-          mean((token) => Math.max(0, ...words.map((word) => jaroWinkler(token, word)))),
-        );
-      }
-      if (fuzzy >= FUZZY_MIN) matched.push({ ...found, match_score: fuzzy * 0.8 });
-    }
-  }
-
-  return top(
-    matched,
+  const ranking = createTop<Found>(
     query.limit,
     (a, b) =>
       b.match_score - a.match_score ||
@@ -228,4 +259,55 @@ export async function searchProcedures(
       compareText(a.entry.billing_code, b.entry.billing_code) ||
       compareText(a.entry.code_type, b.entry.code_type),
   );
+  const add = (entry: Entry, match_score: number) => {
+    const service = labels.get(entry.key);
+    const consumer_label = service?.consumer_label ?? null;
+    const cms70_category = service?.category ?? null;
+    ranking.add({ entry, consumer_label, cms70_category, match_score });
+  };
+
+  const codeType = query.code_type === undefined ? undefined : wellFormed(query.code_type);
+  const unmatched: Entry[] = [];
+  for (const entry of index.entries) {
+    if (turn.isOver()) await turn.next();
+    if (codeType !== undefined && entry.code_type !== codeType) continue;
+    const service = labels.get(entry.key);
+    if (query.cms70_only && !service) continue;
+    const match_score = direct(entry, service?.consumer_label ?? null);
+    if (match_score !== null) add(entry, match_score);
+    else if (ranking.kept.length < query.limit) unmatched.push(entry);
+  }
+  const isFull = ranking.kept.length === query.limit;
+  if (q === null || isFull || !unmatched.length) return ranking.kept;
+
+  const queryTokens = tokens(q);
+  const mean = (sum: number) => (queryTokens.length ? sum / queryTokens.length : 0);
+  const sums = await sumSimilarities(index, unmatched, queryTokens, turn);
+  const labelMeans = new Map<string, number>();
+  const labelMean = async (label: string) => {
+    const words = tokens(label);
+    const best = new Map<string, number>();
+    for (const token of new Set(queryTokens)) {
+      if (turn.isOver()) await turn.next();
+      best.set(token, Math.max(0, ...words.map((word) => jaroWinkler(token, word))));
+    }
+    return mean(queryTokens.reduce((sum, token) => sum + (best.get(token) as number), 0));
+  };
+  for (const [i, entry] of unmatched.entries()) {
+    if (turn.isOver()) await turn.next();
+    let fuzzy = mean(sums[i] as number);
+    // A query over ten times as long as a code scores at most 0.7, which is too little to count.
+    // Twenty, because a code point can take two units.
+    if (q.length <= 20 * entry.lowerCode.length) {
+      fuzzy = Math.max(fuzzy, jaroWinkler(q, entry.lowerCode));
+    }
+    const label = labels.get(entry.key)?.consumer_label;
+    if (label !== undefined) {
+      const known = labelMeans.get(label) ?? (await labelMean(label));
+      labelMeans.set(label, known);
+      fuzzy = Math.max(fuzzy, known);
+    }
+    if (fuzzy >= FUZZY_MIN) add(entry, fuzzy * 0.8);
+  }
+  return ranking.kept;
 }

@@ -26,8 +26,16 @@ export const NATIVE_FORMAT = "faircare-native-1";
 const MiB = 1024 * 1024;
 export const MAX_BLOCK_BYTES = 8 * MiB;
 export const MAX_FILE_BYTES = 128 * MiB;
-/** Everything one request may read from files. */
+/** Everything one request may read from files and the catalog. */
 export const MAX_REQUEST_BYTES = 256 * MiB;
+/**
+ * One stored catalog row, and all rows that one request may get. The largest row of a generated
+ * release with 150,942 codes has 28,658 bytes, and a path to a code there has four rows.
+ */
+export const MAX_NODE_BYTES = MiB / 4;
+export const MAX_NODES_BYTES = MiB;
+/** A provenance request without a code type looks its code up once per type. */
+const MAX_CODE_TYPES = 64;
 
 /** Every field but the code itself gates eligibility, in the policy's order. */
 export const GATE_FIELDS = POLICY.strict_match_fields.filter(
@@ -149,7 +157,7 @@ export const NATIVE_JSON = {
     payers: CatalogResultSchema.shape.payers,
     measures: CatalogResultSchema.shape.measures,
   }),
-  "code-types.json": z.array(z.tuple([text, z.array(BlockSchema)])),
+  "code-types.json": z.array(z.tuple([text, z.array(BlockSchema)])).max(MAX_CODE_TYPES),
   /** Each file's first codes: enough for the capped list of any set of files. */
   "first-codes.json": z.array(z.tuple([text, z.array(RightSchema)])),
   "sources.json": z.strictObject({
@@ -307,17 +315,24 @@ export const NODES_DIGEST_SQL = `encode(sha256(convert_to(string_agg(encode(sha2
     || code_type || billing_code || body, 'UTF8')), 'hex'), ''
   ORDER BY level, code_type, billing_code), 'UTF8')), 'hex')`;
 
-/** The path of nodes to each code in $2, for release $1 with $3 levels. */
-export const FIND_CODES_SQL = `SELECT DISTINCT n.body
-FROM json_to_recordset($2::json) AS k(code_type text, billing_code text)
-CROSS JOIN generate_series(0, $3::integer - 1) AS l(level)
-CROSS JOIN LATERAL (
-  SELECT body FROM native_nodes
-  WHERE digest = $1::text AND native_nodes.level = l.level
-    AND (native_nodes.code_type, native_nodes.billing_code)
-      <= (k.code_type COLLATE "C", k.billing_code COLLATE "C")
-  ORDER BY native_nodes.code_type DESC, native_nodes.billing_code DESC LIMIT 1
-) n`;
+/**
+ * The path of nodes to each code in $2, for release $1 with $3 levels. Rows that are too large, one
+ * or together, come back as nulls: never sent, and never mistaken for rows that do not exist.
+ */
+export const FIND_CODES_SQL = `SELECT CASE WHEN max(f.size) OVER () <= ${MAX_NODE_BYTES}
+  AND sum(f.size) OVER () <= ${MAX_NODES_BYTES} THEN f.body END AS body
+FROM (
+  SELECT DISTINCT ON (n.level, n.code_type, n.billing_code) n.body, octet_length(n.body) AS size
+  FROM json_to_recordset($2::json) AS k(code_type text, billing_code text)
+  CROSS JOIN generate_series(0, $3::integer - 1) AS l(level)
+  CROSS JOIN LATERAL (
+    SELECT * FROM native_nodes
+    WHERE digest = $1::text AND native_nodes.level = l.level
+      AND (native_nodes.code_type, native_nodes.billing_code)
+        <= (k.code_type COLLATE "C", k.billing_code COLLATE "C")
+    ORDER BY native_nodes.code_type DESC, native_nodes.billing_code DESC LIMIT 1
+  ) n
+) f`;
 
 /** For a release's own bytes: text that is not JSON is damage and not a bug. */
 function parseJson(text: string): unknown {

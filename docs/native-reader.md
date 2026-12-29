@@ -28,15 +28,32 @@ The [reader contract](release-parity.md#reader-contract) applies in full: one ge
 2. A comparison, or provenance for a billing code, sends one more statement for the catalog rows that lead to that code. Nothing else needs a second one, and no request reads the whole catalog.
 3. Files are opened inside the release only, never through a link. Each block or file is hashed before it is used, and nothing is answered until all of them are.
 
-**A missing code is proven missing.** The catalog is a tree of rows, 32 entries to each, in which every row carries the hashes of the rows below and the manifest carries the root's. The path to a code proves its entry, or proves that the neighbours have nothing between them. A deleted or edited row on that path is a 503 and never an empty answer. A damaged row elsewhere doesn't affect the request.
+**A missing code is proven missing.** The catalog is a tree of rows, 32 entries to each, in which every row carries the hashes of the rows below and the manifest carries the root's. The path to a code proves its entry, or proves that the neighbours have nothing between them. A deleted or edited row on that path is a 503 and never an empty answer. A damaged row elsewhere doesn't affect the request. A row that Postgres withholds because of its size is a 503 as well, since it proves nothing.
 
 **A release that is intact but malformed is unavailable too.** Block columns are checked for their types, and billing choices and JSON files against the schemas that responses use, so a value that a response could not show is a 503. Assistance policies are the exception: the shared render step skips those it cannot use, for every reader.
 
-**Bounds.** A block closes at 4,096 rows or 512 KiB. A row that is larger gets a block of its own, up to 8 MiB. A JSON file is at most 128 MiB, and one request reads at most 256 MiB, checked before reading. A catalog statement gets 15 seconds. These are guesses that suit the fixtures; set them from a measured pack.
+**Bounds.** Whatever is too large is refused before it is read or sent, with the usual 503.
 
-**Cancellation.** After the client leaves, no further statement or file read starts, and the answer is the usual 503. The signal is also passed to the catalog client, so a driver that can cancel a statement should. If it can't, the request still ends, but the statement may run on. A long search checks between query words.
+| What | Limit | Largest seen (150,942 codes) |
+|---|---|---|
+| Block | 4,096 rows or 512 KiB. A larger row gets a block of its own, up to 8 MiB. | |
+| JSON file | 128 MiB | 8.5 MB |
+| Manifest | 64 KiB | 3.6 kB |
+| One catalog row | 256 KiB | 28.7 kB |
+| All catalog rows of a request | 1 MiB | 57.5 kB, for one code of every type |
+| Code types in a release | 64 | 6 |
+| Files and catalog rows of a request | 256 MiB | |
+| One catalog statement | 15 seconds | |
 
-**What is kept between requests** is the active release's search index: verified procedures, never answers. It is tied to the digest, so a moved pointer replaces it. It also notes which procedures' billing choices had the right shape, and their bytes are still hashed on every request. Damage to `search.json` after it was read goes unnoticed until then.
+Postgres checks the sizes of the manifest and the catalog rows inside the statement, so text over the limit never leaves it. Packing, loading and publishing keep to the limits on single files, blocks, rows and types, so a release over those isn't admitted. The limits are guesses that suit generated data; set them from a measured pack.
+
+**Cancellation.** After the client leaves, no further statement or file read starts, and the answer is the usual 503. The signal is also passed to the catalog client, so a driver that can cancel a statement should. If it can't, the request still ends, but the statement may run on.
+
+**Long searches take turns.** A query has no length limit but the server's own for a request, and it is never cut short. All scans of a search give way to other requests about every 5 ms and stop there if the client has left. The similarities it keeps are limited to 32 MB: a query with more different words is scored in parts, added up in the same order.
+
+**What is kept between requests** is the active release's search index: verified procedures, never answers. It is tied to the digest, so a moved pointer replaces it. Requests that need it at the same time share one build. A request that leaves doesn't stop the build for the others, the last one to leave does, and a failed build isn't kept. It also notes which procedures' billing choices had the right shape, and their bytes are still hashed on every request. Damage to `search.json` after it was read goes unnoticed until then.
+
+**What a comparison costs.** The answer counts exclusions over every payer, so all of the code's eligibility blocks are read, hashed, checked and parsed, even if nothing matches. If they exclude every rate, no price block is read, because verification has shown that a code's prices are exactly its eligible rates. Damage to those prices then goes unnoticed until a request needs them. Otherwise the price blocks that can hold the payer are read too, and most of the time goes to parsing them.
 
 ## Exactness
 
@@ -81,6 +98,7 @@ It refuses text that starts with a byte order mark (U+FEFF) in any column that a
 |---|---|
 | `tests/native-reader.test.ts` | The frozen corpus byte for byte, every hand-worked case, damage, cancellation, publication |
 | `tests/native-reference.test.ts` | The formulas, and whole answers on generated snapshots, against live DuckDB |
+| `tests/native-search.test.ts` | Long searches next to health requests over HTTP, clients that leave, and the shared index |
 | `tests/native-process.test.ts` | A fresh process that cannot load DuckDB serves all six routes over HTTP with AI off |
 | `tests/native-postgres.test.ts` | Index use, atomic loads, racing publications, sharing a database with v1 |
 
@@ -122,8 +140,8 @@ Pack beforehand in another process: `pnpm tsx src/cli/native-packer.ts <data dir
 
 ## Not shown yet
 
-- **Real size.** The largest snapshot tried is generated: 426,076 rates and 150,942 codes. It packs, loads and answered 13 requests like DuckDB. Its speed and memory have not been compared yet. The packer keeps every code's entry in memory.
+- **Real size.** The largest snapshot tried is generated: 426,076 rates and 150,942 codes. It packs, loads and answered 13 requests like DuckDB. Commit `452b9b7` was compared with the DuckDB reader on it, four requests at once: the highest memory was 1.13 GB against 1.80 GB, and five of the six heaviest requests were slower, strict comparisons five to six times. Later changes have not been compared yet. The packer keeps every code's entry in memory.
 - **Hosted services.** Neon, R2 and Vercel are untested. There is no Postgres driver or object store client. Files are read from a local directory by byte range, which an object store can also do. Statements were run through `psql`.
 - **Compression.** Blocks are plain text, as in v1.
-- **Search on the main thread.** Scoring blocks other requests for some milliseconds per query word, more with more distinct words.
-- **Memory.** The search index stays in memory for each reader. Postgres's answer is checked after it arrives, so its size isn't bounded here.
+- **Work on the main thread.** Search takes turns, but parsing a block or `search.json`, and writing a large answer, each hold the thread until they are done.
+- **Memory.** The search index stays in memory for each reader.

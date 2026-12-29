@@ -3,11 +3,13 @@ import {
   type CatalogNode,
   compareCodes,
   FIND_CODES_SQL,
+  MAX_NODE_BYTES,
+  MAX_NODES_BYTES,
   NATIVE_CATALOG_DDL,
   nodesDigest,
 } from "../src/server/native-format.js";
 import type { CatalogClient } from "../src/server/release-files.js";
-import { sha256Hex } from "../src/server/release-format.js";
+import { MAX_MANIFEST_BYTES, sha256Hex } from "../src/server/release-format.js";
 import { createTestDatabase, PG_CONTAINER } from "./release-candidate-pg.js";
 
 const { FAIRCARE_PARITY_READER } = process.env;
@@ -67,7 +69,12 @@ export function memoryCatalog(): TestCatalog {
           ),
         ),
       );
-      return [...new Set(found.flatMap((n) => (n ? [n.body] : [])))].map((body) => ({ body }));
+      const bodies = [...new Set(found.flatMap((n) => (n ? [n.body] : [])))];
+      const sizes = bodies.map((body) => Buffer.byteLength(body));
+      const fits =
+        Math.max(0, ...sizes) <= MAX_NODE_BYTES &&
+        sizes.reduce((sum, size) => sum + size, 0) <= MAX_NODES_BYTES;
+      return bodies.map((body) => ({ body: fits ? body : null }));
     }
     if (sql.includes("INSERT INTO native_releases")) {
       if (releases.has(first)) return [];
@@ -99,13 +106,13 @@ export function memoryCatalog(): TestCatalog {
       const receipt = publications.get(first);
       return receipt ? [{ ...receipt }] : [];
     }
+    const fits = (row: StoredRelease | undefined) =>
+      row && Buffer.byteLength(row.manifest) <= MAX_MANIFEST_BYTES ? [{ ...row }] : [];
     if (sql.includes("FROM native_active_release")) {
       const receipt = publications.get(state.publication ?? "");
-      const active = receipt?.digest === state.active ? releases.get(state.active) : undefined;
-      return active ? [{ ...active }] : [];
+      return fits(receipt?.digest === state.active ? releases.get(state.active) : undefined);
     }
-    const row = releases.get(first);
-    return row ? [{ ...row }] : [];
+    return fits(releases.get(first));
   };
   const release = (digest: string) => {
     const found = releases.get(digest);
