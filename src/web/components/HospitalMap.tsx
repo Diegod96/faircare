@@ -53,25 +53,13 @@ export function isMapLoadError(event: { error?: unknown; tile?: unknown } | null
   return !(status === 404 && event?.tile !== undefined);
 }
 
-type MarkerKind = "frontier" | "rated" | "unrated";
-const markerKind = (h: HospitalResult, distinguishable: boolean): MarkerKind =>
-  h.quality?.score_numeric == null
-    ? "unrated"
-    : distinguishable && h.pareto_nondominated === true
-      ? "frontier"
-      : "rated";
+type MarkerKind = "rated" | "unrated";
+const markerKind = (h: HospitalResult): MarkerKind =>
+  h.quality?.score_numeric == null ? "unrated" : "rated";
 const KIND_DOT: Record<MarkerKind, string> = {
-  frontier: "bg-emerald-600",
   rated: "bg-slate-500",
   unrated: "bg-amber-500",
 };
-
-/** Same wording as the hospital table; no winner is named when ratings overlap. */
-function frontierStatus(h: HospitalResult, distinguishable: boolean): string | null {
-  if (h.pareto_nondominated === true && distinguishable) return "On frontier";
-  if (h.pareto_nondominated === false) return "Higher cost or lower rated";
-  return null;
-}
 
 function hasWebGL(): boolean {
   try {
@@ -112,16 +100,7 @@ function qualityText({ quality }: HospitalResult) {
     : null;
 }
 
-function HospitalSummary({
-  h,
-  distinguishable,
-  unranked,
-}: {
-  h: HospitalResult;
-  distinguishable: boolean;
-  unranked: boolean;
-}) {
-  const frontier = !unranked && frontierStatus(h, distinguishable);
+function HospitalSummary({ h, unranked }: { h: HospitalResult; unranked: boolean }) {
   return (
     <div className="space-y-1 rounded-lg border border-teal-600 bg-teal-50 p-3 text-sm dark:bg-teal-950">
       <p className="font-semibold">
@@ -130,7 +109,6 @@ function HospitalSummary({
       </p>
       <p>{publishedAmount(h, unranked)}</p>
       <p>{qualityText(h) ?? "No rating for this measure"}</p>
-      {frontier && <p>{frontier}</p>}
     </div>
   );
 }
@@ -152,7 +130,6 @@ export function HospitalMap({
   const [canMount, setCanMount] = useState(false);
   const mapRef = useRef<MapRef>(null);
   const unranked = unrankedPrices(comparison);
-  const distinguishable = !unranked && comparison.quality_distinguishable;
   const all = [...comparison.hospitals, ...comparison.unrated_hospitals];
   const navigate = useHospitalNavigation(all.map(hospitalKey), selectedKey);
   const plottable = getPlottableHospitals(comparison);
@@ -258,7 +235,7 @@ export function HospitalMap({
                         tabIndex={-1}
                         aria-label={`${h.hospital_name}, ${publishedAmount(h, unranked)}`}
                         onClick={() => onSelect(key)}
-                        className={`block size-6 rounded-full border-2 border-white shadow focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 ${KIND_DOT[markerKind(h, distinguishable)]} ${
+                        className={`block size-6 rounded-full border-2 border-white shadow focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 ${KIND_DOT[markerKind(h)]} ${
                           isSelected ? "ring-4 ring-teal-500" : ""
                         }`}
                       />
@@ -269,7 +246,6 @@ export function HospitalMap({
                   <Popup
                     longitude={selectedPoint.longitude}
                     latitude={selectedPoint.latitude}
-                    anchor="bottom"
                     offset={14}
                     closeButton={false}
                     closeOnClick={false}
@@ -281,12 +257,6 @@ export function HospitalMap({
                     <p className="text-xs text-slate-700">
                       {publishedAmount(selectedPoint, unranked)}
                     </p>
-                    <p className="text-xs text-slate-700">
-                      {qualityText(selectedPoint) ?? "No rating for this measure"}
-                      {!unranked && frontierStatus(selectedPoint, distinguishable)
-                        ? ` · ${frontierStatus(selectedPoint, distinguishable)}`
-                        : ""}
-                    </p>
                   </Popup>
                 )}
               </MapLibreMap>
@@ -295,12 +265,6 @@ export function HospitalMap({
         )
       )}
       <ul className="flex flex-wrap gap-x-3 gap-y-1 text-xs text-slate-600 dark:text-slate-300">
-        {distinguishable && all.some((h) => h.pareto_nondominated === true) && (
-          <li className="flex items-center gap-1">
-            <span aria-hidden="true" className={`size-2.5 rounded-full ${KIND_DOT.frontier}`} />
-            On frontier
-          </li>
-        )}
         <li className="flex items-center gap-1">
           <span aria-hidden="true" className={`size-2.5 rounded-full ${KIND_DOT.rated}`} />
           Rated
@@ -345,7 +309,7 @@ export function HospitalMap({
               >
                 <span
                   aria-hidden="true"
-                  className={`size-2 shrink-0 rounded-full ${KIND_DOT[markerKind(h, distinguishable)]}`}
+                  className={`size-2 shrink-0 rounded-full ${KIND_DOT[markerKind(h)]}`}
                 />
                 <span className="min-w-0 break-words">{h.hospital_name}</span>
               </button>
@@ -355,9 +319,7 @@ export function HospitalMap({
         {all.length === 0 && <li>No hospitals to place on the map for this search.</li>}
       </ul>
       <div aria-live="polite">
-        {selected && (
-          <HospitalSummary h={selected} distinguishable={distinguishable} unranked={unranked} />
-        )}
+        {selected && <HospitalSummary h={selected} unranked={unranked} />}
       </div>
     </section>
   );

@@ -29,8 +29,7 @@ export type ProvenanceParams = {
   billing_code?: string | null;
 };
 
-export const SNAPSHOT_UPDATED_MESSAGE =
-  "Data snapshot updated — click Refresh to load the latest hospital rates.";
+export const SNAPSHOT_UPDATED_MESSAGE = "Newer prices are available. Refresh to see them.";
 const GENERIC_MESSAGE = "Something went wrong loading this information. Please try again.";
 
 /** A patient-safe error: `message` is always plain language, never internals. */

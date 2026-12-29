@@ -1,5 +1,4 @@
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
-import { COMPARABILITY_POLICY_V1 } from "../../shared/policy.js";
 import type { ComparisonResult, HospitalResult, QualityMeasure } from "../../shared/schemas.js";
 import {
   formatDirection,
@@ -307,7 +306,7 @@ export function ParetoChart(props: {
     return (
       <Notice>
         Price–quality chart N/A: {c.rated_ccn_count === 1 ? "only one hospital" : "no hospital"} in
-        this comparison has a quality rating for this measure. Price percentiles below still compare
+        this comparison has a quality rating for this measure. Price positions below still compare
         all {c.price_cohort_n} price files.
       </Notice>
     );
@@ -492,9 +491,9 @@ export function ParetoChart(props: {
 
   const captionParts = [
     canGuide && showGuide
-      ? "Dashed line joins the price–quality frontier: hospitals that no other hospital clearly beats on price and quality together."
+      ? "Dashed line joins the hospitals not beaten on both price and quality."
       : null,
-    showRanges ? "Bars show each hospital's price range and quality interval." : null,
+    showRanges ? "Bars show each hospital's price range and likely quality range." : null,
   ].filter((part): part is string => part !== null);
 
   return (
@@ -504,14 +503,14 @@ export function ParetoChart(props: {
           role="note"
           className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-100"
         >
-          Quality: {COMPARABILITY_POLICY_V1.quality_overlap_note}. Confidence intervals overlap, so
-          no hospital is shown as the best value.
+          Some quality scores are too close to tell apart, so no hospital is marked as the best
+          value.
         </p>
       )}
       <div className="flex flex-wrap items-center gap-2">
         {canGuide && (
           <TogglePill
-            label="Pareto line"
+            label="Line: not beaten on both price and quality"
             pressed={showGuide}
             onToggle={() => setShowGuide((v) => !v)}
           />
@@ -550,7 +549,8 @@ export function ParetoChart(props: {
       </div>
       <p className="text-xs text-slate-600 dark:text-slate-300">
         <strong>↑ Better · {qualityContext(q0)}</strong> (
-        {q0.score_unit === "ratio" ? "ratio" : qualityUnits[q0.score_unit]}, {formatDirection(q0)})
+        {qualityUnits[q0.score_unit] && `${qualityUnits[q0.score_unit]}, `}
+        {formatDirection(q0)})
       </p>
       {keys.length > 6 && (
         <p className="text-sm">Use arrow keys to preview hospitals and Enter to select.</p>
@@ -830,11 +830,6 @@ export function ParetoChart(props: {
                   className={`size-2.5 shrink-0 rounded-full ${p.color.bg}`}
                 />
                 <span className="min-w-0 wrap-anywhere">{p.h.hospital_name}</span>
-                {p.onFrontier && (
-                  <span className="shrink-0 rounded-full bg-slate-900 px-1.5 text-[10px] font-semibold uppercase tracking-wide text-white dark:bg-slate-100 dark:text-slate-900">
-                    Frontier
-                  </span>
-                )}
               </button>
             </li>
           );

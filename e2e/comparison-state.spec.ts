@@ -97,14 +97,14 @@ test("blocks source actions while switching drug units and restores them for the
   await expect(rated.getByRole("radio", { name: new RegExp(summit) })).toHaveCount(0);
 });
 
-test("blocks Explore relaxed comparability from changing searches while a new result is pending", async ({
+test("blocks including inexact prices from changing searches while a new result is pending", async ({
   page,
   baseURL,
 }) => {
   const procedure = page.getByRole("combobox", { name: "Procedure", exact: true });
   const insurance = page.getByRole("combobox", { name: "Insurance", exact: true });
   const summary = page.getByRole("list", { name: "Comparison summary" });
-  const action = "Explore relaxed comparability";
+  const action = "Include prices that don't match exactly";
   await expect(summary).toContainText("Median $1,100.00");
   await procedure.selectOption(`NDC|${ndc}`);
   await insurance.selectOption({ label: "Self-Pay / Uninsured" });
@@ -131,13 +131,13 @@ test("blocks Explore relaxed comparability from changing searches while a new re
     await tryInactiveAction(page, stale.getByRole("button", { name: action, includeHidden: true }));
     await expect(procedure).toHaveValue("CPT|00100");
     await expect(
-      page.getByRole("checkbox", { name: /Allow relaxed comparability/ }),
+      page.getByRole("checkbox", { name: /Include prices that don't match exactly/ }),
     ).not.toBeChecked();
   } finally {
     delay.release();
   }
   await expect(summary).toContainText("Self-Pay / Uninsured · Discounted cash price");
-  await expect(summary).toContainText("Strict comparability");
+  await expect(summary).toContainText("Like-for-like prices only");
   await expect(page.getByText("$700.00", { exact: true })).toBeVisible();
   expect(relaxedRequests).toEqual([]);
 });
@@ -246,7 +246,9 @@ test("names a selected match beyond the shortcuts and drops stale options on a C
   await expect(filters.getByRole("button", { pressed: true })).toHaveCount(0);
   await context.setOffline(true);
   try {
-    await filters.getByRole("checkbox", { name: /CMS shoppable/ }).check();
+    await filters
+      .getByRole("checkbox", { name: /Only common services that hospitals must price/ })
+      .check();
     await expect(filters.getByRole("status")).toContainText("Search paused");
     await expect(procedure.locator("option")).toHaveCount(1);
     await expect(procedure).toHaveValue("RC|0360");

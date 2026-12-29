@@ -1,4 +1,5 @@
 import { type KeyboardEvent, type Ref, useState } from "react";
+import { qualityNoteText } from "../../shared/brief-claims.js";
 import type { BillingClass } from "../../shared/ingest-schemas.js";
 import { billingScopeNote } from "../../shared/policy.js";
 import type {
@@ -55,10 +56,17 @@ export function FinancialAidGate({ aid }: { aid: FinancialAidExposure | null }) 
   );
 }
 
+function sharedFileNote(c: ComparisonResult, h: HospitalResult) {
+  const others = [...c.hospitals, ...c.unrated_hospitals]
+    .filter((o) => o.mrf_id === h.mrf_id && o.ccn !== h.ccn)
+    .map((o) => o.hospital_name);
+  return `Same price file as ${[...new Set(others)].join(", ") || "another hospital"}`;
+}
+
 function paretoBadge(h: HospitalResult, distinguishable: boolean) {
   if (h.pareto_nondominated === false) return { text: "Higher cost or lower rated", tone: "muted" };
   if (h.pareto_nondominated === true && distinguishable)
-    return { text: "On frontier", tone: "good" };
+    return { text: "Not beaten on both price and quality", tone: "good" };
   return null;
 }
 
@@ -144,9 +152,7 @@ function HospitalRows(props: {
                   {h.campus_names.join(" · ")}
                 </span>
                 {h.shared_mrf_sibling && (
-                  <span className={`${TONE.muted} mt-1`}>
-                    Shares a price file with a sibling hospital
-                  </span>
+                  <span className={`${TONE.muted} mt-1`}>{sharedFileNote(c, h)}</span>
                 )}
               </span>
             </button>
@@ -186,15 +192,17 @@ function HospitalRows(props: {
                   <p className="font-medium">{qualityContext(h.quality)}</p>
                   {h.quality.lower_estimate !== null && h.quality.higher_estimate !== null && (
                     <p className="text-xs text-slate-600 dark:text-slate-300">
-                      Interval{" "}
+                      Likely range:{" "}
                       {formatQualityValue(
-                        `${h.quality.lower_estimate}–${h.quality.higher_estimate}`,
+                        `${h.quality.lower_estimate} to ${h.quality.higher_estimate}`,
                         h.quality.score_unit,
                       )}
                     </p>
                   )}
                   {h.quality_note && (
-                    <p className="text-xs text-amber-800 dark:text-amber-200">{h.quality_note}</p>
+                    <p className="text-xs text-amber-800 dark:text-amber-200">
+                      {qualityNoteText(h.quality_note)}
+                    </p>
                   )}
                   {badge && <span className={`${TONE[badge.tone]} mt-1`}>{badge.text}</span>}
                 </>
@@ -219,11 +227,11 @@ function HospitalRows(props: {
             {h.relaxed_badges.length > 0 && (
               <ul
                 className="flex flex-wrap gap-1.5 col-span-2 lg:col-span-12 print:col-span-12"
-                aria-label="Relaxed match details"
+                aria-label="How this match may differ"
               >
                 {h.relaxed_badges.map((b) => (
                   <li key={b} className={TONE.warn}>
-                    Relaxed · {formatRelaxedBadge(b)}
+                    May differ · {formatRelaxedBadge(b)}
                   </li>
                 ))}
               </ul>

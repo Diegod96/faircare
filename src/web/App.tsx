@@ -154,6 +154,7 @@ export function SummaryChips({
   query: CompareParams;
 }) {
   const sole = c.price_cohort_n === 1 ? (c.hospitals[0] ?? c.unrated_hospitals[0]) : undefined;
+  const hospitals = new Set([...c.hospitals, ...c.unrated_hospitals].map((h) => h.ccn)).size;
   return (
     <ul
       className="flex flex-wrap items-center gap-x-4 gap-y-2 text-sm text-slate-700 dark:text-slate-200"
@@ -183,20 +184,20 @@ export function SummaryChips({
         )}
       </li>
       <li>
-        {c.price_cohort_n} price file{c.price_cohort_n === 1 ? "" : "s"}
+        {hospitals} hospital{hospitals === 1 ? "" : "s"}, {c.rated_ccn_count} with a quality rating,
+        from {c.price_cohort_n} price file{c.price_cohort_n === 1 ? "" : "s"}
       </li>
       <li>
-        {c.rated_ccn_count} rated hospital{c.rated_ccn_count === 1 ? "" : "s"}
-      </li>
-      <li className="chip">
-        {c.policy_tier === "relaxed" ? "Relaxed comparability" : "Strict comparability"}
+        {c.policy_tier === "relaxed"
+          ? "Includes prices that don't match exactly"
+          : "Like-for-like prices only"}
       </li>
       {c.relaxed_dimensions.map((d) => (
         <li
           key={d}
           className="chip border-amber-300 bg-amber-50 text-amber-900 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-100"
         >
-          Relaxed: {formatRelaxableField(d)}
+          May differ: {formatRelaxableField(d).toLowerCase()}
         </li>
       ))}
     </ul>
@@ -228,7 +229,7 @@ export function CohortStateNotice(props: {
           )}
           {c.policy_tier === "strict" && props.onTryRelaxed && (
             <button type="button" className="btn-secondary" onClick={props.onTryRelaxed}>
-              Explore relaxed comparability
+              Include prices that don't match exactly
             </button>
           )}
         </div>
@@ -247,7 +248,7 @@ export function CohortStateNotice(props: {
       <p role="status" data-state="single-rated-hospital" className={box}>
         Only one hospital has a quality rating for this measure, so the price–quality chart is N/A.
         {!unrankedPrices(c) && (
-          <>Price percentiles still compare all {c.price_cohort_n} price files.</>
+          <> Price positions still compare all {c.price_cohort_n} price files.</>
         )}
       </p>
     );

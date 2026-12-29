@@ -838,7 +838,7 @@ describe("buildBriefClaims", () => {
 
   it.each([
     ["percent", "4%"],
-    ["ratio", "4 (ratio)"],
+    ["ratio", "4"],
     ["stars_1_to_5", "4 of 5 stars"],
     ["linear_mean_0_100", "4 of 100"],
     ["rate_per_1000", "4 per 1,000"],
@@ -919,7 +919,7 @@ describe("buildBriefClaims", () => {
     );
     const claim = claims.find((c) => c.id === "claim:quality_indistinguishable");
     expect(claim).toMatchObject({ required_comparison_fact: true, pinned: true });
-    expect(claim?.text).toContain(OVERLAP);
+    expect(claim?.text).toContain("These scores are too close to tell apart");
     expect(kinds(claims).has("quality_leader")).toBe(false);
     expect(ids(claims)).toEqual(expect.arrayContaining([...PRICE_FACTS]));
     expect(ids(claims)).toContain("claim:caveat:small_cohort");
@@ -1048,7 +1048,7 @@ describe("buildApprovedScriptPrompts", () => {
     const text = prompts.map((p) => p.question).join(" ");
     expect(text).toMatch(/in-network/);
     expect(text).toMatch(/deductible/);
-    expect(text).toMatch(/NPI/);
+    expect(text).toMatch(/Is this hospital in-network/);
     expect(text).toMatch(/radiologist.*bill separately/);
     expect(text).toMatch(/prior authorization/);
     expect(prompts.every((p) => p.policy_url === null)).toBe(true);

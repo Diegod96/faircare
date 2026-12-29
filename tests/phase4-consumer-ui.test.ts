@@ -671,7 +671,7 @@ describe("frozen consumer states", () => {
     const out = view(comparison({ price_cohort_n: 0 }));
     expect(out).toContain('data-state="zero-results"');
     expect(text(out)).toContain("No comparable prices found");
-    expect(text(out)).toContain("Explore relaxed comparability");
+    expect(text(out)).toContain("Include prices that don't match exactly");
     expect(text(out)).toContain("Reset search");
     expect(text(out)).toContain("Median N/A");
     expect(text(out)).not.toContain("Median N/A (single source)");
@@ -803,7 +803,7 @@ describe("Hospital evidence", () => {
     const q = quality(4, 3, 5);
     for (const [score_unit, expected] of [
       ["percent", "4%"],
-      ["ratio", "4 (ratio)"],
+      ["ratio", "4"],
       ["rate_per_1000", "4 per 1,000"],
       ["linear_mean_0_100", "4 of 100"],
       ["stars_1_to_5", "4 of 5 stars"],
@@ -815,7 +815,7 @@ describe("Hospital evidence", () => {
         hospitals: [hospital("990001", 500, { quality: { ...q, score_unit: "rate_per_1000" } })],
       }),
     );
-    expect(rows).toContain("Interval 3–5 per 1,000");
+    expect(rows).toContain("Likely range: 3 to 5 per 1,000");
     expect(rows).toContain("Hospital-wide");
     expect(rows).toContain(formatReportingPeriod(PERIOD));
   });
@@ -855,7 +855,7 @@ describe("ParetoChart", () => {
 
   it("renders Pareto line, Labels, Ranges toggles and a Linear | Log price-axis switch", () => {
     const out = chart(ratedComparison(false));
-    for (const label of ["Pareto line", "Labels", "Ranges"]) {
+    for (const label of ["Line: not beaten on both price and quality", "Labels", "Ranges"]) {
       expect(out).toMatch(
         new RegExp(`<button type="button" aria-pressed="true"[^>]*>.*?${label}</button>`),
       );
@@ -879,7 +879,7 @@ describe("ParetoChart", () => {
 
     // With overlapping CIs there is no frontier, so there is no Pareto line toggle either.
     const overlapOut = chart(ratedComparison(true));
-    expect(text(overlapOut)).not.toContain("Pareto line");
+    expect(text(overlapOut)).not.toContain("Line: not beaten");
     expect(text(overlapOut)).toContain("Labels");
   });
 
@@ -958,7 +958,7 @@ describe("ParetoChart", () => {
     expect(out).not.toContain('data-label="M990103:990103"');
     const legend = out.split('aria-label="Hospitals in chart"')[1] ?? "";
     expect(count(legend, "<button")).toBe(3);
-    expect(count(legend, ">Frontier<")).toBe(2);
+    expect(legend).not.toMatch(/frontier/i);
     expect(text(legend)).toContain("Synthetic Hospital 990103");
 
     // Selecting a dominated hospital labels it too and presses its pill.
@@ -974,10 +974,10 @@ describe("ParetoChart", () => {
     expect(count(selLegend, 'aria-pressed="true"')).toBe(1);
     expect(sel).toMatch(/aria-live="polite"[^>]*>Synthetic Hospital 990103: median published rate/);
 
-    // Without a frontier each of these three labels fits and no pill claims a frontier spot.
+    // Without a frontier each of these three labels fits and nothing claims a frontier spot.
     const overlap = chart(ratedComparison(true));
     expect(count(overlap, "data-label=")).toBe(3);
-    expect(overlap).not.toContain(">Frontier<");
+    expect(overlap).not.toContain('data-frontier="true"');
   });
 
   it("uses the available label space for the active hospital and keeps every crowded hospital discoverable", () => {
@@ -1047,7 +1047,7 @@ describe("ParetoChart", () => {
       ],
     });
     const singleOut = chart(singleFrontier);
-    expect(text(singleOut)).not.toContain("Pareto line");
+    expect(text(singleOut)).not.toContain("Line: not beaten");
     expect(singleOut).not.toContain("data-guide");
     expect(singleOut).not.toMatch(/opacity="0\.(28|22|7)"/);
     expect(count(singleOut, 'r="5.5" opacity="1"')).toBe(2);
@@ -1064,7 +1064,7 @@ describe("ParetoChart", () => {
     const c = ratedComparison(true);
     expect(c.quality_distinguishable).toBe(false);
     const out = chart(c);
-    expect(text(out)).toContain("insufficient evidence to distinguish under this policy");
+    expect(text(out)).toContain("Some quality scores are too close to tell apart");
     expect(out).not.toContain("data-guide");
     expect(out).not.toContain('data-frontier="true"');
     const list = text(
@@ -1077,10 +1077,10 @@ describe("ParetoChart", () => {
         }),
       ),
     );
-    expect(list).not.toContain("On frontier");
+    expect(list).not.toContain("Not beaten on both");
     expect(list).not.toContain("N/A");
-    expect(list).toMatch(/0\.8 \(ratio\)\s+lower is better/i);
-    expect(list).toContain("Interval 0.7–0.9");
+    expect(list).toMatch(/0\.8\s+lower is better/i);
+    expect(list).toContain("Likely range: 0.7 to 0.9");
   });
 });
 
@@ -1171,7 +1171,7 @@ describe("HospitalList", () => {
     expect(count(out, 'role="radio"')).toBe(4);
     expect(count(text(out), "View source")).toBe(4);
     expect(count(text(out), "No verified financial assistance link on file")).toBe(4);
-    expect(text(out)).toContain("On frontier");
+    expect(text(out)).toContain("Not beaten on both price and quality");
   });
 
   it("Charity-Care gate: drafts link only, verified adds excerpt + FPL, null renders no link", () => {
@@ -1216,11 +1216,13 @@ describe("Strict vs Relaxed tier badging", () => {
     const out = text(
       view(c, { ...IBX, tier: "relaxed", relaxed_dimensions: ["methodology", "setting"] }),
     );
-    expect(out).toContain("Relaxed comparability");
-    expect(out).toContain("Relaxed: Rate methodology");
-    expect(out).toContain("Relaxed: Care setting");
-    expect(out).toContain("Relaxed · Rate methodology: case rate (you asked for fee schedule)");
-    expect(text(view(ratedComparison(false)))).toContain("Strict comparability");
+    expect(out).toContain("Includes prices that don't match exactly");
+    expect(out).toContain("May differ: how the rate was set");
+    expect(out).toContain("May differ: care setting");
+    expect(out).toContain(
+      "May differ · How the rate was set: case rate (you asked for fee schedule)",
+    );
+    expect(text(view(ratedComparison(false)))).toContain("Like-for-like prices only");
   });
 });
 

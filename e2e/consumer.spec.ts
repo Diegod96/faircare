@@ -104,7 +104,7 @@ test("switches insurance to cash and restores the negotiated comparison via pric
 }) => {
   const insurance = page.getByRole("combobox", { name: "Insurance", exact: true });
   const priceType = page.getByRole("combobox", { name: "Price type" });
-  const methodology = page.getByRole("combobox", { name: "Rate methodology" });
+  const methodology = page.getByRole("combobox", { name: "How the rate was set" });
   const chart = page.getByRole("region", { name: "Price vs. quality" });
   const summary = page.getByRole("list", { name: "Comparison summary" });
   const scripts = page.getByRole("region", { name: "Questions to ask when you call" });
@@ -197,7 +197,7 @@ test("compares each NDC billing unit strictly and resets it when insurance or pr
   ]) {
     await drugBilling.selectOption({ label: `${unit} ML` });
     await expect(drugBilling).toHaveAccessibleDescription("");
-    await expect(summary).toContainText("Strict comparability");
+    await expect(summary).toContainText("Like-for-like prices only");
     await expect(summary).toContainText("1 price file");
     await expect(rated.getByRole("radio")).toHaveCount(1);
     const row = rated.getByRole("radio", { name: new RegExp(hospital) }).locator("..");
@@ -321,7 +321,7 @@ test("compares the same drug quantity by type and clears billing on a direct pro
     { label: "1 UN", hospital: harbor, price: "$45.00" },
   ]) {
     await drugBilling.selectOption({ label });
-    await expect(summary).toContainText("Strict comparability");
+    await expect(summary).toContainText("Like-for-like prices only");
     await expect(summary).toContainText("1 price file");
     await expect(rated.getByRole("radio")).toHaveCount(1);
     await expect(rated.getByRole("radio", { name: new RegExp(hospital) })).toBeVisible();
@@ -348,7 +348,7 @@ test("tabs through keyboard selection and source disclosure with the map offline
   const rated = page.getByRole("radiogroup", { name: "Rated hospitals", exact: true });
   const riversideRadio = rated.getByRole("radio", { name: new RegExp(riverside) });
   const riversidePoint = chart.getByRole("button", {
-    name: `${riverside}: median $1,100.00, quality 0.95 (ratio), lower is better`,
+    name: `${riverside}: median $1,100.00, quality 0.95, lower is better`,
   });
   const tabTo = async (target: typeof riversideRadio, key: "Tab" | "Shift+Tab" = "Tab") => {
     await expect(target).toBeVisible();

@@ -34,8 +34,10 @@ function SourceDisclosure({
       <div className="mt-2 space-y-2 rounded-md bg-slate-100 p-3 dark:bg-slate-800">
         <p className="text-slate-700 dark:text-slate-200">
           Billing code {s.code_type} {s.billing_code} · {formatAmountBasis(s.amount_basis)} ·{" "}
-          {s.policy_tier === "strict" ? "Strict comparability" : "Relaxed comparability"} · CMS
-          measure {s.measure_id} ({formatReportingPeriod(s.reporting_period)})
+          {s.policy_tier === "strict"
+            ? "Like-for-like prices only"
+            : "Includes prices that don't match exactly"}{" "}
+          · CMS measure {s.measure_id} ({formatReportingPeriod(s.reporting_period)})
         </p>
         {open && (
           <ProvenancePanel

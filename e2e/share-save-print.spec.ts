@@ -394,7 +394,7 @@ test("treats reordered relaxed fields as the same comparison", async ({ page }) 
   for (const hash of [link, reordered]) {
     await page.goto("about:blank");
     await page.goto(`/${hash}`);
-    await expect(summary).toContainText("Relaxed: Care setting");
+    await expect(summary).toContainText("May differ: care setting");
     await save.click();
     await expect(page.getByText("already saved")).toBeVisible();
     await expect(saved).toHaveText("Saved comparisons (1)");
@@ -520,7 +520,9 @@ test("keeps hospital rows whole across printed pages", async ({
   await page.getByRole("button", { name: "Print", exact: true }).click();
   await expect.poll(() => prints(page)).toBe(1);
   await page.emulateMedia({ media: "print" });
-  await expect(page.getByText("On frontier", { exact: true }).first()).toBeAttached();
+  await expect(
+    page.getByText("Not beaten on both price and quality", { exact: true }).first(),
+  ).toBeAttached();
   // Ties and overlapping intervals make a one-line definition of the frontier wrong.
   await expect(
     page.getByText("both cheaper and better rated").filter({ visible: true }),

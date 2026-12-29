@@ -488,7 +488,7 @@ export function SearchControls(props: {
                 checked={props.cms70Only}
                 onChange={(e) => props.onCms70Only(e.target.checked)}
               />
-              CMS shoppable services only
+              Only common services that hospitals must price in advance
             </label>
             {filtered && (
               <button
@@ -684,19 +684,19 @@ export function SearchControls(props: {
             </Field>
           )}
           <fieldset className="space-y-1">
-            <legend className="sr-only">Comparability</legend>
+            <legend className="sr-only">Price matching</legend>
             <label className="flex min-h-9 items-center gap-2 text-sm">
               <input
                 type="checkbox"
                 checked={relaxed}
                 onChange={(e) => setTier(e.target.checked)}
               />
-              {relaxed ? "Relaxed comparability (opted in)" : "Allow relaxed comparability"}
+              Include prices that don't match exactly
             </label>
             {!relaxed && (
               <p className="text-xs text-slate-600 dark:text-slate-300">
-                Strict matching compares like-for-like rates. Relaxing it may mix different rate
-                types.
+                Only like-for-like prices are compared. Including others may mix different kinds of
+                rates.
               </p>
             )}
             {relaxed && (
@@ -705,8 +705,8 @@ export function SearchControls(props: {
                   role="note"
                   className="rounded-md border border-amber-300 bg-amber-50 p-2 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-100"
                 >
-                  Relaxed comparability may mix rate types that are not identical. Each relaxed
-                  match is badged on the hospital it affects.
+                  These prices may not be like-for-like. Each difference is marked on the hospital
+                  it affects.
                 </p>
                 <div className="flex flex-wrap gap-x-4 gap-y-1">
                   {COMPARABILITY_POLICY_V1.relaxable_fields.map((d) => {
@@ -718,7 +718,7 @@ export function SearchControls(props: {
                           type="checkbox"
                           checked={on}
                           disabled={last}
-                          title={last ? "Keep at least one, or switch back to Strict" : undefined}
+                          title={last ? "Keep at least one, or untick the box above" : undefined}
                           onChange={(e) => toggleDim(d, e.target.checked)}
                         />
                         {formatRelaxableField(d)}
@@ -745,7 +745,7 @@ export function SearchControls(props: {
           </span>
         </summary>
         <div className="grid gap-3 pt-2 pb-3 sm:grid-cols-2 lg:grid-cols-[1fr_1fr_2fr]">
-          <Field label="Billing class">
+          <Field label="Which fees are included">
             {(id) => (
               <select
                 id={id}
@@ -768,7 +768,7 @@ export function SearchControls(props: {
               </select>
             )}
           </Field>
-          <Field label="Rate methodology">
+          <Field label="How the rate was set">
             {(id) => (
               <select
                 id={id}

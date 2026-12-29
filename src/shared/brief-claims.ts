@@ -9,6 +9,7 @@ import type {
   HospitalResult,
   InsuranceMode,
   QualityMeasure,
+  RelaxableField,
 } from "./schemas.js";
 
 const BASIS_LABEL: Record<AmountBasis, string> = {
@@ -20,6 +21,37 @@ const BASIS_LABEL: Record<AmountBasis, string> = {
   deidentified_min: "de-identified minimum negotiated rate",
   deidentified_max: "de-identified maximum negotiated rate",
 };
+
+/** The comparison policy's overlap note, in plain words. The policy value itself never changes. */
+export const qualityNoteText = (note: string) =>
+  note === POLICY.quality_overlap_note ? "These scores are too close to tell apart" : note;
+
+/** Plain names for the fields a relaxed comparison may let differ. */
+export const RELAXABLE_WORDS: Record<RelaxableField, string> = {
+  setting: "care setting",
+  billing_class: "which fees are included",
+  methodology: "how the rate was set",
+  modifiers: "billing modifiers",
+  drug_unit: "drug unit",
+  drug_type: "drug unit type",
+  code_set_signature: "what is bundled in",
+};
+
+/** Server badges look like `methodology: case rate (requested fee schedule)`. */
+export function plainBadge(badge: string): string {
+  const m = /^(\w+): (.*) \(requested (.*)\)$/.exec(badge);
+  if (!m) return badge;
+  const [, dim = "", value = "", requested = ""] = m;
+  const name = Object.hasOwn(RELAXABLE_WORDS, dim) ? RELAXABLE_WORDS[dim as RelaxableField] : dim;
+  const show = (v: string) => (v === "null" ? "not specified" : v);
+  if ((dim === "drug_unit" || dim === "drug_type") && requested === "null") {
+    return `${name}: ${show(value)}`;
+  }
+  return `${name}: ${show(value)} (you asked for ${show(requested)})`;
+}
+
+const listWords = (words: readonly string[]) =>
+  words.length < 2 ? words.join("") : `${words.slice(0, -1).join(", ")} and ${words.at(-1)}`;
 
 const usdFormat = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
 const usd = (n: number) => usdFormat.format(n);
@@ -49,7 +81,7 @@ function describeScore(q: QualityMeasure): string {
   const suffix = {
     stars_1_to_5: " of 5 stars",
     percent: "%",
-    ratio: " (ratio)",
+    ratio: "",
     rate_per_1000: " per 1,000",
     linear_mean_0_100: " of 100",
   }[q.score_unit];
@@ -57,7 +89,7 @@ function describeScore(q: QualityMeasure): string {
   const score = `${raw && Number(raw) === q.score_numeric ? raw : q.score_numeric}${suffix}`;
   const ci =
     q.lower_estimate !== null && q.higher_estimate !== null
-      ? ` (interval ${q.lower_estimate}${suffix}–${q.higher_estimate}${suffix})`
+      ? ` (likely range ${q.lower_estimate}${suffix} to ${q.higher_estimate}${suffix})`
       : "";
   return `${score}${ci}, ${q.direction === "lower_is_better" ? "lower" : "higher"} is better`;
 }
@@ -141,8 +173,8 @@ export function buildBriefClaims(
       pinned(
         ID.relaxedTier,
         "caveat",
-        "Relaxed comparability: these fields were not required to match exactly: " +
-          `${comparison.relaxed_dimensions.join(", ")}. Some rates may not be like-for-like.`,
+        `Prices may differ in ${listWords(comparison.relaxed_dimensions.map((d) => RELAXABLE_WORDS[d]))}. ` +
+          "Some rates may not be like-for-like.",
       ),
     );
   }
@@ -190,8 +222,8 @@ export function buildBriefClaims(
       pinned(
         ID.singlePriceSource,
         "cohort_notice",
-        `Only one hospital price file had a comparable ${basis} for ${code}, so there is no ` +
-          "comparison or percentile rank.",
+        `Only one hospital price file had a comparable ${basis} for ${code}, so there is ` +
+          "nothing to compare it with.",
       ),
     );
   } else if (!unranked) {
@@ -286,7 +318,7 @@ export function buildBriefClaims(
         claim({
           id: ID.qualityIndistinguishable,
           kind: "quality_indistinguishable",
-          text: `${period}: ${POLICY.quality_overlap_note}; confidence intervals overlap for ${joinNames(flagged)}.`,
+          text: `${period}: ${qualityNoteText(POLICY.quality_overlap_note)}. The likely ranges overlap for ${joinNames(flagged)}.`,
           required_comparison_fact: true,
           pinned: true,
           requires: caveatIds,
@@ -327,7 +359,15 @@ export function buildBriefClaims(
       claim({
         id: ID.hospital(h.ccn),
         kind: "hospital_summary",
-        text: describeHospital(h, basis, label, siblings, query.reporting_period, unranked),
+        text: describeHospital(
+          h,
+          basis,
+          label,
+          siblings,
+          query.reporting_period,
+          unranked,
+          comparison.quality_distinguishable,
+        ),
         ccn: h.ccn,
         mrf_id: h.mrf_id,
         required_comparison_fact: false,
@@ -349,6 +389,7 @@ function describeHospital(
   siblings: readonly HospitalResult[],
   period: string,
   unranked: boolean,
+  distinguishable: boolean,
 ): string {
   const parts = [
     (unranked
@@ -366,15 +407,19 @@ function describeHospital(
       ? `CMS ${measureLabel}, ${period} (${h.quality.scope === "hospital_wide" ? "hospital-wide" : "procedure-specific"}): ${describeScore(h.quality)}`
       : `no ${measureLabel} rating for this hospital in CMS data for ${period}`,
   );
-  if (!unranked && h.pareto_nondominated === true) parts.push("on the price–quality frontier");
+  if (!unranked && distinguishable && h.pareto_nondominated === true) {
+    parts.push("not beaten on both price and quality");
+  }
   if (!unranked && h.pareto_nondominated === false) {
     parts.push(
       "another hospital has a lower price for the same rating or a better rating at no higher price",
     );
   }
-  if (h.quality_note) parts.push(h.quality_note);
+  if (h.quality_note) parts.push(qualityNoteText(h.quality_note).replace("These", "these"));
   if (siblings.length > 0) parts.push(`shares one price file with ${joinNames(siblings)}`);
-  if (h.relaxed_badges.length > 0) parts.push(`relaxed match: ${h.relaxed_badges.join(", ")}`);
+  if (h.relaxed_badges.length > 0) {
+    parts.push(`may differ: ${h.relaxed_badges.map(plainBadge).join(", ")}`);
+  }
   return `${parts.join("; ")}.`;
 }
 
@@ -427,7 +472,7 @@ export function buildApprovedScriptPrompts(
       prompt(
         "network_status",
         "In-network status",
-        "Is this hospital facility (its NPI/CCN) in-network for my exact plan name?",
+        "Is this hospital in-network for my exact plan name?",
         "Out-of-network facilities can bill far more than the negotiated rates shown here.",
       ),
       prompt(

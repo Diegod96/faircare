@@ -81,7 +81,7 @@ export function SavedComparisons(props: {
               const choices = entry ? describeChoices(entry.comparison) : [];
               const details = choices
                 .filter(([label]) =>
-                  ["Quality measure", "Rate methodology", "Comparability"].includes(label),
+                  ["Quality measure", "How the rate was set", "Price matching"].includes(label),
                 )
                 .map(([label, value]) => `${label}: ${value}`)
                 .join(" · ");

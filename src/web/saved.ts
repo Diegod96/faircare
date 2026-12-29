@@ -149,8 +149,8 @@ export function describeChoices(
     ["Plan type", formatLob(p.line_of_business)],
     ["Price type", formatAmountBasis(p.amount_basis)],
     ["Care setting", formatSetting(p.setting)],
-    ["Billing class", formatBillingClass(p.billing_class)],
-    ["Rate methodology", formatMethodology(p.methodology)],
+    ["Which fees are included", formatBillingClass(p.billing_class)],
+    ["How the rate was set", formatMethodology(p.methodology)],
     ["Billing modifiers", relaxed.includes("modifiers") ? "Any" : (p.modifiers ?? "None")],
     ...(p.code_type === "NDC" || p.drug_unit !== null || p.drug_type !== null
       ? [["Drug billing", formatDrugBilling(p, relaxed)] as [string, string]]
@@ -160,8 +160,10 @@ export function describeChoices(
       `${measureLabel ?? p.measure_id} (${formatReportingPeriod(p.reporting_period)})`,
     ],
     [
-      "Comparability",
-      relaxed.length ? `Relaxed: ${relaxed.map(formatRelaxableField).join(", ")}` : "Strict",
+      "Price matching",
+      relaxed.length
+        ? `May differ: ${relaxed.map((d) => formatRelaxableField(d).toLowerCase()).join(", ")}`
+        : "Like-for-like prices only",
     ],
     ["Data snapshot", snapshot_id],
   ];

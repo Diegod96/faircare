@@ -261,8 +261,8 @@ describe("HospitalMap", () => {
     const t = text(out);
     expect(t).toContain("Synthetic Hospital 990101 · Synthetic Health");
     expect(t).toContain("Median published rate: $1,000.00");
-    expect(t).toContain("Quality: 0.8 (ratio) (lower is better)");
-    expect(t).toContain("On frontier");
+    expect(t).toContain("Quality: 0.8 (lower is better)");
+    expect(t).not.toContain("On frontier");
     expect(t).toContain("1 hospital without map coordinates is still listed below.");
     // Every hospital, located or not, stays reachable from the keyboard list.
     expect(out.match(/<button type="button" aria-pressed=/g)).toHaveLength(4);

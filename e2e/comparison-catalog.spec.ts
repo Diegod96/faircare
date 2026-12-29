@@ -66,7 +66,7 @@ async function refreshFromExpiredSource(page: Page, hospital: string) {
     .getByRole("button", { name: /View source/ })
     .click();
   const source = page.getByRole("region", { name: "Price source", exact: true });
-  await expect(source.getByRole("alert")).toContainText("Data snapshot updated");
+  await expect(source.getByRole("alert")).toContainText("Newer prices are available");
   await source.getByRole("button", { name: "Refresh" }).click();
   await expect(source).toHaveCount(0);
 }
@@ -275,7 +275,7 @@ for (const nullAvailable of [true, false]) {
         });
       });
 
-      const methodology = page.getByRole("combobox", { name: "Rate methodology" });
+      const methodology = page.getByRole("combobox", { name: "How the rate was set" });
       await page.goto("/");
       await expect(summary(page)).toContainText("Median $1,100.00");
       await procedure(page).selectOption(`NDC|${ndc}`);
@@ -434,7 +434,7 @@ apiTest(
     await modifiers.selectOption("JW");
     await expect(rated(page).getByText("$50.00", { exact: true })).toBeVisible();
 
-    await page.getByRole("checkbox", { name: /Allow relaxed comparability/ }).check();
+    await page.getByRole("checkbox", { name: /Include prices that don't match exactly/ }).check();
     await page.getByRole("checkbox", { name: "Billing modifiers", exact: true }).check();
     await expect(modifiers.locator("option:checked")).toHaveText("Any billing modifiers");
     await expect(drug).toHaveValue("");
@@ -451,7 +451,7 @@ apiTest(
       "Any quantity (UN)",
     ]);
     await drug.selectOption({ label: "Any quantity (ML)" });
-    await expect(summary(page)).toContainText("2 price files");
+    await expect(summary(page)).toContainText("from 2 price files");
     await expect(
       page.getByRole("note").filter({ hasText: "different drug billing units" }),
     ).toBeVisible();
@@ -469,15 +469,15 @@ apiTest(
 
     await page.getByRole("checkbox", { name: "Drug unit type", exact: true }).check();
     await expect(drug.locator("option:checked")).toHaveText("Any drug billing unit and type");
-    await expect(summary(page)).toContainText("Relaxed: Drug unit type");
-    await page.getByRole("checkbox", { name: "Relaxed comparability (opted in)" }).uncheck();
+    await expect(summary(page)).toContainText("May differ: drug unit type");
+    await page.getByRole("checkbox", { name: "Include prices that don't match exactly" }).uncheck();
     await expect(modifiers).toHaveValue("JW");
     await expect(drug.locator("option:checked")).toHaveText("1 ML");
-    await expect(summary(page)).toContainText("Strict comparability");
+    await expect(summary(page)).toContainText("Like-for-like prices only");
     await expect(rated(page).getByRole("radio", { name: new RegExp(summit) })).toBeVisible();
     await expect(rated(page).getByRole("radio", { name: new RegExp(harbor) })).toHaveCount(0);
 
-    await page.getByRole("checkbox", { name: /Allow relaxed comparability/ }).check();
+    await page.getByRole("checkbox", { name: /Include prices that don't match exactly/ }).check();
     await page.getByRole("checkbox", { name: "Code bundle", exact: true }).check();
     await expect(drug.getByRole("option")).toHaveText([
       "Choose a billing unit and type",
@@ -485,7 +485,7 @@ apiTest(
       "2 GR",
     ]);
     await drug.selectOption({ label: "2 GR" });
-    await expect(summary(page)).toContainText("Relaxed: Code bundle");
+    await expect(summary(page)).toContainText("May differ: what is bundled in");
     await expect(rated(page).getByText("$30.00", { exact: true })).toBeVisible();
     expect(comparisons.at(-1)?.getAll("relaxed_dimensions")).toEqual([
       "methodology",

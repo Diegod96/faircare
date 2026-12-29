@@ -1,3 +1,4 @@
+import { plainBadge, RELAXABLE_WORDS } from "../shared/brief-claims.js";
 import type { AmountBasis } from "../shared/ingest-schemas.js";
 import { AMOUNT_BASES, BILLING_CLASSES, SETTINGS } from "../shared/policy.js";
 import type {
@@ -111,41 +112,24 @@ const BILLING_CLASS_LABEL: Record<string, string> = {
 };
 export const formatBillingClass = (c: string) => labelFor(BILLING_CLASS_LABEL, c);
 
-const RELAXABLE_LABEL: Record<RelaxableField, string> = {
-  setting: "Care setting",
-  billing_class: "Billing class",
-  methodology: "Rate methodology",
-  modifiers: "Billing modifiers",
-  drug_unit: "Drug unit",
-  drug_type: "Drug unit type",
-  code_set_signature: "Code bundle",
-};
-export const formatRelaxableField = (f: string) => labelFor(RELAXABLE_LABEL, f);
+const capital = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
+export const formatRelaxableField = (f: string) =>
+  Object.hasOwn(RELAXABLE_WORDS, f) ? capital(RELAXABLE_WORDS[f as RelaxableField]) : humanize(f);
 
 export const formatMethodology = (m: string | null) => (m === null ? "Not specified" : humanize(m));
 
-/** Server badges look like `methodology: case rate (requested fee schedule)`. */
-export function formatRelaxedBadge(badge: string): string {
-  const m = /^(\w+): (.*) \(requested (.*)\)$/.exec(badge);
-  if (!m) return badge;
-  const [, dim = "", value = "", requested = ""] = m;
-  const show = (v: string) => (v === "null" ? "not specified" : v);
-  if ((dim === "drug_unit" || dim === "drug_type") && requested === "null") {
-    return `${formatRelaxableField(dim)}: ${show(value)}`;
-  }
-  return `${formatRelaxableField(dim)}: ${show(value)} (you asked for ${show(requested)})`;
-}
+export const formatRelaxedBadge = (badge: string) => capital(plainBadge(badge));
 
 export const qualityUnits = {
   stars_1_to_5: "of 5 stars",
   percent: "%",
   rate_per_1000: "per 1,000",
   linear_mean_0_100: "of 100",
-  ratio: "(ratio)",
+  ratio: "",
 } as const;
 
 export function formatQualityValue(value: string, unit: QualityMeasure["score_unit"]) {
-  return value + (unit === "percent" ? "" : " ") + qualityUnits[unit];
+  return value + (unit === "percent" || unit === "ratio" ? "" : " ") + qualityUnits[unit];
 }
 
 export function formatQualityScore(q: QualityMeasure | null): string {
