@@ -119,7 +119,10 @@ export function BriefAndScripts({
   const server = brief.data?.data;
   const claims = server?.claims ?? buildBriefClaims(comparison, query);
   const summaries = claims.filter((c) => c.kind === "hospital_summary");
-  const main = claims.filter((c) => c.kind !== "hospital_summary");
+  // The "No comparable prices found" box already says there are none.
+  const main = claims.filter(
+    (c) => c.kind !== "hospital_summary" && c.id !== "claim:notice:zero_results",
+  );
   const prompts = server?.script_prompts ?? buildApprovedScriptPrompts(comparison, mode);
   const errorMessage = brief.isError ? friendlyError(brief.error) : null;
   const stale = errorMessage === SNAPSHOT_UPDATED_MESSAGE;

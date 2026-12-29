@@ -14,6 +14,7 @@ import { loadManifest, type Snapshot } from "../src/server/manifest.js";
 import {
   buildApprovedScriptPrompts,
   buildBriefClaims,
+  formatReportingPeriod,
   hydrateClaimClosure,
 } from "../src/shared/brief-claims.js";
 import {
@@ -846,7 +847,13 @@ describe("buildBriefClaims", () => {
     const q = { ...qm("990101", 4, [3, 5]), score_unit, score_raw: "4%" };
     const claims = buildBriefClaims(comparisonOf([hr("990101", "MA", 1000, q)], []), Q);
     const text = claims.find((c) => c.kind === "hospital_summary")?.text;
-    for (const part of ["CMS", PERIOD, "hospital-wide", expected, expected.replace("4", "5")])
+    for (const part of [
+      "CMS",
+      formatReportingPeriod(PERIOD),
+      "hospital-wide",
+      expected,
+      expected.replace("4", "5"),
+    ])
       expect(text).toContain(part);
     expect(text).not.toContain("%%");
   });

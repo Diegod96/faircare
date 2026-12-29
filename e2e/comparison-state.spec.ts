@@ -56,7 +56,7 @@ test("blocks source actions while switching drug units and restores them for the
   await procedure.selectOption(`NDC|${ndc}`);
   await billing.selectOption({ label: "1 ML" });
   const summitRow = rated.getByRole("radio", { name: new RegExp(summit) }).locator("..");
-  await summitRow.getByRole("button", { name: /View source/ }).click();
+  await summitRow.getByRole("button", { name: /Where this price comes from/ }).click();
   await expect(source.getByRole("heading", { name: `Source for ${summit}` })).toBeVisible();
   await expect(
     source.getByRole("link", { name: "Hospital's published price file" }),
@@ -78,7 +78,7 @@ test("blocks source actions while switching drug units and restores them for the
     const stale = page.locator("[inert]");
     await expect(stale).toHaveAttribute("aria-busy", "true");
     const staleButton = stale
-      .getByRole("button", { name: /View source/, includeHidden: true })
+      .getByRole("button", { name: /Where this price comes from/, includeHidden: true })
       .first();
     await tryInactiveAction(page, staleButton);
     await expect(page.locator('[aria-label="Price source"]')).toHaveCount(0);
@@ -89,7 +89,7 @@ test("blocks source actions while switching drug units and restores them for the
   const harborRow = rated.getByRole("radio", { name: new RegExp(harbor) }).locator("..");
   await expect(harborRow.getByText("$45.00", { exact: true })).toBeVisible();
   await expect(source).toHaveCount(0);
-  await harborRow.getByRole("button", { name: /View source/ }).click();
+  await harborRow.getByRole("button", { name: /Where this price comes from/ }).click();
   await expect(source.getByRole("heading", { name: `Source for ${harbor}` })).toBeVisible();
   await expect(
     source.getByRole("link", { name: "Hospital's published price file" }),

@@ -1,4 +1,4 @@
-import { type KeyboardEvent, type Ref, useState } from "react";
+import { type KeyboardEvent, type ReactNode, type Ref, useState } from "react";
 import { qualityNoteText } from "../../shared/brief-claims.js";
 import type { BillingClass } from "../../shared/ingest-schemas.js";
 import { billingScopeNote } from "../../shared/policy.js";
@@ -102,6 +102,7 @@ function HospitalRows(props: {
   sourceKey?: string | null;
   sourcePanelId?: string;
   sourceTriggerRef?: Ref<HTMLButtonElement>;
+  sourcePanel?: ReactNode;
   onSelect: (key: string) => void;
   onViewSource: (h: HospitalResult) => void;
 }) {
@@ -179,6 +180,17 @@ function HospitalRows(props: {
                   </p>
                 </>
               )}
+              <button
+                type="button"
+                className="link text-left"
+                ref={sourceExpanded ? props.sourceTriggerRef : undefined}
+                aria-label={`Where this price comes from: ${h.hospital_name}`}
+                aria-expanded={sourceExpanded}
+                aria-controls={sourceExpanded ? props.sourcePanelId : undefined}
+                onClick={() => props.onViewSource(h)}
+              >
+                Where this price comes from
+              </button>
             </div>
             <div id={`quality-${key}`} className="space-y-1 text-sm lg:col-span-3 print:col-span-3">
               {props.rated && h.quality ? (
@@ -212,17 +224,6 @@ function HospitalRows(props: {
             </div>
             <div className="col-span-2 flex flex-col items-start gap-3 text-sm lg:col-span-3 print:col-span-3">
               <FinancialAidGate aid={h.financial_aid} />
-              <button
-                type="button"
-                className="btn-secondary"
-                ref={sourceExpanded ? props.sourceTriggerRef : undefined}
-                aria-label={`View source for ${h.hospital_name}`}
-                aria-expanded={sourceExpanded}
-                aria-controls={sourceExpanded ? props.sourcePanelId : undefined}
-                onClick={() => props.onViewSource(h)}
-              >
-                View source
-              </button>
             </div>
             {h.relaxed_badges.length > 0 && (
               <ul
@@ -235,6 +236,9 @@ function HospitalRows(props: {
                   </li>
                 ))}
               </ul>
+            )}
+            {sourceExpanded && props.sourcePanel && (
+              <div className="col-span-2 min-w-0 lg:col-span-12">{props.sourcePanel}</div>
             )}
           </div>
         );
@@ -250,6 +254,7 @@ export function HospitalList(props: {
   sourceKey?: string | null;
   sourcePanelId?: string;
   sourceTriggerRef?: Ref<HTMLButtonElement>;
+  sourcePanel?: ReactNode;
   onSelect: (key: string) => void;
   onViewSource: (h: HospitalResult) => void;
 }) {
@@ -269,6 +274,7 @@ export function HospitalList(props: {
     sourceKey: props.sourceKey,
     sourcePanelId: props.sourcePanelId,
     sourceTriggerRef: props.sourceTriggerRef,
+    sourcePanel: props.sourcePanel,
     onSelect: props.onSelect,
     onViewSource: props.onViewSource,
   };

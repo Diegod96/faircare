@@ -44,6 +44,7 @@ import { SearchControls } from "../src/web/components/SearchControls.js";
 import {
   deriveInitialParams,
   drugBillingOptions,
+  formatDay,
   formatPayer,
   formatPercentileRank,
   formatQualityScore,
@@ -673,8 +674,8 @@ describe("frozen consumer states", () => {
     expect(text(out)).toContain("No comparable prices found");
     expect(text(out)).toContain("Include prices that don't match exactly");
     expect(text(out)).toContain("Reset search");
-    expect(text(out)).toContain("Median N/A");
-    expect(text(out)).not.toContain("Median N/A (single source)");
+    expect(text(out)).not.toContain("Median N/A");
+    expect(text(out)).not.toContain("0 price files");
   });
 
   it("State 2: a single price source has percentile N/A and no comparative price claims", () => {
@@ -817,7 +818,7 @@ describe("Hospital evidence", () => {
     );
     expect(rows).toContain("Likely range: 3 to 5 per 1,000");
     expect(rows).toContain("Hospital-wide");
-    expect(rows).toContain(formatReportingPeriod(PERIOD));
+    expect(rows).toContain(text(formatReportingPeriod(PERIOD)));
   });
 });
 
@@ -1002,8 +1003,11 @@ describe("ParetoChart", () => {
     const selected = chart(c, "M990213:990213");
     const labelKeys = (markup: string) =>
       Array.from(markup.matchAll(/data-label="([^"]+)"/g), (match) => match[1]);
-    expect(labelKeys(initial)).toEqual(["M990214:990214"]);
+    // Points drawn on top of one another share one name; the selected one keeps its own.
+    expect(labelKeys(initial)).toEqual(["M990201:990201", "M990214:990214"]);
+    // The selected name takes the room the crowd's shared name would use.
     expect(labelKeys(selected)).toEqual(["M990213:990213", "M990214:990214"]);
+    expect(initial).toContain(">13 hospitals at $0.00</text>");
 
     for (const out of [initial, selected]) {
       expect(count(out, 'role="button" tabindex="0"')).toBe(1);
@@ -1126,7 +1130,8 @@ describe("HospitalList", () => {
     const unrated = hospital("993301", 800, { mrf_id: rated.mrf_id });
     const cohort = ratedComparison(false, { hospitals: [rated], unrated_hospitals: [unrated] });
     const props = { comparison: cohort, query: IBX, selectedKey: null, onSelect: noop };
-    const sourceLabel = (h: HospitalResult) => `aria-label="View source for ${h.hospital_name}"`;
+    const sourceLabel = (h: HospitalResult) =>
+      `aria-label="Where this price comes from: ${h.hospital_name}"`;
 
     for (const [sourceFor, sibling] of [
       [rated, unrated],
@@ -1136,17 +1141,19 @@ describe("HospitalList", () => {
       const panelId = out.match(/<section id="([^"]+)" aria-label="Price source"/)?.[1];
       expect(panelId).toBeTruthy();
       expect(out).toContain(
-        `${sourceLabel(sourceFor)} aria-expanded="true" aria-controls="${panelId}">View source`,
+        `${sourceLabel(sourceFor)} aria-expanded="true" aria-controls="${panelId}">Where this price comes from`,
       );
       expect(count(out, 'aria-expanded="true"')).toBe(1);
-      expect(out).toContain(`${sourceLabel(sibling)} aria-expanded="false">View source`);
+      expect(out).toContain(
+        `${sourceLabel(sibling)} aria-expanded="false">Where this price comes from`,
+      );
       expect(text(out)).toContain(`Source for ${sourceFor.hospital_name}`);
       expect(out).toContain('id="hospitals-heading" tabindex="-1"');
       expect(out).not.toContain('role="dialog"');
     }
 
     const collapsed = html(createElement(ComparisonView, props));
-    expect(count(collapsed, 'aria-expanded="false">View source')).toBe(2);
+    expect(count(collapsed, 'aria-expanded="false">Where this price comes from')).toBe(2);
     expect(collapsed).not.toContain('aria-label="Price source"');
   });
 
@@ -1169,7 +1176,7 @@ describe("HospitalList", () => {
     expect(out).not.toMatch(/specialty|pediatric/i);
     expect(count(out, 'role="radiogroup"')).toBe(2);
     expect(count(out, 'role="radio"')).toBe(4);
-    expect(count(text(out), "View source")).toBe(4);
+    expect(count(text(out), "Where this price comes from")).toBe(4);
     expect(count(text(out), "No verified financial assistance link on file")).toBe(4);
     expect(text(out)).toContain("Not beaten on both price and quality");
   });
@@ -1344,7 +1351,7 @@ describe("patient-clean output", () => {
       new SyntaxError("Unexpected token '<', \"<html>\" is not valid JSON"),
     );
     expect(syntax).not.toContain("Unexpected token");
-    expect(syntax).toContain("Something went wrong");
+    expect(syntax).toContain("This information didn't load");
   });
 
   it("formats PHL payer acronyms, deduplicated LOBs, and double-dot reporting periods", () => {
@@ -1359,8 +1366,10 @@ describe("patient-clean output", () => {
     expect(formatPayer("tricare", "tricare")).toBe("TRICARE");
     expect(formatPayer("medicaid_ffs", "medicaid_ffs")).toBe("Medicaid FFS");
     expect(formatPayer("medicare_ffs", "medicare_ffs")).toBe("Medicare FFS");
-    expect(formatReportingPeriod("2023-07-01..2025-06-30")).toBe("2023-07-01 to 2025-06-30");
-    expect(formatReportingPeriod("2023-07-01/2025-06-30")).toBe("2023-07-01 to 2025-06-30");
+    expect(formatReportingPeriod("2023-07-01..2025-06-30")).toBe(
+      "July\u00a02023 to June\u00a02025",
+    );
+    expect(formatReportingPeriod("2023-07-01/2025-06-30")).toBe("July\u00a02023 to June\u00a02025");
   });
 
   it("renders h1 landmark, integer star-rating Y-axis ticks, and aria-expanded on View source", () => {
@@ -1426,5 +1435,22 @@ describe("patient-clean output", () => {
       createElement(QueryClientProvider, { client }, createElement(App)),
     );
     expect(appOut).toMatch(/<h1[^>]*>FairCare<\/h1>/);
+  });
+});
+
+describe("dates", () => {
+  const zone = process.env.TZ;
+  afterAll(() => {
+    if (zone === undefined) delete process.env.TZ;
+    else process.env.TZ = zone;
+  });
+
+  it.each(["America/New_York", "Asia/Tokyo"])("never move the day in %s", (tz) => {
+    process.env.TZ = tz;
+    expect(formatDay("2026-11-01").replaceAll("\u00a0", " ")).toBe("Nov 1, 2026");
+    expect(formatDay("2026-11-01T00:00:00Z").replaceAll("\u00a0", " ")).toBe("Nov 1, 2026");
+    expect(formatReportingPeriod("2023-07-01/2025-06-30").replaceAll("\u00a0", " ")).toBe(
+      "July 2023 to June 2025",
+    );
   });
 });

@@ -3,9 +3,11 @@ import type { ProvenanceResult } from "../../shared/schemas.js";
 import {
   fetchProvenance,
   friendlyError,
+  loadError,
   type ProvenanceParams,
   SNAPSHOT_UPDATED_MESSAGE,
 } from "../api.js";
+import { formatDay } from "../format.js";
 
 export const provenanceQueryKey = (p: ProvenanceParams) =>
   [
@@ -48,7 +50,9 @@ export function ProvenancePanel({
     const expired = msg === SNAPSHOT_UPDATED_MESSAGE;
     return (
       <div role="alert" className="flex flex-wrap items-center gap-2 text-sm">
-        <span className="text-rose-700 dark:text-rose-300">{msg}</span>
+        <span className="text-rose-700 dark:text-rose-300">
+          {loadError(q.error, "The source details didn't load.")}
+        </span>
         <button
           type="button"
           className="btn-secondary"
@@ -76,7 +80,8 @@ export function ProvenanceDetails({ data }: { data: ProvenanceResult }) {
         <div key={s.mrf_id} className="break-inside-avoid space-y-1">
           <p className="font-medium">{s.hospital_name}</p>
           <p className="text-slate-600 dark:text-slate-300">
-            Price file last updated: {s.last_updated_on ?? "not stated by the hospital"}
+            Price file last updated:{" "}
+            {s.last_updated_on ? formatDay(s.last_updated_on) : "not stated by the hospital"}
           </p>
           <p>
             <a className="link" href={s.source_url} target="_blank" rel="noopener noreferrer">

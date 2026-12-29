@@ -1,4 +1,4 @@
-import { plainBadge, RELAXABLE_WORDS } from "../shared/brief-claims.js";
+import { formatReportingPeriod, plainBadge, RELAXABLE_WORDS } from "../shared/brief-claims.js";
 import type { AmountBasis } from "../shared/ingest-schemas.js";
 import { AMOUNT_BASES, BILLING_CLASSES, SETTINGS } from "../shared/policy.js";
 import type {
@@ -19,16 +19,22 @@ export type SearchParams = CompareContext &
   (DrugBillingPair | { drug_unit: undefined; drug_type: undefined });
 
 const usdFormat = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
+export const formatUsd = (n: number | null | undefined) =>
+  n === null || n === undefined ? "N/A" : usdFormat.format(n);
+const usdWhole = new Intl.NumberFormat("en-US", {
+  style: "currency",
+  currency: "USD",
+  maximumFractionDigits: 0,
+});
 const usdCompact = new Intl.NumberFormat("en-US", {
   style: "currency",
   currency: "USD",
   notation: "compact",
   maximumFractionDigits: 1,
 });
-
-export const formatUsd = (n: number | null | undefined) =>
-  n === null || n === undefined ? "N/A" : usdFormat.format(n);
-export const formatUsdCompact = (n: number) => usdCompact.format(n);
+/** Axis labels: written in full below $10,000, so a mark never looks rounder than its place. */
+export const formatUsdAxis = (n: number) =>
+  n >= 10_000 ? usdCompact.format(n) : (Number.isInteger(n) ? usdWhole : usdFormat).format(n);
 
 const ordinal = (n: number) => {
   const s = ["th", "st", "nd", "rd"];
@@ -159,7 +165,7 @@ export function publishedAmount(h: HospitalResult, unranked: boolean) {
 export const formatDirection = (q: Pick<QualityMeasure, "direction">) =>
   q.direction === "lower_is_better" ? "lower is better" : "higher is better";
 
-export const formatReportingPeriod = (p: string) => p.replace(/\.\.|\//, " to ");
+export { formatDay, formatReportingPeriod } from "../shared/brief-claims.js";
 
 export function formatDrugBilling(
   { drug_unit: unit, drug_type: type }: DrugBillingPair,

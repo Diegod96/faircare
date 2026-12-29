@@ -386,7 +386,7 @@ test("tabs through keyboard selection and source disclosure with the map offline
 
   const source = page.getByRole("region", { name: "Price source", exact: true });
   const disclosure = rated.getByRole("button", {
-    name: `View source for ${riverside}`,
+    name: `Where this price comes from: ${riverside}`,
     exact: true,
   });
   const policy = riversideRadio.locator("..").getByRole("link", {
@@ -402,7 +402,7 @@ test("tabs through keyboard selection and source disclosure with the map offline
   await expect(disclosure).toHaveAttribute("aria-expanded", "true");
   await expect(source.getByRole("heading", { name: `Source for ${riverside}` })).toBeVisible();
   await expect(source).toBeFocused();
-  await expect(source).toContainText("Price file last updated: 2026-11-01");
+  await expect(source).toContainText(/Price file last updated: Nov\s1,\s2026/);
   await expect(source).toContainText("Riverside Main Campus");
   await expect(source).toContainText("Code CPT 00100");
   await expect(
@@ -426,11 +426,11 @@ test("keyboard Close restores focus to the last hospital opened from a shared pr
   const sourceLink = source.getByRole("link", { name: "Hospital's published price file" });
   const close = source.getByRole("button", { name: "Close" });
   const general = rated.getByRole("button", {
-    name: `View source for ${generalName}`,
+    name: `Where this price comes from: ${generalName}`,
     exact: true,
   });
   const community = rated.getByRole("button", {
-    name: `View source for ${communityName}`,
+    name: `Where this price comes from: ${communityName}`,
     exact: true,
   });
 
@@ -477,7 +477,7 @@ test("keyboard Close focuses the Hospitals heading when the source trigger is de
   const hospitals = page.getByRole("region", { name: "Hospitals", exact: true });
   const source = hospitals.getByRole("region", { name: "Price source", exact: true });
   const trigger = hospitals.getByRole("button", {
-    name: `View source for ${riverside}`,
+    name: `Where this price comes from: ${riverside}`,
     exact: true,
   });
 
@@ -815,4 +815,37 @@ test("keeps the price axis readable when the chart narrows", async ({ page }) =>
   await checkAxis();
   await page.setViewportSize({ width: 1280, height: 800 });
   await checkAxis();
+});
+
+test("a reload keeps this tab's choices, and an opened link wins over them", async ({ page }) => {
+  await page.goto("/");
+  const insurance = page.getByRole("combobox", { name: "Insurance" });
+  const procedure = page.getByRole("combobox", { name: "Procedure" });
+  const search = page.getByRole("searchbox", { name: "Search procedures (name or code)" });
+  const first = await procedure.inputValue();
+  await procedure.selectOption("MS-DRG|001");
+  await insurance.selectOption({ index: 1 });
+  const payer = await insurance.inputValue();
+  await search.fill("stay");
+  await page.reload();
+  await expect(procedure).toHaveValue("MS-DRG|001");
+  await expect(insurance).toHaveValue(payer);
+  await expect(search).toHaveValue("stay");
+  // Insurance choices never go into the address.
+  expect(new URL(page.url()).hash).toBe("");
+  expect(new URL(page.url()).search).toBe("");
+
+  // Keep the current choices as a link, change them, then open that link.
+  await page.getByRole("button", { name: "Share" }).click();
+  const link = await page.getByRole("textbox", { name: "Comparison link" }).inputValue();
+  await search.fill("");
+  await procedure.selectOption(first);
+  await page.goto("about:blank");
+  await page.goto(link);
+  await expect(procedure).toHaveValue("MS-DRG|001");
+
+  // Damaged storage is ignored.
+  await page.evaluate(() => sessionStorage.setItem("faircare-tab-choices", "{broken"));
+  await page.goto("/");
+  await expect(procedure).toHaveValue(first);
 });

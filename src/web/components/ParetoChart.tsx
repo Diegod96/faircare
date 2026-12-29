@@ -4,7 +4,7 @@ import {
   formatDirection,
   formatQualityScore,
   formatUsd,
-  formatUsdCompact,
+  formatUsdAxis,
   qualityContext,
   qualityUnits,
   unrankedPrices,
@@ -29,6 +29,22 @@ type Scale = "linear" | "log";
 const ticks = (lo: number, hi: number, n = 4) =>
   Array.from({ length: n + 1 }, (_, i) => lo + ((hi - lo) * i) / n);
 
+/** The smallest 1, 2 or 5 step (times a power of ten) giving at most `count` gaps across `span`. */
+export function niceStep(span: number, count: number): number {
+  const raw = span / count;
+  const unit = 10 ** Math.floor(Math.log10(raw));
+  return ([1, 2, 5].find((m) => m * unit >= raw * (1 - 1e-9)) ?? 10) * unit;
+}
+
+/** Every multiple of `step` inside [lo, hi], free of floating point dust. */
+export const stepTicks = (lo: number, hi: number, step: number) => {
+  const out: number[] = [];
+  for (let i = Math.ceil(lo / step - 1e-9); i * step <= hi + step * 1e-9; i++) {
+    out.push(Number((i * step).toPrecision(12)));
+  }
+  return out;
+};
+
 const yAxisTicks = (lo: number, hi: number, unit: QualityMeasure["score_unit"]) => {
   if (unit === "stars_1_to_5") {
     const start = Math.max(1, Math.ceil(lo));
@@ -37,7 +53,7 @@ const yAxisTicks = (lo: number, hi: number, unit: QualityMeasure["score_unit"]) 
       return Array.from({ length: end - start + 1 }, (_, i) => start + i);
     }
   }
-  return ticks(lo, hi);
+  return stepTicks(lo, hi, niceStep(hi - lo, 6));
 };
 
 /** 1–2–5 ticks per decade inside [10^lo, 10^hi]: denser on narrow spreads, thinner on wide ones. */
@@ -184,6 +200,8 @@ type Box = { x0: number; y0: number; x1: number; y1: number };
 const overlaps = (a: Box, b: Box) => a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1;
 const distanceToBox = ({ cx, cy }: { cx: number; cy: number }, box: Box) =>
   Math.hypot(Math.max(box.x0 - cx, 0, cx - box.x1), Math.max(box.y0 - cy, 0, cy - box.y1));
+const touching = (a: { cx: number; cy: number }, b: { cx: number; cy: number }) =>
+  Math.hypot(a.cx - b.cx, a.cy - b.cy) <= 12;
 const LABEL_H = 12;
 const LABEL_HALO = 2;
 const labelWidth = (s: string) => s.length * 7.5;
@@ -341,10 +359,14 @@ export function ParetoChart(props: {
       if (last === undefined || x(value) - x(last) >= PRICE_TICK_SPACING) xTicks.push(value);
     }
   } else {
-    const [x0Raw, x1] = pad(minX, maxX);
-    const x0 = minX >= 0 ? Math.max(0, x0Raw) : x0Raw;
+    const [x0Raw, x1Raw] = pad(minX, maxX);
+    const gaps = Math.max(2, Math.min(5, Math.floor(plotW / 45)));
+    const step = niceStep(x1Raw - x0Raw, gaps);
+    const low = Math.floor(x0Raw / step) * step;
+    const x0 = minX >= 0 ? Math.max(0, low) : low;
+    const x1 = Math.ceil(x1Raw / step) * step;
     x = (v) => M.l + ((v - x0) / (x1 - x0)) * plotW;
-    xTicks = ticks(x0, x1, Math.min(4, Math.floor(plotW / PRICE_TICK_SPACING)));
+    xTicks = stepTicks(x0, x1, step);
   }
   const minY = Math.min(...ys);
   const [y0Raw, y1] = pad(minY, Math.max(...ys));
@@ -399,6 +421,7 @@ export function ParetoChart(props: {
       key,
       index: i,
       name: shortNames[i] as string,
+      fullName: h.hospital_name,
       color: PALETTE[i % PALETTE.length] as (typeof PALETTE)[number],
       onFrontier,
       active,
@@ -440,51 +463,82 @@ export function ParetoChart(props: {
         )
     : [];
   const placed: Box[] = [];
-  const labels = labelled.flatMap((p) => {
-    const w = labelWidth(p.name);
+  // Points drawn on top of one another share a name; the active one keeps its own.
+  const groups: (typeof points)[] = [];
+  for (const p of labelled) {
+    const group = p.active
+      ? undefined
+      : groups.find(([first]) => first && !first.active && touching(first, p));
+    if (group) group.push(p);
+    else groups.push([p]);
+  }
+  // The frontier line, as spots no name may cover.
+  const lineSpots =
+    canGuide && showGuide
+      ? frontier.slice(1).flatMap((h, i) => {
+          const from = frontier[i] as Rated;
+          return ticks(0, 1, 40).map((t) => ({
+            x: x(from.mrf_median_usd) * (1 - t) + x(h.mrf_median_usd) * t,
+            y: y(from.quality.score_numeric) * (1 - t) + y(h.quality.score_numeric) * t,
+          }));
+        })
+      : [];
+  const labels = groups.flatMap((group) => {
+    const p = group[0] as (typeof points)[number];
+    const samePrice = group.every((o) => o.h.mrf_median_usd === p.h.mrf_median_usd);
+    const together = `${group.length} hospitals${samePrice ? ` at ${formatUsd(p.h.mrf_median_usd)}` : ""}`;
+    // A cut name is tried in full first, in case there is room for it.
+    const texts =
+      group.length > 1 ? [together] : p.name.includes("…") ? [p.fullName, p.name] : [p.name];
     const d = p.r + 4;
-    const candidates = [
-      { x: p.cx + d, y: p.cy - d, anchor: "start" as const },
-      { x: p.cx - d, y: p.cy - d, anchor: "end" as const },
-      { x: p.cx + d, y: p.cy + d + LABEL_H - 2, anchor: "start" as const },
-      { x: p.cx - d, y: p.cy + d + LABEL_H - 2, anchor: "end" as const },
-      { x: p.cx, y: p.cy - d - 2, anchor: "middle" as const },
-      { x: p.cx, y: p.cy + d + LABEL_H, anchor: "middle" as const },
-    ].map((cand) => {
-      const left =
-        cand.anchor === "start" ? cand.x : cand.anchor === "end" ? cand.x - w : cand.x - w / 2;
-      const box = {
-        x0: left - LABEL_HALO,
-        y0: cand.y - LABEL_H,
-        x1: left + w + LABEL_HALO,
-        y1: cand.y + 2 + LABEL_HALO,
-      };
-      return { ...cand, box };
-    });
-    // A nearby marker, even a dimmed one, can make a label look like it belongs to it.
-    // Only the active overlay can disambiguate markers drawn on top of one another.
-    const unambiguous = (box: Box) => {
-      const own = distanceToBox(p, box);
-      return points.every((other) => {
-        if (other === p) return true;
-        const overlaid = p.active && Math.hypot(p.cx - other.cx, p.cy - other.cy) <= p.r + other.r;
-        return distanceToBox(other, box) >= Math.max(other.r + 1, overlaid ? own : 2 * own);
-      });
-    };
-    const free = candidates.find(
-      ({ box }) =>
-        box.x0 >= M.l + 2 &&
-        box.x1 <= W - 6 &&
-        box.y0 >= M.t - 10 &&
-        box.y1 <= H - M.b - 2 &&
-        !placed.some((b) => overlaps(b, box)) &&
-        unambiguous(box),
-    );
-    if (!free) return [];
-    placed.push(free.box);
-    const dim = emphasis && activeKey !== null && !p.active;
-    return [{ p, x: free.x, y: free.y, anchor: free.anchor, opacity: dim ? 0.6 : 1 }];
+    for (const name of texts) {
+      const w = labelWidth(name);
+      const free = [
+        { x: p.cx + d, y: p.cy - d, anchor: "start" as const },
+        { x: p.cx - d, y: p.cy - d, anchor: "end" as const },
+        { x: p.cx + d, y: p.cy + d + LABEL_H - 2, anchor: "start" as const },
+        { x: p.cx - d, y: p.cy + d + LABEL_H - 2, anchor: "end" as const },
+        { x: p.cx, y: p.cy - d - 2, anchor: "middle" as const },
+        { x: p.cx, y: p.cy + d + LABEL_H, anchor: "middle" as const },
+      ]
+        .map((cand) => {
+          const left =
+            cand.anchor === "start" ? cand.x : cand.anchor === "end" ? cand.x - w : cand.x - w / 2;
+          const box = {
+            x0: left - LABEL_HALO,
+            y0: cand.y - LABEL_H,
+            x1: left + w + LABEL_HALO,
+            y1: cand.y + 2 + LABEL_HALO,
+          };
+          return { ...cand, box };
+        })
+        .find(
+          ({ box }) =>
+            box.x0 >= M.l + 2 &&
+            box.x1 <= W - 6 &&
+            box.y0 >= M.t - 10 &&
+            box.y1 <= H - M.b - 2 &&
+            !placed.some((b) => overlaps(b, box)) &&
+            !lineSpots.some((s) => s.x > box.x0 && s.x < box.x1 && s.y > box.y0 && s.y < box.y1) &&
+            unambiguous(p, group, box),
+        );
+      if (!free) continue;
+      placed.push(free.box);
+      const dim = emphasis && activeKey !== null && !p.active;
+      return [{ p, name, x: free.x, y: free.y, anchor: free.anchor, opacity: dim ? 0.6 : 1 }];
+    }
+    return [];
   });
+  // A nearby marker, even a dimmed one, can make a label look like it belongs to it.
+  // Only the active overlay can disambiguate markers drawn on top of one another.
+  function unambiguous(p: (typeof points)[number], group: typeof points, box: Box) {
+    const own = distanceToBox(p, box);
+    return points.every((other) => {
+      if (group.includes(other)) return true;
+      const overlaid = p.active && Math.hypot(p.cx - other.cx, p.cy - other.cy) <= p.r + other.r;
+      return distanceToBox(other, box) >= Math.max(other.r + 1, overlaid ? own : 2 * own);
+    });
+  }
 
   const details = (h: Rated) =>
     `${h.hospital_name}: median published rate ${formatUsd(h.mrf_median_usd)} (range ${formatUsd(h.mrf_min_usd)}–${formatUsd(h.mrf_max_usd)}). ${h.quality.measure_label} ${formatQualityScore(h.quality)}, ${formatDirection(h.quality)}.`;
@@ -595,7 +649,7 @@ export function ParetoChart(props: {
               textAnchor="middle"
               className="fill-current text-[11px]"
             >
-              {formatUsdCompact(t)}
+              {formatUsdAxis(t)}
             </text>
           </g>
         ))}
@@ -738,7 +792,7 @@ export function ParetoChart(props: {
             />
           </g>
         )}
-        {labels.map(({ p, x: lx, y: ly, anchor, opacity }) => (
+        {labels.map(({ p, name, x: lx, y: ly, anchor, opacity }) => (
           <text
             key={`l${p.key}`}
             data-label={p.key}
@@ -751,7 +805,7 @@ export function ParetoChart(props: {
             strokeLinejoin="round"
             className="pointer-events-none fill-slate-800 stroke-white text-[11px] font-medium dark:fill-slate-100 dark:stroke-slate-900"
           >
-            {p.name}
+            {name}
           </text>
         ))}
       </svg>

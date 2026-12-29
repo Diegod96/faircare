@@ -7,6 +7,7 @@ import {
   friendlyError,
   SNAPSHOT_UPDATED_MESSAGE,
 } from "../api.js";
+import { formatDay } from "../format.js";
 import { describeChoices, encodeComparison } from "../saved.js";
 import { ProvenanceDetails, provenanceQueryKey } from "./ProvenancePanel.js";
 import type { SaveResult } from "./SavedComparisons.js";
@@ -215,7 +216,7 @@ export function PrintDetails(props: Shown) {
       <section className="break-inside-avoid space-y-2">
         <h2 className="text-lg font-semibold">About this comparison</h2>
         <Choices {...props} />
-        {sources && <p>Data snapshot created: {sources.created_at.slice(0, 10)}</p>}
+        {sources && <p>Data snapshot created: {formatDay(sources.created_at)}</p>}
       </section>
       {c.price_cohort_n > 0 && (
         <section className="space-y-2">

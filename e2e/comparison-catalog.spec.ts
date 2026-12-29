@@ -63,7 +63,7 @@ async function refreshFromExpiredSource(page: Page, hospital: string) {
   await rated(page)
     .getByRole("radio", { name: new RegExp(hospital) })
     .locator("..")
-    .getByRole("button", { name: /View source/ })
+    .getByRole("button", { name: /Where this price comes from/ })
     .click();
   const source = page.getByRole("region", { name: "Price source", exact: true });
   await expect(source.getByRole("alert")).toContainText("Newer prices are available");

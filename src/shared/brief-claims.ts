@@ -53,6 +53,40 @@ export function plainBadge(badge: string): string {
 const listWords = (words: readonly string[]) =>
   words.length < 2 ? words.join("") : `${words.slice(0, -1).join(", ")} and ${words.at(-1)}`;
 
+const MONTHS = [
+  "January",
+  "February",
+  "March",
+  "April",
+  "May",
+  "June",
+  "July",
+  "August",
+  "September",
+  "October",
+  "November",
+  "December",
+];
+const ISO_DAY = /^(\d{4})-(0[1-9]|1[0-2])-(\d{2})/;
+
+/** "Nov 1, 2026", read from the text so no time zone can move the day. The spaces never wrap. */
+export function formatDay(value: string): string {
+  const [, year, month, day] = ISO_DAY.exec(value) ?? [];
+  if (!year) return value;
+  return `${MONTHS[Number(month) - 1]?.slice(0, 3)}\u00a0${Number(day)},\u00a0${year}`;
+}
+
+/** "July 2023 to June 2025". A month and its year never wrap apart. */
+export function formatReportingPeriod(period: string): string {
+  return period
+    .split(/\.\.|\//)
+    .map((part) => {
+      const [, year, month] = ISO_DAY.exec(part) ?? [];
+      return year ? `${MONTHS[Number(month) - 1]}\u00a0${year}` : part;
+    })
+    .join(" to ");
+}
+
 const usdFormat = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
 const usd = (n: number) => usdFormat.format(n);
 
@@ -255,7 +289,7 @@ export function buildBriefClaims(
 
     const rated = comparison.hospitals.filter((h) => h.quality?.score_numeric != null);
     const scope = rated[0]?.quality?.scope;
-    const period = `${label}, ${query.reporting_period} (CMS${scope ? `, ${scope.replace("_", "-")}` : ""})`;
+    const period = `${label}, ${formatReportingPeriod(query.reporting_period)} (CMS${scope ? `, ${scope.replace("_", "-")}` : ""})`;
     if (comparison.rated_ccn_count >= 2 && comparison.quality_distinguishable) {
       const byQuality = [...rated].sort(
         (a, b) =>
@@ -404,8 +438,8 @@ function describeHospital(
   }
   parts.push(
     h.quality && h.quality.score_numeric != null
-      ? `CMS ${measureLabel}, ${period} (${h.quality.scope === "hospital_wide" ? "hospital-wide" : "procedure-specific"}): ${describeScore(h.quality)}`
-      : `no ${measureLabel} rating for this hospital in CMS data for ${period}`,
+      ? `CMS ${measureLabel}, ${formatReportingPeriod(period)} (${h.quality.scope === "hospital_wide" ? "hospital-wide" : "procedure-specific"}): ${describeScore(h.quality)}`
+      : `no ${measureLabel} rating for this hospital in CMS data for ${formatReportingPeriod(period)}`,
   );
   if (!unranked && distinguishable && h.pareto_nondominated === true) {
     parts.push("not beaten on both price and quality");
