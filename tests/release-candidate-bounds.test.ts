@@ -316,7 +316,8 @@ describe("a fault after valid batches", () => {
     const { byte_offset, byte_length } = lastBlock(kind);
     const data = readFileSync(file(kind));
     let at = byte_offset + byte_length - 1;
-    while (!/\d/.test(String.fromCharCode(data[at] ?? 0))) at--;
+    while (at >= byte_offset && !/\d/.test(String.fromCharCode(data[at] ?? 0))) at--;
+    if (at < byte_offset) throw new Error(`No digit to damage in the last ${kind} block`);
     data[at] = (data[at] ?? 0) ^ 1;
     writeFileSync(file(kind), data);
   };
@@ -325,8 +326,8 @@ describe("a fault after valid batches", () => {
     const intact = readFileSync(file(kind));
     const connect = vi.spyOn(DuckDBInstance.prototype, "connect");
     const close = vi.spyOn(DuckDBConnection.prototype, "closeSync");
+    fault();
     try {
-      fault();
       return await answer(ROUTES[kind]);
     } finally {
       writeFileSync(file(kind), intact);
@@ -430,14 +431,14 @@ describe("a client that leaves after the first batch", () => {
   });
 });
 
-it("answers three requests four times each, all at once, from private tables", async () => {
+it("answers 12 concurrent requests, three launched four times each, from private tables", async () => {
   const names = ["compare: drug 10 ML", "compare: worked example", "provenance: whole snapshot"];
   const asked = [...names, ...names, ...names, ...names];
   const answers = await Promise.all(asked.map((name) => answer(name)));
   expect(answers).toEqual(asked.map((name) => recorded(name).response));
 });
 
-/** The whole pointer and every receipt, by publication ID. */
+/** The pointer's digest and publication ID, and every receipt by publication ID. */
 async function published() {
   if (!database) {
     const { active: digest, publication: publication_id, publications } = memory.state;
