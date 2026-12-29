@@ -115,19 +115,26 @@ A PID written by a container has no meaning on the host or in another container,
 docker ps --filter volume=/app/data/raw/phl
 ```
 
-Remove only the lock files whose owners you confirmed have stopped. For a legacy directory lock, remove its `owner.json` and use `rmdir` on the lock directory. Then delete any leftover `.refresh-stage/.ingest-tmp` directory to free its disk space. Check the [result of the interrupted run](#unknown-result) before you retry the refresh, and keep the schedule paused while you do. The retry cleans the staged snapshots once it holds both locks.
+Remove only the lock files whose owners you confirmed have stopped. For a legacy directory lock, remove its `owner.json` and use `rmdir` on the lock directory. Then delete any leftover `.refresh-stage/.ingest-tmp` directory to free its disk space. Don't retry the refresh until the [result of the interrupted run](#unknown-result) is settled, and keep the schedule paused until then. A retry cleans the staged snapshots once it holds both locks.
 
 ### Unknown result
 
-A final JSON record with `failed` means that run did not replace the live manifest. If the run was killed or its record was lost, it may have activated. The refresh does not retry by itself, and every run gets a new ID. Running it again after an activation you missed publishes another snapshot, whose `previous-manifest.json` points to the one you missed instead of the snapshot before it.
+A final JSON record settles a run: `failed` means that run did not replace the live manifest. If the run was killed or its record was lost, it may have activated, even if an earlier snapshot is live now. A later rollback puts the earlier ID back. The refresh does not retry by itself, and every run gets a new ID, so running it again can publish a second time or undo a deliberate rollback.
 
-These steps assume that a person supervises the retry, the schedule is paused and no writer is running:
+Treat an unknown result as a hold. Keep the schedule paused, start no writer, delete no snapshot or log, and have a person settle it:
 
 1. Find the run ID in the log. Progress lines have the form `[refresh] <time> <run-id> <stage>`.
-2. Run the `--status` command above and compare its `snapshot_id` with the run ID.
-3. If they match, the run activated, so do not repeat it. Unless it was the first activation, check that `snapshots/<run-id>/previous-manifest.json` names the earlier snapshot. Then [restart the server](#restart-and-rollback).
-4. If the earlier snapshot is still live, the run did not activate. A `snapshots/<run-id>/` directory can remain, but the live manifest does not use it. If `.rollback-snapshot` exists and is not empty, check that the snapshot directory it names has a `previous-manifest.json`. Then retry.
-5. If any other snapshot is live, find out what published it before you retry.
+2. Run the `--status` command above. If its `snapshot_id` is the run ID, the run activated, so do not repeat it. Unless it was the first activation, check that `snapshots/<run-id>/previous-manifest.json` names the earlier snapshot. Then [restart the server](#restart-and-rollback).
+3. With any other ID, keep holding. The live ID, the last stage in the log, a present or missing `snapshots/<run-id>/` directory, `.rollback-snapshot` and `previous-manifest.json` don't prove that the run never activated, alone or together. They can look the same after an activation that was rolled back and cleaned up.
+
+Retry only when all of this is established:
+
+- The history of the data directory since the run started is complete. It shows no other refresh, ingest, publication, rollback, manual restore or edit, or snapshot cleanup. Removing the leftover locks and downloads as described above doesn't count.
+- The live manifest is still the one from before the run. Only with that complete history does this show that the run did not activate.
+- No writer is running, and the retry will be the only one.
+- The current configuration files, source data and rights to use it are approved for a new run.
+
+A paused schedule and no running writer now say nothing about what happened in between. If any point can't be shown, or evidence is missing, the hold stays.
 
 ## Restart and rollback
 
@@ -153,4 +160,4 @@ console.log(snapshot.snapshot_id);
 JS
 ```
 
-The restore first builds the [catalog lists](#catalog-lists) if that snapshot lacks them, which takes about a minute. Restart FairCare and confirm `/api/health` shows the restored ID before resuming the schedule. After a refresh reports `failed`, the live manifest remains on the previous snapshot, so review the failure log and retry once the cause is resolved. If you have no report, see [unknown result](#unknown-result).
+The restore first builds the [catalog lists](#catalog-lists) if that snapshot lacks them, which takes about a minute. Restart FairCare and confirm `/api/health` shows the restored ID before resuming the schedule. After a refresh reports `failed`, the live manifest remains on the previous snapshot, so review the failure log and retry once the cause is resolved. If you have no report, don't retry. Follow [unknown result](#unknown-result).
