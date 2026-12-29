@@ -170,16 +170,20 @@ describe.each([
       /** Answers through `reader` and records which releases the request resolved. */
       async function answer(reader: ReleaseReader, request: ParityCase) {
         const servedBy: (string | null)[] = [];
+        const signals: unknown[] = [];
         const response = await answerCase(
           {
-            reader: async () => {
-              const release = await reader();
+            reader: async (signal) => {
+              signals.push(signal);
+              const release = await reader(signal);
               servedBy.push(release.digest);
               return release;
             },
           },
           request,
         );
+        // Without its request's signal, the candidate would skip its cancellation checks.
+        expect(signals).toEqual(signals.map(() => expect.any(AbortSignal)));
         return { response, servedBy };
       }
 
