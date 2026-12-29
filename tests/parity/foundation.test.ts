@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { inspect } from "node:util";
 import type { DuckDBInstance } from "@duckdb/node-api";
+import { HTTPException } from "hono/http-exception";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { createDb } from "../../src/server/db.js";
 import { loadManifest, type Snapshot } from "../../src/server/manifest.js";
@@ -61,7 +62,7 @@ afterAll(() => {
   rmSync(scratch, { recursive: true, force: true });
 });
 afterEach(() => vi.restoreAllMocks());
-/** Hono logs a bug's 500; keep the expected ones out of the test output. */
+/** The app logs a bug's 500; keep the expected ones out of the test output. */
 const quiet = () => vi.spyOn(console, "error").mockImplementation(() => {});
 /** Captures everything the server prints from here to the end of the test. */
 function captureOutput() {
@@ -110,7 +111,7 @@ describe("release reader contract", () => {
   ].map(caseNamed);
 
   /** Counts resolutions and reads, and fails the named read. */
-  function trackedReader(failing?: keyof Release, error?: Error) {
+  function trackedReader(failing?: keyof Release, error?: unknown) {
     const release = duckDbRelease(db, snapshot);
     const reads: string[] = [];
     const track =
@@ -128,6 +129,30 @@ describe("release reader contract", () => {
       sourceDates: track("sourceDates", release.sourceDates),
     }));
     return { reader, reads };
+  }
+
+  const FAILING_READS = [
+    ["catalog", "catalog: blank"],
+    ["catalog", "interpret: cash and setting"],
+    ["comparison", "compare: worked example"],
+    ["comparison", "brief: insured"],
+    ["sourceDates", "brief: insured"],
+    ["provenance", "provenance: whole snapshot"],
+  ] as const;
+
+  /** Fails each route's release, then each read, with `error`. */
+  async function answersAfter(error: unknown) {
+    const answers = [];
+    for (const route of ROUTES) {
+      const reader = () => Promise.reject(error);
+      answers.push({ route, answer: await answerCase({ reader }, route) });
+    }
+    for (const [read, name] of FAILING_READS) {
+      const { reader } = trackedReader(read, error);
+      const route = caseNamed(name);
+      answers.push({ route, answer: await answerCase({ reader }, route) });
+    }
+    return answers;
   }
 
   it.each(corpus.responses.map((r) => [r.name, r] as const))(
@@ -153,14 +178,7 @@ describe("release reader contract", () => {
     },
   );
 
-  it.each([
-    ["catalog", "catalog: blank"],
-    ["catalog", "interpret: cash and setting"],
-    ["comparison", "compare: worked example"],
-    ["comparison", "brief: insured"],
-    ["sourceDates", "brief: insured"],
-    ["provenance", "provenance: whole snapshot"],
-  ] as const)("answers 503 when the %s read fails: %s", async (failing, name) => {
+  it.each(FAILING_READS)("answers 503 when the %s read fails: %s", async (failing, name) => {
     const { reader } = trackedReader(failing);
     const { status, headers, body } = await answerCase({ reader }, caseNamed(name));
     expect({ status, body }).toEqual(UNAVAILABLE);
@@ -172,35 +190,50 @@ describe("release reader contract", () => {
       cause: new Error("canary SELECT secret"),
     });
     const output = captureOutput();
-    const answers = [
-      ...(await Promise.all(
-        ROUTES.map((route) => answerCase({ reader: () => Promise.reject(canary) }, route)),
-      )),
-      ...(await Promise.all(
-        (
-          [
-            ["catalog", "catalog: blank"],
-            ["comparison", "compare: worked example"],
-            ["provenance", "provenance: whole snapshot"],
-            ["catalog", "interpret: cash and setting"],
-            ["sourceDates", "brief: insured"],
-          ] as const
-        ).map(([read, name]) =>
-          answerCase({ reader: trackedReader(read, canary).reader }, caseNamed(name)),
-        ),
-      )),
-    ];
-    for (const answer of answers) expect(answer).toMatchObject(UNAVAILABLE);
+    const answers = await answersAfter(canary);
+    for (const { answer } of answers) expect(answer).toMatchObject(UNAVAILABLE);
     expect(JSON.stringify(answers)).not.toContain("canary");
     expect(output()).toEqual([]);
   });
 
-  it("keeps unexpected errors as 500", async () => {
-    quiet();
-    const { reader } = trackedReader("comparison", new Error("synthetic bug"));
-    const { status } = await answerCase({ reader }, caseNamed("compare: worked example"));
-    expect(status).toBe(500);
-  });
+  const secret = "canary /private/path?q=canary SELECT secret";
+  it.each([
+    [
+      "Error",
+      Object.assign(new Error(secret, { cause: new Error(secret) }), {
+        name: "canary",
+        code: "canary",
+        sql: secret,
+      }),
+      "Error",
+    ],
+    ["TypeError", new TypeError(secret), "TypeError"],
+    ["HTTPException", new HTTPException(418, { message: secret, cause: secret }), "Error"],
+    ["string", secret, "Error"],
+    ["object", { message: secret, status: 418 }, "Error"],
+  ])(
+    "answers a plain 500 and logs only the route and type for an unexpected %s",
+    async (_, thrown, type) => {
+      const output = captureOutput();
+      const answers = await answersAfter(thrown);
+      for (const { route, answer } of answers) {
+        expect(answer).toEqual({
+          status: 500,
+          headers: {
+            "content-type": "text/plain; charset=UTF-8",
+            ...(/compare|provenance|brief/.test(route.path) && { "cache-control": "no-store" }),
+          },
+          body: "Internal Server Error",
+        });
+      }
+      // Exact, so no error text, stack, cause, query string or request body can be there.
+      expect(output()).toEqual(
+        answers.map(({ route }) => [
+          `[faircare] Unexpected ${type} in ${route.path.split("?")[0]}`,
+        ]),
+      );
+    },
+  );
 
   it("finishes a brief on the release it started with after the pointer moves", async () => {
     const old = duckDbRelease(db, snapshot);

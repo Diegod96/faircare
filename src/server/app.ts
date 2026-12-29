@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import type { DuckDBInstance } from "@duckdb/node-api";
 import { serveStatic } from "@hono/node-server/serve-static";
 import { type Context, Hono } from "hono";
+import { routePath } from "hono/route";
 import type { z } from "zod";
 import { type HospitalsConfig, HospitalsConfigSchema } from "../shared/ingest-schemas.js";
 import {
@@ -131,6 +132,13 @@ export function createApp(
     },
 ) {
   const app = new Hono();
+  // Hono's default handler prints the raw error, which can hold SQL, paths and request values, and
+  // answers an HTTPException with its own message. No route throws one, so it is a bug like any other.
+  app.onError((err, c) => {
+    const type = [TypeError, RangeError, ReferenceError, SyntaxError].find((t) => err instanceof t);
+    console.error(`[faircare] Unexpected ${type?.name ?? "Error"} in ${routePath(c)}`);
+    return c.text("Internal Server Error", 500);
+  });
   const resolveRelease = opts.reader ?? duckDbReader(opts.db, opts.snapshot);
   const ai = { ...opts.ai, env: opts.ai?.env ?? process.env };
   const rateLimits = readRateLimitConfig(ai.env);
@@ -176,7 +184,8 @@ export function createApp(
       if (err instanceof PolicyConfigUnavailableError) {
         return c.json({ error: "Financial assistance policy configuration is unavailable." }, 503);
       }
-      throw err;
+      // Hono passes anything but an Error on to the host, which may print it.
+      throw err instanceof Error ? err : new Error("Not an Error");
     }
   }
 
