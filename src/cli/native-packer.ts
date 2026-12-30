@@ -34,10 +34,11 @@ import {
   type CodeEntry,
   compareRanked,
   MAX_BLOCK_BYTES,
-  MAX_FILE_BYTES,
+  maxFileBytes,
   NATIVE_COLUMNS,
   NATIVE_FORMAT,
   NATIVE_JSON,
+  NATIVE_LIMITS,
   type NativeFile,
   type NativeJson,
   type NativeManifest,
@@ -53,11 +54,6 @@ import { PARQUET_TABLE_COLUMNS } from "../shared/ingest-schemas.js";
 import { COMPARABILITY_POLICY_V1 as POLICY } from "../shared/policy.js";
 import { verifyNative } from "./native-release.js";
 
-/**
- * Small enough to read, hash and parse at once. Large enough that the code with the most prices
- * can name all its blocks in one catalog row: 9.5 million rows in December 2026.
- */
-export const NATIVE_LIMITS = { block_rows: 16_384, block_bytes: 4 * 1024 * 1024 };
 /** Rates to group and sort at once. DuckDB needs more than its memory limit for all 64 million. */
 const PASS_RATES = 6_000_000;
 /** A search needs single rows from all over this file, so its blocks are smaller. */
@@ -358,9 +354,8 @@ export async function packNative(
     const files = {} as NativeManifest["files"];
     const write = (name: NativeFile, text: string) => {
       const data = Buffer.from(text);
-      if (name.endsWith(".json") && data.length > MAX_FILE_BYTES) {
-        throw new Error(`${name} exceeds ${MAX_FILE_BYTES} bytes`);
-      }
+      const limit = maxFileBytes(name);
+      if (data.length > limit) throw new Error(`${name} exceeds ${limit} bytes`);
       writeFileSync(join(dir, name), data);
       files[name] = { bytes: data.length, sha256: sha256Hex(data) };
     };

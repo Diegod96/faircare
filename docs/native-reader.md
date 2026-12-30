@@ -39,6 +39,7 @@ The [reader contract](release-parity.md#reader-contract) applies in full: one ge
 |---|---|---|
 | Block, inflated | 16,384 rows or 4 MiB. A larger row gets a block of its own, up to 8 MiB. | 4.2 MB |
 | JSON file | 128 MiB | 13.9 MB, `search.json` |
+| `codes.ndjson`, which no request reads | 256 MiB | 72 MB |
 | Manifest | 64 KiB | 3.6 kB |
 | One catalog row | 256 KiB | 123.8 kB, the one with RC 250 |
 | All catalog rows of a request | 1 MiB | |
@@ -49,7 +50,7 @@ The [reader contract](release-parity.md#reader-contract) applies in full: one ge
 | Stored blocks held at once, per request | 8 MiB | |
 | Small JSON file that is kept | 4 MiB. A larger one is read on every request. | |
 
-Postgres checks the sizes of the manifest and the catalog rows inside the statement, so text over the limit never leaves it. Packing, loading and publishing keep to the limits on single files, blocks, rows and types, so a release over those isn't admitted. A block is as large as it is so that RC 250, with 9.5 million prices, can name all of its blocks in one catalog row.
+Postgres checks the sizes of the manifest and the catalog rows inside the statement, so text over the limit never leaves it. Packing, loading and publishing keep to the limits on single files, blocks, rows and types, so a release over those isn't admitted. The manifest can set lower limits for its blocks, but no higher ones. A block is as large as it is so that RC 250, with 9.5 million prices, can name all of its blocks in one catalog row.
 
 **Comparisons take places.** Four RC 250 requests at once peak at 0.74 GB, and a function has 2 GB, so a fifth comparison waits until one ends. It has read the pointer by then, and answers from that release. Until it has a place it reads nothing more, and if its client leaves, it ends at once. There is no limit on how many wait or for how long. No other route waits.
 

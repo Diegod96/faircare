@@ -19,7 +19,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { setImmediate, setTimeout as sleep } from "node:timers/promises";
 import { deflateSync, inflateSync } from "node:zlib";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { buildCatalogLists } from "../src/cli/catalog-lists.js";
 import { packNative } from "../src/cli/native-packer.js";
 import { admitNative, loadNative, verifyNative } from "../src/cli/native-release.js";
@@ -29,10 +29,13 @@ import { loadManifest, type Snapshot } from "../src/server/manifest.js";
 import {
   type Block,
   type CodeEntry,
+  MAX_CODES_BYTES,
   NATIVE_FILES,
+  NATIVE_LIMITS,
   type NativeJson,
   type NativeManifest,
   nativeManifestText,
+  parseNativeManifest,
 } from "../src/server/native-format.js";
 import { nativeReader } from "../src/server/native-reader.js";
 import { MAX_MANIFEST_BYTES, sha256Hex } from "../src/server/release-format.js";
@@ -109,6 +112,27 @@ describe("packNative", () => {
     await expect(packSmall(loadManifest(SNAPSHOT_DIR), root)).rejects.toThrow(message);
     expect(readdirSync(root)).toEqual([DIGEST]);
     expect(contents()).toEqual(before);
+  });
+
+  it("refuses codes.ndjson over its own limit", async () => {
+    vi.resetModules();
+    vi.doMock("../src/server/native-format.js", async (original) => {
+      const format = await original<typeof import("../src/server/native-format.js")>();
+      const maxFileBytes: typeof format.maxFileBytes = (name) =>
+        name === "codes.ndjson" ? 1_000 : format.maxFileBytes(name);
+      return { ...format, maxFileBytes };
+    });
+    try {
+      const { packNative } = await import("../src/cli/native-packer.js");
+      const root = temp();
+      await expect(packNative(loadManifest(SNAPSHOT_DIR), root)).rejects.toThrow(
+        "codes.ndjson exceeds 1000 bytes",
+      );
+      expect(readdirSync(root)).toEqual([]);
+    } finally {
+      vi.doUnmock("../src/server/native-format.js");
+      vi.resetModules();
+    }
   });
 
   it("fills a block to exactly each limit and starts another one past it", async () => {
@@ -488,6 +512,64 @@ describe("verifyNative", () => {
       );
     },
   );
+
+  /** The manifest with one change, whatever its schema says to it, and the digest that names it. */
+  const manifestWith = (edit: (manifest: NativeManifest) => void) => {
+    const manifest = JSON.parse(readFileSync(join(packed, DIGEST, "manifest.json"), "utf8"));
+    edit(manifest);
+    const text = `${JSON.stringify(manifest, null, 2)}\n`;
+    return { text, digest: sha256Hex(text) };
+  };
+  it.each<[string, number, (manifest: NativeManifest, limit: number) => void]>([
+    [
+      "rows per block",
+      16_384,
+      ({ limits }, limit) => {
+        limits.block_rows = limit;
+      },
+    ],
+    [
+      "bytes per block",
+      4 * 1024 * 1024,
+      ({ limits }, limit) => {
+        limits.block_bytes = limit;
+      },
+    ],
+    [
+      "bytes of codes.ndjson",
+      256 * 1024 * 1024,
+      ({ files }, limit) => {
+        files["codes.ndjson"].bytes = limit;
+      },
+    ],
+  ])(
+    "accepts a limit of %s at %i, and refuses one more before reading a file",
+    async (_, most, set) => {
+      const at = manifestWith((manifest) => set(manifest, most));
+      expect(parseNativeManifest(at.text, at.digest)).toBeTruthy();
+
+      const { root, dir } = copy();
+      const over = manifestWith((manifest) => set(manifest, most + 1));
+      writeFileSync(join(dir, "manifest.json"), over.text);
+      // Nothing but the manifest is there to read.
+      for (const name of NATIVE_FILES) rmSync(join(dir, name));
+      renameSync(dir, join(root, over.digest));
+      const refused = "Unsupported release manifest";
+      await expect(verifyNative(root, over.digest)).rejects.toThrow(refused);
+      await expect(loadNative(memoryCatalog(), root, over.digest)).rejects.toThrow(refused);
+    },
+  );
+
+  it("has the documented limits, and the packer refuses higher ones before it writes anything", async () => {
+    expect(NATIVE_LIMITS).toEqual({ block_rows: 16_384, block_bytes: 4 * 1024 * 1024 });
+    expect(MAX_CODES_BYTES).toBe(256 * 1024 * 1024);
+    const root = join(temp(), "releases");
+    for (const name of ["block_rows", "block_bytes"] as const) {
+      const limits = { ...NATIVE_LIMITS, [name]: NATIVE_LIMITS[name] + 1 };
+      await expect(packNative(loadManifest(SNAPSHOT_DIR), root, limits)).rejects.toThrow(name);
+    }
+    expect(existsSync(root)).toBe(false);
+  });
 
   it.each<[string, string, (dir: string, manifest: NativeManifest) => void]>([
     [
