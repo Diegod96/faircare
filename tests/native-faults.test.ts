@@ -17,10 +17,16 @@ import {
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { activateNative, admitNative, loadNative } from "../src/cli/native-release.js";
+import {
+  activateNative,
+  admitNative,
+  loadNative,
+  verifyNative,
+} from "../src/cli/native-release.js";
 import { createApp } from "../src/server/app.js";
 import { createDb } from "../src/server/db.js";
 import { loadManifest } from "../src/server/manifest.js";
+import { NATIVE_FILES } from "../src/server/native-format.js";
 import { nativeReader } from "../src/server/native-reader.js";
 import { duckDbReader, type ReleaseReader } from "../src/server/release-reader.js";
 import { memoryCatalog, type TestCatalog } from "./native-catalog.js";
@@ -296,6 +302,12 @@ describe("a file", () => {
       if (name === "open sources.json") return rights.promise;
     };
     expect(await ask(coldApp(), path)).toEqual(answer);
+  });
+
+  it("of a release is opened once to verify it, whatever it holds", async () => {
+    await verifyNative(root, DIGEST);
+    const names = [...NATIVE_FILES, "manifest.json"].map((name) => `open ${name}`);
+    expect(opens().toSorted()).toEqual(names.toSorted());
   });
 
   it("of blocks is never opened for a code without any", async () => {
