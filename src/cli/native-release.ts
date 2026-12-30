@@ -38,6 +38,7 @@ import {
   verified,
 } from "../server/release-files.js";
 import { MAX_MANIFEST_BYTES, ReleaseUnavailableError } from "../server/release-format.js";
+import { compareText } from "../shared/compare-text.js";
 
 const fail = (problem: string): never => {
   throw new Error(`Native release: ${problem}`);
@@ -113,6 +114,14 @@ const add = (totals: Map<string, number>, key: unknown[], n: unknown) => {
   totals.set(text, (totals.get(text) ?? 0) + (n as number));
 };
 
+/** The order in which rights are packed: by every column, nulls first. */
+function compareRights(a: unknown[], b: unknown[]) {
+  const i = a.findIndex((value, n) => value !== b[n]);
+  if (i < 0) return 0;
+  if (a[i] === null || b[i] === null) return a[i] === null ? -1 : 1;
+  return compareText(String(a[i]), String(b[i]));
+}
+
 /**
  * Rechecks every hash, block, count and reference on disk, and that the prices of each code are
  * exactly the eligible rates counted for it. Throws on the first fault. Descriptions, billing
@@ -156,16 +165,20 @@ export async function verifyNative(root: string, digest: string): Promise<Native
   }
 
   // Rights name every code, and each code names exactly the blocks that hold its rights.
-  const rights = new Map<string, Block[]>();
+  const rights = new Map<string, { blocks: Block[]; mrfs: Set<unknown> }>();
   for (const [type, blocks] of codeTypes) {
+    let last: unknown[] | undefined;
     await readBlocks(files, "rights", blocks, (rows, i) => {
       const block = blocks[i] as Block;
       for (const row of rows) {
         if (row[0] !== type) fail("rights are filed under another code type");
+        if (last && compareRights(last, row) >= 0) fail("rights are repeated or out of order");
+        last = row;
         const key = JSON.stringify([row[0], row[1]]);
-        const found = rights.get(key) ?? [];
+        const found = rights.get(key) ?? { blocks: [], mrfs: new Set() };
         rights.set(key, found);
-        if (found.at(-1) !== block) found.push(block);
+        if (found.blocks.at(-1) !== block) found.blocks.push(block);
+        found.mrfs.add(row[5]);
       }
     });
   }
@@ -177,10 +190,12 @@ export async function verifyNative(root: string, digest: string): Promise<Native
     .slice(1, -1)
     .map((name) => (NATIVE_COLUMNS.prices as readonly string[]).indexOf(name));
   const signature = NATIVE_COLUMNS.prices.indexOf("code_set_signature");
+  const mrf = NATIVE_COLUMNS.prices.indexOf("mrf_id");
   const available = new Set<string>();
   let memberships = 0;
   for (const [type, code, rateCount, eligibility, codeRights, prices] of entries) {
-    if (JSON.stringify(rights.get(JSON.stringify([type, code]))) !== JSON.stringify(codeRights)) {
+    const right = rights.get(JSON.stringify([type, code]));
+    if (JSON.stringify(right?.blocks) !== JSON.stringify(codeRights)) {
       fail("a code names the wrong rights");
     }
     let rates = 0;
@@ -212,6 +227,7 @@ export async function verifyNative(root: string, digest: string): Promise<Native
         ) {
           fail("a price is outside its block's payers");
         }
+        if (!right?.mrfs.has(row[mrf])) fail("rights miss the file of a price");
         // As eligibility stores it.
         const fields = priceFields.map((column) =>
           column === signature && row[column] !== `${type}:${code}` ? null : row[column],

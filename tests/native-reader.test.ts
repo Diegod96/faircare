@@ -256,7 +256,7 @@ describe("verification", () => {
     [
       "rights filed under another code",
       "a code names the wrong rights",
-      (dir: string) => editFile(join(dir, "rights.ndjson"), '["CPT","10050"', '["CPT","1005x"'),
+      (dir: string) => editFile(join(dir, "rights.ndjson"), '["CPT","10050"', '["CPT","1004z"'),
     ],
     [
       "billing choices of another code",

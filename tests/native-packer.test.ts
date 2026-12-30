@@ -488,6 +488,33 @@ describe("verifyNative", () => {
         editFile(join(dir, "search.json"), '["CPT","00200"', '["CPT","0020x"');
       },
     ],
+    ...(
+      [
+        ["two rights in each other's place", ([a, b]) => [b, a]],
+        ["a repeated right", ([a]) => [a, a]],
+      ] as [string, (pair: string[]) => string[]][]
+    ).map(([name, change]): [string, string, (dir: string) => void] => [
+      name,
+      "rights are repeated or out of order",
+      (dir) => {
+        const path = join(dir, "rights.ndjson");
+        // One code's rights in two files, so their lines are as long as each other.
+        const pair = ["M1", "M2"].map(
+          (mrf) => `["CPT","00100","CPT",null,"public_hospital_mrf_code_only","${mrf}"]\n`,
+        );
+        editFile(path, pair.join(""), change(pair).join(""));
+      },
+    ]),
+    [
+      "rights without the file of a price",
+      "rights miss the file of a price",
+      (dir) =>
+        editFile(
+          join(dir, "rights.ndjson"),
+          '["CPT","00100","CPT",null,"public_hospital_mrf_code_only","M5"]',
+          '["CPT","00100","CPT",null,"public_hospital_mrf_code_only","M6"]',
+        ),
+    ],
     [
       "rights under another code type",
       "rights are filed under another code type",
