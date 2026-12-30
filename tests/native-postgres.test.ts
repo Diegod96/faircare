@@ -1,13 +1,20 @@
 /** What only a real Postgres can show about the native catalog. Skipped unless FAIRCARE_PARITY_PG names one. */
+import { randomUUID } from "node:crypto";
 import { cpSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { activateNative, admitNative, loadNative } from "../src/cli/native-release.js";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  activateNative,
+  admitNative,
+  isNativePublished,
+  loadNative,
+} from "../src/cli/native-release.js";
 import { loadManifest } from "../src/server/manifest.js";
 import { FIND_CODES_SQL, NATIVE_CATALOG_DDL } from "../src/server/native-format.js";
 import { nativeReader } from "../src/server/native-reader.js";
 import { activateRelease, candidateReader, loadRelease } from "../src/server/release-candidate.js";
+import { ReleaseUnavailableError } from "../src/server/release-format.js";
 import { deriveNative, packSmall } from "./native-fixture.js";
 import { answerCase, RELEASES_DIR, SNAPSHOT_DIR } from "./parity/fixture.js";
 import { recorded, DIGEST as V1_DIGEST } from "./release-candidate-fixture.js";
@@ -142,4 +149,123 @@ WHERE digest = '${padded}';`);
     },
     TIMEOUT,
   );
+
+  describe("in a database of its own", () => {
+    let own: TestDatabase;
+    beforeEach(async () => {
+      own = await createTestDatabase(String(PG_CONTAINER));
+      await own.script(NATIVE_CATALOG_DDL);
+    }, TIMEOUT);
+    afterEach(() => own?.drop(), TIMEOUT);
+    const { request, response } = recorded("compare: worked example");
+    const contents = () =>
+      own.script(`TABLE native_active_release; TABLE native_publications;
+SELECT digest, count(*) FROM native_releases GROUP BY 1 ORDER BY 1;
+SELECT digest, count(*) FROM native_nodes GROUP BY 1 ORDER BY 1;`);
+
+    /** Runs `work` until its statement reaches an insert, and ends its backend there. */
+    async function killDuring(insert: string, statement: string, work: () => Promise<void>) {
+      await own.script(`CREATE FUNCTION pause() RETURNS trigger LANGUAGE plpgsql AS
+$$ BEGIN PERFORM pg_sleep(30); RETURN NEW; END $$;
+CREATE TRIGGER pause BEFORE INSERT ON ${insert} EXECUTE FUNCTION pause();`);
+      const failed = work().then(
+        () => undefined,
+        (e: unknown) => e,
+      );
+      const pid = await vi.waitFor(
+        async () => {
+          const found = await own.script(`SELECT pid FROM pg_stat_activity
+WHERE datname = current_database() AND wait_event = 'PgSleep' AND query LIKE '${statement}%'`);
+          expect(found.trim()).toMatch(/^\d+$/);
+          return found.trim();
+        },
+        { timeout: 20_000 },
+      );
+      expect((await own.script(`SELECT pg_terminate_backend(${pid}, 5000)`)).trim()).toBe("t");
+      expect(await failed).toBeInstanceOf(ReleaseUnavailableError);
+      await own.script("DROP FUNCTION pause CASCADE;");
+    }
+
+    it(
+      "leaves nothing of a load whose backend is killed",
+      async () => {
+        const before = await contents();
+        // Only the root is above the leaves, and it is the last row.
+        await killDuring("native_nodes FOR EACH ROW WHEN (NEW.level > 0)", "WITH new_release", () =>
+          loadNative(own, root, digest),
+        );
+        expect(await contents()).toBe(before);
+        await admitNative(own, root, digest, null);
+        expect(await answerCase({ reader: nativeReader(own, root) }, request)).toEqual(response);
+      },
+      TIMEOUT,
+    );
+
+    it(
+      "keeps the old pointer and no receipt of a publication whose backend is killed",
+      async () => {
+        const next = derived("synthetic-killed-publication");
+        await admitNative(own, root, digest, null);
+        await loadNative(own, root, next);
+        const before = await contents();
+        // The same statement has moved the pointer by the time it writes the receipt.
+        await killDuring("native_publications FOR EACH ROW", "WITH moved", () =>
+          activateNative(own, next, digest),
+        );
+        expect(await contents()).toBe(before);
+        expect(await isNativePublished(own, next, digest)).toBe(false);
+        expect(await answerCase({ reader: nativeReader(own, root) }, request)).toEqual(response);
+        await activateNative(own, next, digest);
+        const { rows } = await own.query(
+          "SELECT digest, previous_digest FROM native_active_release",
+        );
+        expect(rows).toEqual([{ digest: next, previous_digest: digest }]);
+      },
+      TIMEOUT,
+    );
+
+    it(
+      "answers for a role that can only read the four tables",
+      async () => {
+        const tables = NATIVE_CATALOG_DDL.match(/(?<=CREATE TABLE )\w+/g) ?? [];
+        expect(tables).toHaveLength(4);
+        await admitNative(own, root, digest, null);
+        const before = await contents();
+        const role = `reader_${randomUUID().replaceAll("-", "")}`;
+        await db.script(`CREATE ROLE ${role};`);
+        try {
+          // From here on every connection to this database has the role's rights.
+          await own.script(`GRANT SELECT ON ${tables.join(", ")} TO ${role};
+DO $$ BEGIN EXECUTE format('ALTER DATABASE %I SET role = ${role}', current_database()); END $$;`);
+          expect((await own.script("SELECT current_user")).trim()).toBe(role);
+          const reader = nativeReader(own, root);
+          for (const name of [
+            "health",
+            "compare: worked example",
+            "provenance: one code",
+            "catalog: typo",
+          ]) {
+            const { request, response } = recorded(name);
+            expect(await answerCase({ reader }, request), name).toEqual(response);
+          }
+          for (const table of tables) {
+            for (const write of [
+              `INSERT INTO ${table} SELECT * FROM ${table}`,
+              `UPDATE ${table} SET digest = digest`,
+              `DELETE FROM ${table}`,
+              `TRUNCATE ${table} CASCADE`,
+            ]) {
+              await expect(own.script(write), write).rejects.toThrow("permission denied");
+            }
+          }
+          expect(await contents()).toBe(before);
+        } finally {
+          // The role can go once the database with its rights has.
+          await own.drop();
+          await db.script(`DROP ROLE ${role};`);
+        }
+      },
+      TIMEOUT,
+    );
+  });
 });

@@ -4,7 +4,7 @@ A release reader with no DuckDB on its request path, in a format of its own next
 
 **The design selected for Philadelphia.** Neon PostgreSQL holds a small index of each release and which one is active. Private Cloudflare R2 Standard holds the release's immutable files. TypeScript finds, checks and computes every answer, behind the same React/Vite app and Hono routes on protected Vercel. DuckDB has three offline jobs: building releases, being the reference that the tests compare with, and recovery. It answers no request in this design.
 
-**Where it stands.** This is the local version of that design: PostgreSQL 16 in a disposable container stands in for Neon and a local folder for R2. It has run on fictional data only, and on no hosted service.
+**Where it stands.** This is the local version of that design: PostgreSQL 16 in a disposable container stands in for Neon and a local folder for R2. It has run on fictional data and, on one Mac, on [all of Philadelphia](#philadelphia-measured), but on no hosted service.
 
 **Ordinary startup is unchanged.** The server still starts with the DuckDB reader. No setting, route or command of the app selects this one; code has to pass it to `createReaderApp`. Only the test suites have a [switch](#tests), which the app never reads. If a read fails, the answer is a 503 and never another reader's answer.
 
@@ -26,7 +26,8 @@ The [reader contract](release-parity.md#reader-contract) applies in full: one ge
 
 1. One statement reads the pointer and the manifest. The pointer's publication must be the one that published the pointer's release, and the manifest must match the digest that names it.
 2. A comparison, or provenance for a billing code, sends one more statement for the catalog rows that lead to that code. Nothing else needs a second one, and no request reads the whole catalog.
-3. Files are opened inside the release only, never through a link. Each block or file is hashed before it is used, and nothing is answered until all of them are.
+3. Files are opened inside the release only, never through a link. Each block or file is hashed before it is used, and nothing is answered until all of them are. The small JSON files are read once per release and then [kept](#kept).
+4. Blocks are read in batches of at most 8 MiB as stored. Neighbours in the file are one read, and the reads of a batch run side by side. They are still hashed, inflated, parsed and used one by one, and other requests get a turn in between.
 
 **A missing code is proven missing.** The catalog is a tree of rows, 32 entries to each, in which every row carries the hashes of the rows below and the manifest carries the root's. The path to a code proves its entry, or proves that the neighbours have nothing between them. A deleted or edited row on that path is a 503 and never an empty answer. A damaged row elsewhere doesn't affect the request. A row that Postgres withholds because of its size is a 503 as well, since it proves nothing.
 
@@ -44,14 +45,23 @@ The [reader contract](release-parity.md#reader-contract) applies in full: one ge
 | Code types in a release | 64 | 6 |
 | Files, inflated, and catalog rows of a request | 256 MiB | 114 MB, RC 250 for its most listed payer |
 | One catalog statement | 15 seconds | |
+| Comparisons at once, per reader | 4, those for a brief included. The rest wait in order. | |
+| Stored blocks held at once, per request | 8 MiB | |
+| Small JSON file that is kept | 4 MiB. A larger one is read on every request. | |
 
 Postgres checks the sizes of the manifest and the catalog rows inside the statement, so text over the limit never leaves it. Packing, loading and publishing keep to the limits on single files, blocks, rows and types, so a release over those isn't admitted. A block is as large as it is so that RC 250, with 9.5 million prices, can name all of its blocks in one catalog row.
+
+**Comparisons take places.** Four RC 250 requests at once peak at 0.74 GB, and a function has 2 GB, so a fifth comparison waits until one ends. It has read the pointer by then, and answers from that release. Until it has a place it reads nothing more, and if its client leaves, it ends at once. There is no limit on how many wait or for how long. No other route waits.
 
 **Cancellation.** After the client leaves, no further statement or file read starts, and the answer is the usual 503. The signal is also passed to the catalog client, so a driver that can cancel a statement should. If it can't, the request still ends, but the statement may run on.
 
 **Long searches take turns.** A query has no length limit but the server's own for a request, and it is never cut short. All scans of a search give way to other requests about every 5 ms and stop there if the client has left. What the index makes for 4,096 procedures at once (below) is one step. The similarities it keeps are limited to 32 MB: a query with more different words is scored in parts, added up in the same order. Within that limit, similarity is computed only where it can change the answer: letters that one text lacks can rule a pair out, and such a word is scored only if its procedure can still enter the result. ASCII text of at most 32 characters is matched as bits, to the same last bit. A query scored in parts has every word scored.
 
-**What is kept between requests** is the active release's search index: verified procedures in their ranked order, never answers. It starts with their plain fields. The first query that needs a chunk of 4,096 makes its search text, lowercased codes and descriptions in one string, and the first that scores by similarity numbers the words of its descriptions. A query's direct matches are found in that text, so only those and the CMS-70 labelled procedures are scored one by one, and a request without a query takes the first procedures as they are stored. The index also keeps which procedures the current CMS-70 config labels. It is tied to the digest, so a moved pointer replaces it. Requests that need it at the same time share one build. A request that leaves doesn't stop the build for the others, the last one to leave does, and a failed build isn't kept. It also notes which procedures' billing choices had the right shape, and their bytes are still hashed on every request. Damage to `search.json` after it was read goes unnoticed until then.
+<a id="kept"></a>**What is kept between requests** is the active release's small JSON files and its search index, never answers. The pointer and the manifest are read on every request.
+
+The small files are `sources.json`, `quality.json`, `pickers.json`, `code-types.json` and `first-codes.json`. Each is kept once a request has read and verified all of it, so a request that fails or leaves during a read keeps nothing of that file. Requests that need one at the same time each read it. Their bytes count towards a request's limit whether they are kept or not. Damage to a kept file goes unnoticed until the release changes or the process restarts.
+
+The search index holds the verified procedures in their ranked order. It starts with their plain fields. The first query that needs a chunk of 4,096 makes its search text, lowercased codes and descriptions in one string, and the first that scores by similarity numbers the words of its descriptions. A query's direct matches are found in that text, so only those and the CMS-70 labelled procedures are scored one by one, and a request without a query takes the first procedures as they are stored. The index also keeps which procedures the current CMS-70 config labels. Both are tied to the digest, so a moved pointer replaces them. Requests that need the index at the same time share one build. A request that leaves doesn't stop the build for the others, the last one to leave does, and a failed build isn't kept. It also notes which procedures' billing choices had the right shape, and their bytes are still hashed on every request. Damage to `search.json` after it was read goes unnoticed as long, too.
 
 **What a comparison costs.** The answer counts exclusions over every payer, so all of the code's eligibility blocks are read, hashed, checked and parsed, even if nothing matches. If they exclude every rate, no price block is read, because verification has shown that a code's prices are exactly its eligible rates. Damage to those prices then goes unnoticed until a request needs them. Otherwise the price blocks that can hold the payer are read too, and most of the time goes to parsing them.
 
@@ -98,11 +108,11 @@ It refuses text that starts with a byte order mark (U+FEFF) in any column that a
 
 | File | Shows |
 |---|---|
-| `tests/native-reader.test.ts` | The frozen corpus byte for byte, every hand-worked case, damage, cancellation, publication |
+| `tests/native-reader.test.ts` | The frozen corpus byte for byte, every hand-worked case, damage, cancellation, publication, file reads, kept files and waiting comparisons |
 | `tests/native-reference.test.ts` | The formulas, and whole answers on generated snapshots, against live DuckDB |
 | `tests/native-search.test.ts` | Long searches next to health requests over HTTP, clients that leave, and the shared index |
 | `tests/native-process.test.ts` | A fresh process that cannot load DuckDB serves all six routes over HTTP with AI off |
-| `tests/native-postgres.test.ts` | Index use, atomic loads, racing publications, sharing a database with v1 |
+| `tests/native-postgres.test.ts` | Index use, atomic loads, racing publications, killed backends, a role that can only read, sharing a database with v1 |
 
 ```sh
 pnpm vitest run tests/native
@@ -138,6 +148,8 @@ const app = createReaderApp({ reader: nativeReader(client, root), loadPolicyConf
 await app.request("/api/health");
 ```
 
+`nativeReader(client, root, { open })` reads the files from another place. `open` has the type of `readFrom` in `release-files.ts` and must make the same checks: the file's size, that it belongs to the release, exact lengths, and the signal.
+
 Pack beforehand in another process: `pnpm tsx src/cli/native-packer.ts <data directory> <release root>` prints the digest. The snapshot needs a `financial-aid-lookups.json`, which can be `{}`. For the next release pass the active publication ID instead of `null`. For a rollback also pass a new ID as the fifth argument.
 
 ## Philadelphia, measured
@@ -162,8 +174,16 @@ Commit `ce1ad5b` on the December 2026 snapshot (24,340,345 rates, 26 hospitals, 
   Bold is slower than DuckDB, and so is health (0.5 against 0.2 ms). DuckDB spreads one request over several cores and this reader uses one, so going further would take worker threads. RC 250 fully relaxed, four at once, is level: over five runs DuckDB took 1.4 to 1.9 s and this reader 1.5 to 1.6 s. The first catalog request of a new process takes 215 against 411 ms.
 - **Rollback.** About 2.2 minutes, of which 0.7 seconds to move the pointer and the rest to verify the files first.
 
+## Before hosting
+
+- **Publish over a TCP connection.** Loading a release sends its catalog in one parameter, 46 MB for Philadelphia. An HTTP driver may limit the size of a request.
+- **Separate rights.** The reader's database role needs only `SELECT` on the four `native_` tables, and its R2 key only read. The publisher has a role and a key of its own.
+- **Synthetic by default.** The publish command, which doesn't exist yet, must refuse a release that isn't synthetic unless an explicit flag allows it.
+- **A new policy or format version** needs a new release, published together with the deploy. Rolling back past it needs the older deploy too.
+- **Packing a loaded snapshot again** with another result needs a new snapshot ID. The catalog refuses other bytes under an ID it has.
+
 ## Not shown yet
 
 - **Hosted services.** Neon, R2 and Vercel are untested. There is no Postgres driver or object store client. Files are read from a local directory by byte range, which an object store can also do. Statements were run through `psql`.
 - **Work on the main thread.** Search takes turns, but parsing a block or `search.json`, and writing a large answer, each hold the thread until they are done.
-- **Memory.** The search index stays in memory for each reader.
+- **Memory.** The search index and the small files stay in memory for each reader.

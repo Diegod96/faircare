@@ -3,6 +3,8 @@
  * publication faults. Runs on a stand-in catalog, and on Postgres when FAIRCARE_PARITY_PG names a
  * disposable container.
  */
+
+import { randomBytes } from "node:crypto";
 import {
   cpSync,
   mkdirSync,
@@ -17,6 +19,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { deflateSync, inflateSync } from "node:zlib";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { packNative } from "../src/cli/native-packer.js";
@@ -35,12 +38,16 @@ import {
   FIND_CODES_SQL,
   MAX_BLOCK_BYTES,
   MAX_NODE_BYTES,
+  MAX_REQUEST_BYTES,
   NATIVE_FILES,
+  type NativeManifest,
   nativeManifestText,
   parseNativeManifest,
+  readBlocks,
 } from "../src/server/native-format.js";
 import { type NativeCatalogClient, nativeReader } from "../src/server/native-reader.js";
 import { POLICY_LOOKUPS_FILENAME } from "../src/server/policy-lookups.js";
+import { readFrom } from "../src/server/release-files.js";
 import {
   MAX_MANIFEST_BYTES,
   ReleaseUnavailableError,
@@ -1111,4 +1118,497 @@ it.each([
   const query = { ...J0001, code_type: "CPT", billing_code: "00100" };
   const { comparison } = await nativeReader(client, root)();
   await expect(comparison(query)).rejects.toThrow("The request needs too much of the release");
+});
+
+/** `readFrom`, noting what is opened and read. `during` runs inside each read, before its bytes. */
+function watchFiles() {
+  const seen = {
+    opened: [] as string[],
+    reads: [] as string[],
+    /** The most reads that were under way together. */
+    together: 0,
+    during: async (_name: string) => {},
+  };
+  let running = 0;
+  const open: typeof readFrom = (location, name, acceptsSize, use) => {
+    seen.opened.push(name);
+    return readFrom(location, name, acceptsSize, (read, size) =>
+      use(async (offset, bytes) => {
+        seen.reads.push(name);
+        seen.together = Math.max(seen.together, ++running);
+        try {
+          await seen.during(name);
+          return await read(offset, bytes);
+        } finally {
+          running--;
+        }
+      }, size),
+    );
+  };
+  const clear = () => Object.assign(seen, { opened: [], reads: [], together: 0 });
+  return { seen, open, clear };
+}
+
+describe("reads", () => {
+  let root: string;
+  let catalog: TestCatalog;
+  beforeEach(async () => {
+    root = mkdtempSync(join(tmpdir(), "faircare-native-reads-"));
+    cpSync(join(packed, DIGEST), join(root, DIGEST), { recursive: true });
+    catalog = memoryCatalog();
+    await admitNative(catalog, root, DIGEST, null);
+  });
+  afterEach(() => rmSync(root, { recursive: true, force: true }));
+  const blocksOf = (code: string) => {
+    const entry = readEntries(join(root, DIGEST)).find((e) => e[1] === code);
+    if (!entry) throw new Error("No such code");
+    return { eligibility: entry[3], prices: entry[5] };
+  };
+
+  it("reads neighbouring blocks of a comparison at once, one read per file", async () => {
+    const { eligibility, prices } = blocksOf("J0001");
+    expect([eligibility.length, prices.length]).toEqual([3, 3]);
+    const { seen, open } = watchFiles();
+    const reader = nativeReader(catalog, root, { open });
+    expect((await answerCase({ reader }, drug)).status).toBe(200);
+    // Every file goes through `open`, the whole ones too. Two of the price blocks have the payer.
+    const files = ["eligibility.ndjson", "prices.ndjson", "quality.json", "sources.json"];
+    expect(seen.opened.toSorted()).toEqual(files);
+    expect(seen.reads.toSorted()).toEqual(files);
+  });
+
+  it("reads scattered blocks of a search side by side", async () => {
+    const { seen, open } = watchFiles();
+    const reader = nativeReader(catalog, root, { open });
+    const scattered = { name: "scattered", path: "/api/catalog?q=service&limit=4" };
+    expect((await answerCase({ reader }, scattered)).status).toBe(200);
+    expect(seen.opened.toSorted()).toEqual(["lists.ndjson", "pickers.json", "search.json"]);
+    seen.together = 0;
+    seen.reads = [];
+    expect((await answerCase({ reader }, scattered)).status).toBe(200);
+    // Blocks 0 and 1 are neighbours, and 4 is apart.
+    expect(seen.reads.filter((name) => name === "lists.ndjson")).toHaveLength(2);
+    expect(seen.together).toBe(2);
+  });
+
+  it("answers 503 for a damaged block in the middle of one read", async () => {
+    const { eligibility } = blocksOf("J0001");
+    const path = join(root, DIGEST, "eligibility.ndjson");
+    const data = readFileSync(path);
+    // Another valid zlib header: the block inflates to the same rows, and only its hash is wrong.
+    const at = (eligibility[1]?.[0] as number) + 1;
+    expect(data[at]).toBe(0x9c);
+    data[at] = 0x01;
+    writeFileSync(path, data);
+    const { seen, open } = watchFiles();
+    const reader = nativeReader(catalog, root, { open });
+    const { status, body } = await answerCase({ reader }, drug);
+    expect({ status, body }).toEqual(UNAVAILABLE);
+    expect(seen.reads.filter((name) => name === "eligibility.ndjson")).toHaveLength(1);
+    expect(seen.opened).not.toContain("prices.ndjson");
+  });
+
+  it.each([
+    ["one read", [0, 1, 2], 1],
+    ["reads side by side", [0, 2], 2],
+  ])("gives others a turn between the blocks of %s, and stops if the client left", async (...c) => {
+    const [, wanted, reads] = c;
+    const { eligibility } = blocksOf("J0001");
+    const named = wanted.map((n) => eligibility[n] as (typeof eligibility)[0]);
+    const manifest = await verifyNative(root, DIGEST);
+    const { seen, open } = watchFiles();
+    const controller = new AbortController();
+    const location = { root, digest: DIGEST, signal: controller.signal };
+    const used: number[] = [];
+    const reading = readBlocks({ location, manifest, open }, "eligibility", named, (_, i) => {
+      used.push(i);
+      setImmediate(() => controller.abort());
+    });
+    await expect(reading).rejects.toThrow("The request was cancelled");
+    expect(used).toEqual([0]);
+    expect(seen.reads).toHaveLength(reads);
+  });
+
+  describe("of large blocks", () => {
+    /** Blocks of 3 MiB as stored, side by side in a file of their own. */
+    const BYTES = 3 * 1024 * 1024;
+    const large = () => {
+      const stored = Array.from({ length: 3 }, (_, n) => {
+        const text = randomBytes(BYTES).toString("base64");
+        return deflateSync(`${JSON.stringify(["CPT", String(n), { text }])}\n`);
+      });
+      let offset = 0;
+      const blocks = stored.map((data): [number, number, string, number] => {
+        offset += data.length;
+        return [offset - data.length, data.length, sha256Hex(data), 1];
+      });
+      writeFileSync(join(root, DIGEST, "lists.ndjson"), Buffer.concat(stored));
+      const manifest = {
+        limits: { block_rows: 8, block_bytes: MAX_BLOCK_BYTES },
+        files: { "lists.ndjson": { bytes: offset } },
+      } as NativeManifest;
+      return { blocks, files: { location: { root, digest: DIGEST }, manifest } };
+    };
+
+    it("never holds more than one block's limit of stored bytes", async () => {
+      const { blocks, files } = large();
+      const { seen, open } = watchFiles();
+      const used: unknown[] = [];
+      await readBlocks({ ...files, open }, "lists", blocks, (rows, i, bytes) => {
+        used.push([i, rows[0]?.[1], bytes > BYTES, seen.reads.length]);
+      });
+      // Two fit together. The third is read once they have been handed over.
+      expect(used).toEqual([
+        [0, "0", true, 1],
+        [1, "1", true, 1],
+        [2, "2", true, 2],
+      ]);
+      expect(seen.together).toBe(1);
+    });
+
+    it("refuses an empty answer from another place that keeps releases", async () => {
+      const { blocks, files } = large();
+      const open: typeof readFrom = (location, name, acceptsSize, use) =>
+        readFrom(location, name, acceptsSize, (_, size) => use(async () => Buffer.alloc(0), size));
+      await expect(readBlocks({ ...files, open }, "lists", blocks, () => {})).rejects.toThrow(
+        "do not match their digest",
+      );
+    });
+
+    it("refuses a block outside its file before memory is reserved for it", async () => {
+      const { blocks, files } = large();
+      const last = blocks[2] as (typeof blocks)[0];
+      const reserved = vi.spyOn(Buffer, "alloc");
+      try {
+        // Beyond the end, as the neighbour of a block that is right and on its own.
+        for (const offset of [last[0] + last[1], 4 * BYTES]) {
+          const wrong: typeof blocks = [last, [offset, BYTES, last[2], 1]];
+          await expect(readBlocks(files, "lists", wrong, () => {})).rejects.toThrow("truncated");
+        }
+        const sizes = reserved.mock.calls.map(([size]) => size);
+        expect(Math.max(0, ...sizes)).toBeLessThanOrEqual(last[1]);
+      } finally {
+        reserved.mockRestore();
+      }
+    });
+  });
+
+  describe("of small files", () => {
+    const requests = [
+      worked,
+      search,
+      { name: "codes", path: `${pinned}&code_type=CPT` },
+      { name: "whole snapshot", path: pinned },
+    ];
+    const small = ["code-types", "first-codes", "pickers", "quality", "sources"];
+    const smallOf = (opened: string[]) => [
+      ...new Set(opened.flatMap((name) => small.filter((s) => name === `${s}.json`))),
+    ];
+    const answers = async (reader: ReleaseReader, snapshot_id = PARITY_SNAPSHOT_ID) => {
+      const all = [];
+      for (const { name, path } of requests) {
+        const at = path.replace(PARITY_SNAPSHOT_ID, snapshot_id);
+        all.push(await answerCase({ reader }, { name, path: at }));
+      }
+      expect(all.map(({ status }) => status)).toEqual(requests.map(() => 200));
+      return all;
+    };
+    /** Another release in which each of the small files says something else. */
+    const changed = () =>
+      deriveNative(root, DIGEST, (dir, manifest) => {
+        manifest.snapshot.snapshot_id = "synthetic-parity-v2";
+        editJson(dir, "sources.json", ({ campuses, sources }) => {
+          for (const campus of campuses) campus.health_system = "Synthetic Other System";
+          for (const source of sources) source.last_updated_on = "2020-01-02";
+        });
+        editJson(dir, "quality.json", (rows) => {
+          for (const row of rows) row.score_numeric = 0.125;
+        });
+        editJson(dir, "pickers.json", ({ payers }) => {
+          for (const payer of payers) payer.mrf_count = 77;
+        });
+        editJson(dir, "code-types.json", (types) => {
+          types.splice(0, types.length, ...types.filter(([type]) => type !== "CPT"));
+        });
+        editJson(dir, "first-codes.json", (files) => {
+          for (const [, codes] of files) codes.splice(1);
+        });
+      });
+
+    it("happen once, and later answers are the same", async () => {
+      const { seen, open, clear } = watchFiles();
+      const reader = nativeReader(catalog, root, { open });
+      const first = await answers(reader);
+      expect(smallOf(seen.opened).toSorted()).toEqual(small);
+      clear();
+      expect(await answers(reader)).toEqual(first);
+      // Prices, eligibility, rights and billing choices are still read and hashed every time.
+      expect(new Set(seen.opened)).toEqual(new Set(BLOCK_FILES.map((kind) => `${kind}.ndjson`)));
+    });
+
+    it("follow the pointer to another release and back", async () => {
+      const reader = nativeReader(catalog, root);
+      const first = await answers(reader);
+      const V2 = changed();
+      await loadNative(catalog, root, V2);
+      await activateNative(catalog, V2, DIGEST);
+      const second = await answers(reader, "synthetic-parity-v2");
+      const fresh = nativeReader(catalog, root);
+      expect(second).toEqual(await answers(fresh, "synthetic-parity-v2"));
+      for (const [i, { body }] of second.entries()) {
+        const old = { ...(first[i]?.body as object), snapshot_id: "synthetic-parity-v2" };
+        expect(body, requests[i]?.name).not.toEqual(old);
+      }
+      await activateNative(catalog, DIGEST, V2, "rollback");
+      expect(await answers(reader)).toEqual(first);
+    });
+
+    it("leave nothing for the next release when they end after it is published", async () => {
+      const { seen, open, clear } = watchFiles();
+      const reader = nativeReader(catalog, root, { open });
+      let letGo = () => {};
+      const held = new Promise<void>((resolve) => {
+        letGo = resolve;
+      });
+      seen.during = () => held;
+      const before = answerCase({ reader }, worked);
+      await vi.waitFor(() => expect(seen.reads).toHaveLength(2));
+      const V2 = changed();
+      await loadNative(catalog, root, V2);
+      await activateNative(catalog, V2, DIGEST);
+      seen.during = async () => {};
+      const after = await answerCase({ reader }, worked);
+      letGo();
+      expect(await before).toEqual(recorded("compare: worked example").response);
+      clear();
+      expect(await answerCase({ reader }, worked)).toEqual(after);
+      expect(after.body).toMatchObject({ snapshot_id: "synthetic-parity-v2" });
+      expect(smallOf(seen.opened)).toEqual([]);
+    });
+
+    it("are repeated for a file over the limit", async () => {
+      const large = deriveNative(root, DIGEST, (dir, manifest) => {
+        manifest.snapshot.snapshot_id = "synthetic-parity-large";
+        editJson(dir, "sources.json", ({ policies }) => {
+          policies.push("x".repeat(4 * 1024 * 1024));
+        });
+      });
+      await loadNative(catalog, root, large);
+      await activateNative(catalog, large, DIGEST);
+      const { seen, open, clear } = watchFiles();
+      const reader = nativeReader(catalog, root, { open });
+      expect((await answerCase({ reader }, worked)).status).toBe(200);
+      clear();
+      expect((await answerCase({ reader }, worked)).status).toBe(200);
+      expect(smallOf(seen.opened)).toEqual(["sources"]);
+    });
+
+    it("keep no damaged bytes, and nothing of a request that leaves halfway", async () => {
+      const { seen, open, clear } = watchFiles();
+      const reader = nativeReader(catalog, root, { open });
+      const path = join(root, DIGEST, "quality.json");
+      const intact = readFileSync(path);
+      writeFileSync(path, Buffer.from(intact.map((byte) => byte ^ 1)));
+      for (let n = 0; n < 2; n++) {
+        const { status, body } = await answerCase({ reader }, worked);
+        expect({ status, body }).toEqual(UNAVAILABLE);
+      }
+      writeFileSync(path, intact);
+
+      const other = nativeReader(catalog, root, { open });
+      const controller = new AbortController();
+      seen.during = async () => controller.abort();
+      const left = await answerCase({ reader: () => other(controller.signal) }, worked);
+      expect(left.status).toBe(503);
+      seen.during = async () => {};
+      for (const [again, files] of [
+        [reader, ["quality"]],
+        [other, ["quality", "sources"]],
+      ] as const) {
+        clear();
+        const { request, response } = recorded("compare: worked example");
+        expect(await answerCase({ reader: again }, request)).toEqual(response);
+        expect(smallOf(seen.opened).toSorted()).toEqual(files);
+      }
+    });
+
+    it("count towards a request's limit even if they are not repeated", async () => {
+      const dir = join(root, DIGEST);
+      const manifest = parseNativeManifest(
+        readFileSync(join(dir, "manifest.json"), "utf8"),
+        DIGEST,
+      );
+      const entries = readEntries(dir);
+      const entry = entries.find(([, code]) => code === "00100") as (typeof entries)[0];
+      const named = (last: number) => {
+        const sizes = [
+          ...Array(MAX_REQUEST_BYTES / MAX_BLOCK_BYTES - 1).fill(MAX_BLOCK_BYTES),
+          last,
+        ];
+        entry[3] = sizes.map((bytes) => [0, bytes, "0".repeat(64), 1]);
+        return buildTree(entries);
+      };
+      const files = manifest.files["sources.json"].bytes + manifest.files["quality.json"].bytes;
+      const sizeOf = ({ nodes }: ReturnType<typeof named>) =>
+        nodes.reduce(
+          (sum, { body }) => sum + Buffer.byteLength(body),
+          JSON.stringify(manifest).length,
+        );
+      // Fits without the two files, with half their size to spare, and not with them.
+      const { nodes, catalog } = named(
+        MAX_BLOCK_BYTES - sizeOf(named(MAX_BLOCK_BYTES)) - files / 2,
+      );
+      const text = JSON.stringify({ ...manifest, catalog });
+      const digest = sha256Hex(text);
+      renameSync(dir, join(root, digest));
+      const { snapshot_id } = manifest.snapshot;
+      const { seen, open, clear } = watchFiles();
+      const reader = nativeReader(
+        {
+          query: async (sql) => ({
+            rows: sql === FIND_CODES_SQL ? nodes : [{ digest, snapshot_id, manifest: text }],
+          }),
+        },
+        root,
+        { open },
+      );
+      const query = { ...J0001, code_type: "CPT", billing_code: "00100" };
+      for (const opened of [["quality", "sources"], []]) {
+        clear();
+        await expect((await reader()).comparison(query)).rejects.toThrow("needs too much");
+        expect(smallOf(seen.opened).toSorted()).toEqual(opened);
+      }
+    });
+  });
+
+  describe("of simultaneous comparisons", () => {
+    /** Comparisons that have started wait here for the catalog, by billing code. */
+    let started: { code: string; go: () => void; fail: () => void }[];
+    let reader: ReleaseReader;
+    let watched: ReturnType<typeof watchFiles>;
+    beforeEach(() => {
+      started = [];
+      watched = watchFiles();
+      reader = nativeReader(
+        {
+          query: async (sql, params) => {
+            if (sql === FIND_CODES_SQL) {
+              await new Promise<void>((resolve, reject) => {
+                const [{ billing_code: code }] = JSON.parse(String(params?.[1]));
+                started.push({ code, go: resolve, fail: () => reject(new Error("private")) });
+              });
+            }
+            return catalog.query(sql, params);
+          },
+        },
+        root,
+        { open: watched.open },
+      );
+    });
+    const compare = (code: string, signal?: AbortSignal) =>
+      answerCase({ reader: () => reader(signal) }, compareCode(code));
+    const codes = () => started.map(({ code }) => code);
+    const reach = (expected: string[]) =>
+      vi.waitFor(() => expect(codes()).toEqual(expected), { timeout: 4_000, interval: 1 });
+    const FOUR = ["00100", "00200", "00300", "00500"];
+    /** Four that have started, one after another. */
+    const fill = async (signal?: AbortSignal) => {
+      const running = [];
+      for (const [i, code] of FOUR.entries()) {
+        running.push(compare(code, i === 0 ? signal : undefined));
+        await reach(FOUR.slice(0, i + 1));
+      }
+      return running;
+    };
+    /** Every place is free: four start at once, and a fifth doesn't. */
+    const expectAllFree = async () => {
+      started = [];
+      const running = [...(await fill()), compare("00600")];
+      await sleep(30);
+      expect(codes()).toEqual(FOUR);
+      for (const { go } of started) go();
+      await reach([...FOUR, "00600"]);
+      started[4]?.go();
+      expect((await Promise.all(running)).map(({ status }) => status)).toEqual(Array(5).fill(200));
+    };
+
+    it("starts four, and the others in order as places come free", async () => {
+      const running = await fill();
+      const { request, response } = recorded("brief: insured");
+      watched.clear();
+      const waiting = [answerCase({ reader }, request)];
+      await sleep(30);
+      waiting.push(compare("00600"), compare("00700"));
+      await sleep(30);
+      expect([codes(), watched.seen.opened]).toEqual([FOUR, []]);
+      // No other route waits.
+      for (const path of ["/api/health", "/api/catalog?q=knee", pinned]) {
+        expect((await answerCase({ reader }, { name: path, path })).status).toBe(200);
+      }
+      expect(started).toHaveLength(4);
+      started[2]?.go();
+      expect((await running[2])?.status).toBe(200);
+      const fifth: string = JSON.parse(String(request.body)).comparison_params.billing_code;
+      await reach([...FOUR, fifth]);
+      started[0]?.go();
+      await reach([...FOUR, fifth, "00600"]);
+      started[4]?.go();
+      await reach([...FOUR, fifth, "00600", "00700"]);
+      for (const { go } of started) go();
+      expect(await waiting[0]).toEqual(response);
+      await Promise.all([...running, ...waiting]);
+      await expectAllFree();
+    });
+
+    it("lets one that waits leave at once, and gives its place to nobody", async () => {
+      const running = await fill();
+      const controller = new AbortController();
+      const leaving = compare("00600", controller.signal);
+      const last = compare("00700");
+      await sleep(30);
+      watched.clear();
+      controller.abort();
+      expect((await leaving).status).toBe(503);
+      expect([codes(), watched.seen.opened]).toEqual([FOUR, []]);
+      started[0]?.go();
+      await reach([...FOUR, "00700"]);
+      for (const { go } of started) go();
+      await Promise.all([...running, last]);
+      await expectAllFree();
+    });
+
+    it("gives a place back after a failure and after a cancellation", async () => {
+      const controller = new AbortController();
+      const running = await fill(controller.signal);
+      const waiting = [compare("00600"), compare("00700")];
+      await sleep(30);
+      started[1]?.fail();
+      expect((await running[1])?.status).toBe(503);
+      await reach([...FOUR, "00600"]);
+      controller.abort();
+      expect((await running[0])?.status).toBe(503);
+      await reach([...FOUR, "00600", "00700"]);
+      for (const { go } of started) go();
+      await Promise.all([...running, ...waiting]);
+      await expectAllFree();
+    });
+
+    it("loses no place to one that leaves just as it gets one", async () => {
+      // From the failure to the next start there are only promises, so every step is tried.
+      for (let steps = 0; steps < 40; steps++) {
+        started = [];
+        const running = await fill();
+        const controller = new AbortController();
+        const leaving = compare("00600", controller.signal);
+        await sleep(5);
+        started[0]?.fail();
+        for (let n = 0; n < steps; n++) await Promise.resolve();
+        controller.abort();
+        expect((await leaving).status).toBe(503);
+        for (const { go } of started) go();
+        await Promise.all(running);
+      }
+      await expectAllFree();
+    });
+  });
 });

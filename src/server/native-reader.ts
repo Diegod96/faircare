@@ -38,6 +38,7 @@ import {
   type CatalogClient,
   checkAbort,
   type Location,
+  readFrom,
 } from "./release-files.js";
 import { MAX_MANIFEST_BYTES, ReleaseUnavailableError, sha256Hex } from "./release-format.js";
 import type { Release, ReleaseReader } from "./release-reader.js";
@@ -57,6 +58,10 @@ export type NativeCatalogClient = {
 
 export const QUERY_TIMEOUT_MS = 15_000;
 const UNFILTERED_CODE_CAP = 100;
+/** Of a small file that is kept between requests, as stored. */
+const MAX_KEPT_BYTES = 4 * 1024 * 1024;
+// ponytail: one number for a function with 2 GB. Four RC 250 requests at once peak at 0.74 GB.
+const MAX_COMPARISONS = 4;
 
 /**
  * Runs one read. The caller gets an answer when its client leaves or time runs out, even if the
@@ -111,12 +116,16 @@ type IndexBuild = {
 };
 
 /** Has a signal of its own, because the request that starts it can leave before the others. */
-function startIndex(location: Location, manifest: NativeManifest): IndexBuild {
+function startIndex(
+  location: Location,
+  manifest: NativeManifest,
+  open: typeof readFrom,
+): IndexBuild {
   const stop = new AbortController();
   const { signal } = stop;
   const build = async () => {
     const { blocks, rows } = await readJson(
-      { location: { ...location, signal }, manifest },
+      { location: { ...location, signal }, manifest, open },
       "search.json",
     );
     const index = await buildSearchIndex(rows, () => checkAbort(signal));
@@ -136,13 +145,51 @@ function orCancelled<T>(work: Promise<T>, signal: AbortSignal | undefined): Prom
   });
 }
 
+/** Runs at most `places` pieces of work at once. The rest wait in order, unless they leave. */
+function createQueue(places: number) {
+  let free = places;
+  const waiting = new Set<() => void>();
+  return async <T>(signal: AbortSignal | undefined, work: () => Promise<T>) => {
+    checkAbort(signal);
+    if (free > 0) free--;
+    else {
+      await new Promise<void>((resolve, reject) => {
+        // Once it has the place it can no longer leave here, so the place always comes back below.
+        const start = () => {
+          signal?.removeEventListener("abort", leave);
+          resolve();
+        };
+        const leave = () => {
+          waiting.delete(start);
+          reject(new CancelledError("The request was cancelled"));
+        };
+        signal?.addEventListener("abort", leave, { once: true });
+        waiting.add(start);
+      });
+    }
+    try {
+      checkAbort(signal);
+      return await work();
+    } finally {
+      const [next] = waiting;
+      if (next) {
+        waiting.delete(next);
+        next();
+      } else free++;
+    }
+  };
+}
+
 export function nativeReader(
   client: NativeCatalogClient,
   root: string,
-  { queryTimeoutMs = QUERY_TIMEOUT_MS } = {},
+  { queryTimeoutMs = QUERY_TIMEOUT_MS, open = readFrom } = {},
 ): ReleaseReader {
   // The active release's verified procedures, never an answer. Its digest names its exact content.
   let indexed: IndexBuild | undefined;
+  // Its small JSON files, once they are verified. Nothing that gets these values changes them.
+  let kept = { digest: "", files: new Map<string, unknown>() };
+  const takeTurn = createQueue(MAX_COMPARISONS);
 
   return async (signal) => {
     const query = (sql: string, params?: unknown[]) =>
@@ -167,7 +214,10 @@ WHERE octet_length(r.manifest) <= ${MAX_MANIFEST_BYTES}
     if (active.snapshot_id !== manifest.snapshot.snapshot_id) {
       throw new ReleaseUnavailableError("The catalog names another snapshot");
     }
-    const files = { location: { root, digest, signal }, manifest };
+    const files = { location: { root, digest, signal }, manifest, open };
+    if (kept.digest !== digest) kept = { digest, files: new Map() };
+    // This release's own, even if another becomes active before this request ends.
+    const small = kept.files;
 
     let spent = Buffer.byteLength(String(active.manifest));
     const spend = (bytes: number) => {
@@ -177,8 +227,13 @@ WHERE octet_length(r.manifest) <= ${MAX_MANIFEST_BYTES}
       }
     };
     const json = async <K extends keyof NativeJson>(name: K) => {
-      spend(manifest.files[name].bytes);
-      return readJson(files, name);
+      const { bytes } = manifest.files[name];
+      // Kept or not, so that a request's limit doesn't depend on the ones before it.
+      spend(bytes);
+      if (small.has(name)) return small.get(name) as NativeJson[K];
+      const value = await readJson(files, name);
+      if (bytes <= MAX_KEPT_BYTES) small.set(name, value);
+      return value;
     };
     const blocks = async (
       kind: BlockFile,
@@ -197,7 +252,7 @@ WHERE octet_length(r.manifest) <= ${MAX_MANIFEST_BYTES}
     const search = async () => {
       if (indexed?.digest !== digest) {
         spend(manifest.files["search.json"].bytes);
-        const started = startIndex({ root, digest }, manifest);
+        const started = startIndex({ root, digest }, manifest, open);
         indexed = started;
         const settled = (keep: boolean) => {
           started.isDone = true;
@@ -227,6 +282,8 @@ WHERE octet_length(r.manifest) <= ${MAX_MANIFEST_BYTES}
         checkAbort(signal);
         return result;
       });
+
+    const readInTurn = <T>(work: () => Promise<T>) => read(() => takeTurn(signal, work));
 
     const release: Release = {
       snapshot: manifest.snapshot,
@@ -274,7 +331,7 @@ WHERE octet_length(r.manifest) <= ${MAX_MANIFEST_BYTES}
         }),
 
       comparison: (input) =>
-        read(async () => {
+        readInTurn(async () => {
           const query = plainText(input);
           const [sources, quality, [entry]] = await all([
             json("sources.json"),

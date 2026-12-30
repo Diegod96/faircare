@@ -1,8 +1,10 @@
 /**
- * Native release format 2: what a reader without DuckDB needs, as one immutable directory named by
- * the SHA-256 of its manifest.json, plus a Postgres catalog. Separate from release format v1 in
- * release-format.ts, which it never reads or changes. Rules: docs/native-reader.md.
+ * Native release format 3 (`faircare-native-3`): what a reader without DuckDB needs, as one
+ * immutable directory named by the SHA-256 of its manifest.json, plus a Postgres catalog. Separate
+ * from release format v1 in release-format.ts, which it never reads or changes. Rules:
+ * docs/native-reader.md.
  */
+import { setImmediate } from "node:timers/promises";
 import { inflateSync } from "node:zlib";
 import { z } from "zod";
 import { compareText } from "../shared/compare-text.js";
@@ -14,7 +16,15 @@ import {
 } from "../shared/schemas.js";
 import type { SearchRow } from "./native-search.js";
 import { PolicyLookupFailureSchema } from "./policy-lookups.js";
-import { type Location, parseLines, readFrom, readVerified, verified } from "./release-files.js";
+import {
+  all,
+  checkAbort,
+  type Location,
+  parseLines,
+  readFrom,
+  readVerified,
+  verified,
+} from "./release-files.js";
 import {
   BLOCK_COLUMNS,
   MAX_MANIFEST_BYTES,
@@ -382,14 +392,19 @@ export function findCode(
   return node(hash, LeafSchema).find((entry) => compareCodes(entry, key) === 0);
 }
 
-type Files = { location: Location; manifest: NativeManifest };
+type Files = {
+  location: Location;
+  manifest: NativeManifest;
+  /** Another place that keeps releases has to make every check that `readFrom` makes. */
+  open?: typeof readFrom;
+};
 
 /** Checks a file's shape and returns its values as they are: nothing dropped or filled in. */
 export async function readJson<K extends keyof NativeJson>(
-  { location, manifest }: Files,
+  { location, manifest, open }: Files,
   name: K,
 ): Promise<NativeJson[K]> {
-  const data = await readVerified(location, name, manifest.files[name]);
+  const data = await readVerified(location, name, manifest.files[name], open);
   const value = parseJson(data.toString("utf8"));
   if (!NATIVE_JSON[name].safeParse(value).success) {
     throw new ReleaseUnavailableError("A release file has the wrong shape");
@@ -407,36 +422,56 @@ function inflate(data: Buffer, maxOutputLength: number) {
 }
 
 /**
- * Reads the named blocks in order from one opened file and verifies each in full. `use` gets one
- * block's rows and inflated size, and they are dropped before the next is read. Nothing may be
- * answered until this returns: a later block can fail.
+ * Reads the named blocks from one opened file, verifies each in full and hands it over, in order.
+ * They are read in batches of at most `MAX_BLOCK_BYTES` as stored: neighbours in one read, and a
+ * batch's reads side by side. `use` gets one block's rows and inflated size, and they are dropped
+ * before the next is inflated. Nothing may be answered until this returns: a later block can fail.
  */
 export async function readBlocks(
-  { location, manifest }: Files,
+  { location, manifest, open = readFrom }: Files,
   kind: BlockFile,
   blocks: readonly (Block | PriceBlock)[],
   use: (rows: unknown[][], block: number, bytes: number) => void,
 ) {
   if (!blocks.length) return;
   const name = `${kind}.ndjson` as const;
+  const types = COLUMN_TYPES[kind];
   const { block_rows, block_bytes } = manifest.limits;
   const isWhole = (size: number) => size === manifest.files[name].bytes;
-  await readFrom(location, name, isWhole, async (read) => {
-    for (const [i, [offset, bytes, sha256, rows]] of blocks.entries()) {
-      if (rows > block_rows) {
-        throw new ReleaseUnavailableError("A block exceeds the release limits");
+  await open(location, name, isWhole, async (read) => {
+    let next = 0;
+    while (next < blocks.length) {
+      const batch: { offset: number; bytes: number }[] = [];
+      let size = 0;
+      for (const [offset, bytes, , rows] of blocks.slice(next)) {
+        if (rows > block_rows) {
+          throw new ReleaseUnavailableError("A block exceeds the release limits");
+        }
+        if (size > 0 && size + bytes > MAX_BLOCK_BYTES) break;
+        size += bytes;
+        const last = batch.at(-1);
+        if (last && last.offset + last.bytes === offset) last.bytes += bytes;
+        else batch.push({ offset, bytes });
       }
-      // A row cannot be split, so one alone may be larger.
-      const data = inflate(
-        verified(await read(offset, bytes), sha256),
-        rows > 1 ? block_bytes : MAX_BLOCK_BYTES,
-      );
-      const lines = parseLines(data);
-      const types = COLUMN_TYPES[kind];
-      if (lines.length !== rows || !lines.every((line) => isRow(line, types))) {
-        throw new ReleaseUnavailableError("A block has the wrong rows");
+      const first = next;
+      const parts = await all(batch.map(({ offset, bytes }) => read(offset, bytes)));
+      for (const [i, data] of parts.entries()) {
+        for (let at = 0; at < (batch[i]?.bytes ?? 0); next++) {
+          const [, bytes, sha256, rows] = blocks[next] as Block;
+          // Parsing holds the thread, so others get a turn between blocks, as a read gives them.
+          if (next > first) await setImmediate();
+          checkAbort(location.signal);
+          const stored = verified(data.subarray(at, at + bytes), sha256);
+          at += bytes;
+          // A row cannot be split, so one alone may be larger.
+          const inflated = inflate(stored, rows > 1 ? block_bytes : MAX_BLOCK_BYTES);
+          const lines = parseLines(inflated);
+          if (lines.length !== rows || !lines.every((line) => isRow(line, types))) {
+            throw new ReleaseUnavailableError("A block has the wrong rows");
+          }
+          use(lines as unknown[][], next, inflated.length);
+        }
       }
-      use(lines as unknown[][], i, data.length);
     }
   });
 }
