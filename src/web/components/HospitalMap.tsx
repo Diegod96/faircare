@@ -7,13 +7,7 @@ import {
 } from "@vis.gl/react-maplibre";
 import { Component, type ReactNode, useEffect, useRef, useState } from "react";
 import type { ComparisonResult, HospitalResult } from "../../shared/schemas.js";
-import {
-  formatDirection,
-  formatQualityScore,
-  publishedAmount,
-  qualityContext,
-  unrankedPrices,
-} from "../format.js";
+import { formatDirection, formatQualityScore, publishedAmount, qualityContext } from "../format.js";
 import { useHospitalNavigation } from "./hospitalNavigation.js";
 import { hospitalKey } from "./ParetoChart.js";
 
@@ -105,14 +99,14 @@ function qualityText({ quality }: HospitalResult) {
     : null;
 }
 
-function HospitalSummary({ h, unranked }: { h: HospitalResult; unranked: boolean }) {
+function HospitalSummary({ h, comparison }: { h: HospitalResult; comparison: ComparisonResult }) {
   return (
     <div className="space-y-1 rounded-lg border border-teal-600 bg-teal-50 p-3 text-sm dark:bg-teal-950">
       <p className="font-semibold">
         {h.hospital_name}
         {h.health_system ? `, ${h.health_system}` : ""}
       </p>
-      <p>{publishedAmount(h, unranked)}</p>
+      <p>{publishedAmount(h, comparison)}</p>
       <p>{qualityText(h) ?? "No rating for this measure"}</p>
     </div>
   );
@@ -135,7 +129,6 @@ export function HospitalMap({
   const [canMount, setCanMount] = useState(false);
   const mapRef = useRef<MapRef>(null);
   const boxRef = useRef<HTMLDivElement>(null);
-  const unranked = unrankedPrices(comparison);
   const all = [...comparison.hospitals, ...comparison.unrated_hospitals];
   const navigate = useHospitalNavigation(all.map(hospitalKey), selectedKey);
   const plottable = getPlottableHospitals(comparison);
@@ -251,7 +244,7 @@ export function HospitalMap({
                         type="button"
                         aria-pressed={isSelected}
                         tabIndex={-1}
-                        aria-label={`${h.hospital_name}, ${publishedAmount(h, unranked)}`}
+                        aria-label={`${h.hospital_name}, ${publishedAmount(h, comparison)}`}
                         onClick={() => onSelect(key)}
                         className={`block size-6 rounded-full border-2 shadow ${KIND_PIN[markerKind(h)]} ${
                           isSelected ? "ring-4 ring-teal-500" : ""
@@ -273,7 +266,7 @@ export function HospitalMap({
                       {selectedPoint.hospital_name}
                     </p>
                     <p className="text-xs text-slate-900">
-                      {publishedAmount(selectedPoint, unranked)}
+                      {publishedAmount(selectedPoint, comparison)}
                     </p>
                   </Popup>
                 )}
@@ -336,7 +329,7 @@ export function HospitalMap({
         </>
       )}
       <div aria-live="polite">
-        {selected && <HospitalSummary h={selected} unranked={unranked} />}
+        {selected && <HospitalSummary h={selected} comparison={comparison} />}
       </div>
     </section>
   );

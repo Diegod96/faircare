@@ -991,7 +991,7 @@ describe("Hospital evidence", () => {
     // The server also leaves prices unranked when one code covers different drugs.
     const c = ratedComparison(false, { cohort_p50: null });
     const reason = "Drugs, drug quantities or unit types differ or are missing.";
-    expect(publishedAmount(hospital("990101", 1000), true)).toBe(
+    expect(publishedAmount(hospital("990101", 1000), c)).toBe(
       `Published amounts: $900.00–$1,100.00. ${reason} No unit conversion was made.`,
     );
     const chart = createElement(ParetoChart, { comparison: c, selectedKey: null, onSelect: noop });
@@ -1455,6 +1455,30 @@ describe("HospitalList", () => {
     expect(text(out)).toContain("Not beaten on both price and quality");
   });
 
+  it("shows two medians half a cent apart as different prices, everywhere", () => {
+    const c = ratedComparison(false);
+    for (const [i, median] of [100.005, 100.01, 200.005].entries()) {
+      Object.assign(c.hospitals[i] as HospitalResult, {
+        mrf_median_usd: median,
+        mrf_min_usd: median,
+        mrf_max_usd: median,
+        eligible_row_count: 2,
+      });
+    }
+    const props = { comparison: c, selectedKey: null, onSelect: noop, onViewSource: noop };
+    for (const out of [
+      html(createElement(HospitalList, props)),
+      html(createElement(ParetoChart, props)),
+      c.hospitals.map((h) => publishedAmount(h, c)).join(),
+    ]) {
+      expect(out).toContain("$100.005");
+      expect(out).toContain("$100.010");
+      // A half cent that nothing else could be mistaken for stays rounded.
+      expect(out).toContain("$200.01");
+      expect(out).not.toContain("$200.005");
+    }
+  });
+
   it("explains price positions that count files missing from the list", () => {
     const listed = (over: Partial<ComparisonResult>) =>
       text(
@@ -1468,14 +1492,16 @@ describe("HospitalList", () => {
         ),
       );
     expect(listed({ price_cohort_n: 4 })).toContain(
-      "Price positions count all 4 comparable price files. 1 of them isn't matched to a hospital, so it isn't in this list.",
+      "Price ranks and the median include all 4 comparable price files. We can show hospitals for 3 of them. One file has no hospital match.",
     );
     expect(listed({ price_cohort_n: 5 })).toContain(
-      "2 of them aren't matched to a hospital, so they aren't in this list.",
+      "We can show hospitals for 3 of them. 2 files have no hospital match.",
     );
-    expect(listed({})).not.toContain("Price positions");
+    expect(listed({})).not.toContain("Price ranks and the median");
     // Without a ranking there are no positions to explain.
-    expect(listed({ price_cohort_n: 4, cohort_p50: null })).not.toContain("Price positions");
+    expect(listed({ price_cohort_n: 4, cohort_p50: null })).not.toContain(
+      "Price ranks and the median",
+    );
   });
 
   it("counts hospitals, not rows, and says one as one", () => {

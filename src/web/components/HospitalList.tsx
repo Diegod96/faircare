@@ -12,6 +12,7 @@ import {
   formatQualityScore,
   formatQualityValue,
   formatUsd,
+  medianUsd,
   priceRankText,
   publishedAmount,
   qualityContext,
@@ -171,13 +172,13 @@ function HospitalRows(props: {
             >
               {unrankedPrices(c) ? (
                 <p className="font-semibold tabular-nums">
-                  {publishedAmount(h, true)} ({h.eligible_row_count}{" "}
+                  {publishedAmount(h, c)} ({h.eligible_row_count}{" "}
                   {h.eligible_row_count === 1 ? "rate" : "rates"})
                 </p>
               ) : (
                 <>
                   <p className="whitespace-nowrap text-xl font-semibold tabular-nums text-teal-700 dark:text-teal-300">
-                    {formatUsd(h.mrf_median_usd)}
+                    {medianUsd(h, c)}
                   </p>
                   {h.eligible_row_count === 1 ? (
                     <p className="font-semibold">Only published rate</p>
@@ -323,9 +324,9 @@ export function HospitalList(props: {
           </p>
           {notShown > 0 && !unrankedPrices(c) && (
             <p>
-              Price positions count all {c.price_cohort_n} comparable price files. {notShown} of
-              them {notShown === 1 ? "isn't" : "aren't"} matched to a hospital, so{" "}
-              {notShown === 1 ? "it isn't" : "they aren't"} in this list.
+              Price ranks and the median include all {c.price_cohort_n} comparable price files. We
+              can show hospitals for {shown} of them.{" "}
+              {notShown === 1 ? "One file has" : `${notShown} files have`} no hospital match.
             </p>
           )}
         </div>

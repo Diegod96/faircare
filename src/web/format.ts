@@ -1,4 +1,9 @@
-import { formatReportingPeriod, plainBadge, RELAXABLE_WORDS } from "../shared/brief-claims.js";
+import {
+  formatMedianUsd,
+  formatReportingPeriod,
+  plainBadge,
+  RELAXABLE_WORDS,
+} from "../shared/brief-claims.js";
 import type { AmountBasis } from "../shared/ingest-schemas.js";
 import { AMOUNT_BASES, BILLING_CLASSES, SETTINGS } from "../shared/policy.js";
 import type {
@@ -175,10 +180,14 @@ export function unrankedPrices(c: ComparisonResult) {
 /** Why the server left prices unranked, as the brief's caveat says it. */
 export const UNRANKED_REASON = "Drugs, drug quantities or unit types differ or are missing.";
 
-export function publishedAmount(h: HospitalResult, unranked: boolean) {
-  if (!unranked) {
+/** A hospital's median, exact enough to tell it from the others in the comparison. */
+export const medianUsd = (h: HospitalResult, c: ComparisonResult) =>
+  formatMedianUsd(h.mrf_median_usd, [...c.hospitals, ...c.unrated_hospitals]);
+
+export function publishedAmount(h: HospitalResult, c: ComparisonResult) {
+  if (!unrankedPrices(c)) {
     const label = h.eligible_row_count === 1 ? "Only published rate" : "Median published rate";
-    return `${label}: ${formatUsd(h.mrf_median_usd)}`;
+    return `${label}: ${medianUsd(h, c)}`;
   }
   const range =
     h.mrf_min_usd === h.mrf_max_usd

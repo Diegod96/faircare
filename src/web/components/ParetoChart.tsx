@@ -5,6 +5,7 @@ import {
   formatQualityScore,
   formatUsd,
   formatUsdAxis,
+  medianUsd,
   qualityContext,
   qualityUnits,
   UNRANKED_REASON,
@@ -473,7 +474,7 @@ export function ParetoChart(props: {
     const p = group[0] as (typeof points)[number];
     const samePrice = group.every((o) => o.h.mrf_median_usd === p.h.mrf_median_usd);
     const hospitals = new Set(group.map((o) => o.h.ccn)).size;
-    const together = `${hospitals} hospital${hospitals === 1 ? "" : "s"}${samePrice ? ` at ${formatUsd(p.h.mrf_median_usd)}` : ""}`;
+    const together = `${hospitals} hospital${hospitals === 1 ? "" : "s"}${samePrice ? ` at ${medianUsd(p.h, c)}` : ""}`;
     // A cut name is tried in full first, in case there is room for it.
     const texts =
       group.length > 1 ? [together] : p.name.includes("…") ? [p.fullName, p.name] : [p.name];
@@ -528,7 +529,7 @@ export function ParetoChart(props: {
   }
 
   const details = (h: Rated) =>
-    `${nameOf(h)}: median published rate ${formatUsd(h.mrf_median_usd)} (range ${formatUsd(h.mrf_min_usd)}–${formatUsd(h.mrf_max_usd)}). ${h.quality.measure_label} ${formatQualityScore(h.quality)}, ${formatDirection(h.quality)}.`;
+    `${nameOf(h)}: median published rate ${medianUsd(h, c)} (range ${formatUsd(h.mrf_min_usd)}–${formatUsd(h.mrf_max_usd)}). ${h.quality.measure_label} ${formatQualityScore(h.quality)}, ${formatDirection(h.quality)}.`;
 
   const captionParts = [
     canGuide && showGuide
@@ -686,7 +687,7 @@ export function ParetoChart(props: {
               role="button"
               tabIndex={markerNav(key).tabIndex ?? 0}
               aria-pressed={selected}
-              aria-label={`${nameOf(h)}: median ${formatUsd(h.mrf_median_usd)}, quality ${formatQualityScore(h.quality)}, ${formatDirection(h.quality)}`}
+              aria-label={`${nameOf(h)}: median ${medianUsd(h, c)}, quality ${formatQualityScore(h.quality)}, ${formatDirection(h.quality)}`}
               data-frontier={
                 h.pareto_nondominated === true
                   ? distinguishable
@@ -812,7 +813,7 @@ export function ParetoChart(props: {
               className="btn-secondary w-full text-left"
               onClick={() => closeChoice(key)}
             >
-              {nameOf(h)}, {formatUsd(h.mrf_median_usd)}, {formatQualityScore(h.quality)}
+              {nameOf(h)}, {medianUsd(h, c)}, {formatQualityScore(h.quality)}
             </button>
           ))}
           <button type="button" className="btn-secondary" onClick={() => closeChoice()}>
