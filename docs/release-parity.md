@@ -16,7 +16,7 @@ A later experiment answers the same requests without DuckDB, in a format of its 
 
 `tests/parity/fixture.ts` holds the paths, configuration, requests and `answerCase()`. To check the recording, run `pnpm tsx tests/parity/build-fixture.ts <new directory>` and `diff -r` the result with `fixture-v1`.
 
-Add new requests in a lane's own test file and compare the readers live. Don't edit the corpus. The one exception, approved by the owner, is a wording-only update of brief sentences, committed with a listing of every changed sentence and no change to statuses, numbers, IDs or requests.
+Add new requests in a lane's own test file and compare the readers live. Don't edit the corpus. There are two exceptions, each approved by the owner. One is a wording-only update of brief sentences, committed with a listing of every changed sentence and no change to statuses, numbers, IDs or requests. The other corrects a recorded value that captured a bug, in its own commit that lists every old and new value.
 
 ## Reader contract
 
