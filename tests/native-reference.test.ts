@@ -22,11 +22,13 @@ import {
   COMPARABILITY_POLICY_V1 as POLICY,
   SETTINGS,
 } from "../src/shared/policy.js";
-import type {
-  BriefResponse,
-  CatalogResult,
-  CompareQuery,
-  ComparisonResult,
+import {
+  type BriefResponse,
+  type CatalogResult,
+  type CompareQuery,
+  CompareQuerySchema,
+  type ComparisonResult,
+  ProvenanceQuerySchema,
 } from "../src/shared/schemas.js";
 import { buildWorkedFixture } from "./fixtures/worked-comparison/build-fixture.js";
 import { memoryCatalog } from "./native-catalog.js";
@@ -620,6 +622,36 @@ describe("prices that a brief could describe wrongly", () => {
       for (const amount of [low, high]) {
         expect(summaries.some((t) => t.includes(`median negotiated rate ${amount} `))).toBe(true);
       }
+    },
+    TIMEOUT,
+  );
+
+  it(
+    "refuses malformed text alike",
+    async () => {
+      const bad = "0020\ud800";
+      await withReaders({}, async (ask) => {
+        const interpret = { name: "interpret", path: "/api/query/interpret" };
+        const statuses = [];
+        for (const request of [
+          briefOf({ ...CPT_00200, billing_code: bad }),
+          briefOf({ ...CPT_00200, modifiers: bad }),
+          briefOf(CPT_00200, `${PARITY_SNAPSHOT_ID}\udc00`),
+          { ...interpret, body: JSON.stringify({ query: `scan ${bad}` }) },
+          // A pair is one character.
+          briefOf({ ...CPT_00200, billing_code: "0020\u{1f3e5}" }),
+          { ...interpret, body: JSON.stringify({ query: "scan \u{1f3e5}" }) },
+        ]) {
+          statuses.push((await ask(request)).status);
+        }
+        expect(statuses).toEqual([400, 400, 400, 400, 200, 200]);
+      });
+      // A GET can't carry one, but these schemas have the same rule.
+      const compare = { ...CPT_00200, payer_canonical: bad };
+      expect(CompareQuerySchema.safeParse(compare).success).toBe(false);
+      const ids = { snapshot_id: PARITY_SNAPSHOT_ID, mrf_id: "M1" };
+      expect(ProvenanceQuerySchema.safeParse(ids).success).toBe(true);
+      expect(ProvenanceQuerySchema.safeParse({ ...ids, mrf_id: bad }).success).toBe(false);
     },
     TIMEOUT,
   );
