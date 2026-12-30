@@ -380,27 +380,30 @@ WHERE octet_length(r.manifest) <= ${MAX_MANIFEST_BYTES}
         read(async () => {
           const { mrf_id, ccn, code_type, billing_code } = plainText(input);
           const filtered = code_type !== undefined || billing_code !== undefined;
-          const sources = await json("sources.json");
-          let named: Block[] = [];
-          if (filtered) {
+          const rights: { mrf: unknown; right: Right }[] = [];
+          const findRights = async () => {
             const types = (await json("code-types.json")).filter(
               ([type]) => code_type === undefined || type === code_type,
             );
             // A type that no code has is proven absent here, so only known types are looked up.
-            named =
+            const named =
               billing_code === undefined
                 ? types.flatMap(([, blocks]) => blocks)
                 : (await codes(types.map(([type]) => [type, billing_code]))).flatMap(
                     (entry) => entry?.[4] ?? [],
                   );
-          }
-          const rights: { mrf: unknown; right: Right }[] = [];
-          await blocks("rights", named, (rows) => {
-            for (const [type, code, system, release, license, mrf] of rows) {
-              if (billing_code !== undefined && code !== billing_code) continue;
-              rights.push({ mrf, right: [type, code, system, release, license] as Right });
-            }
-          });
+            await blocks("rights", named, (rows) => {
+              for (const [type, code, system, release, license, mrf] of rows) {
+                if (billing_code !== undefined && code !== billing_code) continue;
+                rights.push({ mrf, right: [type, code, system, release, license] as Right });
+              }
+            });
+          };
+          const [sources, firstCodes] = await all([
+            json("sources.json"),
+            filtered ? [] : json("first-codes.json"),
+            filtered && findRights(),
+          ] as const);
           const withCode = new Set(rights.map((r) => r.mrf));
           const atHospital = new Set(
             sources.mappings.filter((m) => m.ccn === ccn).map((m) => m.mrf_id),
@@ -414,9 +417,7 @@ WHERE octet_length(r.manifest) <= ${MAX_MANIFEST_BYTES}
           const scope = new Set<unknown>(inScope.map((s) => s.mrf_id));
           const listed = filtered
             ? rights.filter((r) => scope.has(r.mrf)).map((r) => r.right)
-            : (await json("first-codes.json")).flatMap(([id, first]) =>
-                scope.has(id) ? first : [],
-              );
+            : firstCodes.flatMap(([id, first]) => (scope.has(id) ? first : []));
           const distinct = [...new Map(listed.map((r) => [JSON.stringify(r), r])).values()].sort(
             compareRights,
           );

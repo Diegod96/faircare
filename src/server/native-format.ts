@@ -95,20 +95,22 @@ export const NATIVE_COLUMNS = {
 export type BlockFile = keyof typeof NATIVE_COLUMNS;
 export const BLOCK_FILES = Object.keys(NATIVE_COLUMNS) as BlockFile[];
 
-type ColumnType = "text" | "text?" | "integer" | "count" | "object";
+type ColumnType = "text" | "text?" | "integer" | "whole" | "count" | "object";
 const COLUMN_TYPES: Record<BlockFile, ColumnType[]> = {
   prices: ["text", "text", ...Array(8).fill("text?"), "text", "integer", "count"],
   eligibility: [...Array(11).fill("text?"), "count"],
   rights: ["text", "text", "text", "text?", "text", "text"],
   lists: ["text", "text", "object"],
 };
+/** Of search.json: a `SearchRow`. */
+const SEARCH_TYPES: ColumnType[] = ["text", "text", "text?", "whole", "whole"];
 function hasType(value: unknown, type: ColumnType | undefined) {
   if (typeof value === "string") return type === "text" || type === "text?";
   if (value === null) return type === "text?";
   if (type === "object") return typeof value === "object";
-  return (
-    Number.isSafeInteger(value) && (type === "integer" || (type === "count" && Number(value) > 0))
-  );
+  if (!Number.isSafeInteger(value)) return false;
+  if (type === "whole") return Number(value) >= 0;
+  return type === "integer" || (type === "count" && Number(value) > 0);
 }
 
 /** A plain loop without a schema, because a request can read a million rows. */
@@ -183,7 +185,10 @@ const source = ProvenanceResultSchema.shape.mrf_sources.element;
 export const NATIVE_JSON = {
   "search.json": z.strictObject({
     blocks: z.array(BlockSchema),
-    rows: z.array(z.tuple([text, text, text.nullable(), count, count])),
+    // One check without a schema, because a new process reads 209,276 rows in its first search.
+    rows: z.custom<SearchRow[]>(
+      (rows) => Array.isArray(rows) && rows.every((row) => isRow(row, SEARCH_TYPES)),
+    ),
   }),
   "pickers.json": z.strictObject({
     payers: CatalogResultSchema.shape.payers,

@@ -102,13 +102,42 @@ function checkCoverage(kind: BlockFile, named: Iterable<readonly unknown[]>, byt
   if (end !== bytes) fail(`${kind} has bytes outside its blocks`);
 }
 
+/**
+ * Opens each block file once, for all of `use`: there are two or more reads for every code. `open`
+ * gives those files as they were opened here, and opens any other.
+ */
+async function withBlockFiles(
+  location: Location,
+  manifest: NativeManifest,
+  use: (open: typeof readFrom) => Promise<void>,
+) {
+  const opened = new Map<string, Parameters<Parameters<typeof readFrom>[3]>>();
+  const open: typeof readFrom = (at, name, acceptsSize, work) => {
+    const file = opened.get(name);
+    return file ? work(...file) : readFrom(at, name, acceptsSize, work);
+  };
+  const openFrom = async (i: number): Promise<void> => {
+    const kind = BLOCK_FILES[i];
+    if (!kind) return use(open);
+    const name = `${kind}.ndjson` as const;
+    const isWhole = (size: number) => size === manifest.files[name].bytes;
+    await readFrom(location, name, isWhole, (...file) => {
+      opened.set(name, file);
+      return openFrom(i + 1);
+    });
+  };
+  await openFrom(0);
+}
+
+type OpenRelease = { location: Location; manifest: NativeManifest; open: typeof readFrom };
+
 /** Its blocks cannot show that a block file has its own digest. It has no size limit, so it is streamed. */
-async function checkWhole(location: Location, kind: BlockFile, manifest: NativeManifest) {
+async function checkWhole({ location, manifest, open }: OpenRelease, kind: BlockFile) {
   const name = `${kind}.ndjson` as const;
   const { bytes, sha256 } = manifest.files[name];
   const hash = createHash("sha256");
   const isWhole = (size: number) => size === bytes;
-  await readFrom(location, name, isWhole, async (read) => {
+  await open(location, name, isWhole, async (read) => {
     for (let at = 0; at < bytes; at += MAX_BLOCK_BYTES) {
       hash.update(await read(at, Math.min(MAX_BLOCK_BYTES, bytes - at)));
     }
@@ -153,7 +182,13 @@ export async function verifyNative(root: string, digest: string): Promise<Native
     fail("the manifest does not name exactly the snapshot files that are packed");
   }
 
-  const files = { location, manifest };
+  await withBlockFiles(location, manifest, (open) => verifyFiles({ location, manifest, open }));
+  return manifest;
+}
+
+/** Everything in the release but its manifest and its list of files. */
+async function verifyFiles(files: OpenRelease) {
+  const { location, manifest } = files;
   const { entries } = await readTree(location, manifest);
   const codeTypes = await readJson(files, "code-types.json");
   const search = await readJson(files, "search.json");
@@ -168,7 +203,7 @@ export async function verifyNative(root: string, digest: string): Promise<Native
   };
   for (const kind of BLOCK_FILES) {
     checkCoverage(kind, named[kind], manifest.files[`${kind}.ndjson` as const].bytes);
-    await checkWhole(location, kind, manifest);
+    await checkWhole(files, kind);
   }
 
   // Rights name every code, and each code names exactly the blocks that hold its rights. They come
@@ -291,7 +326,6 @@ export async function verifyNative(root: string, digest: string): Promise<Native
     const [before, after] = [search.rows[i - 1], search.rows[i]] as [SearchRow, SearchRow];
     if (compareRanked(before, after) >= 0) fail("the searchable codes are out of order");
   }
-  return manifest;
 }
 
 /**

@@ -8,9 +8,10 @@ import { basename, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { createAdaptorServer } from "@hono/node-server";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { z } from "zod";
 import { activateNative, admitNative, loadNative } from "../src/cli/native-release.js";
 import { loadManifest } from "../src/server/manifest.js";
-import { compareRanked } from "../src/server/native-format.js";
+import { compareRanked, NATIVE_JSON } from "../src/server/native-format.js";
 import { nativeReader } from "../src/server/native-reader.js";
 import {
   buildSearchIndex,
@@ -55,6 +56,29 @@ beforeAll(async () => {
   DIGEST = await packSmall(loadManifest(SNAPSHOT_DIR), root);
 }, TIMEOUT);
 afterAll(() => rmSync(root, { recursive: true, force: true }));
+
+it("accepts exactly the procedures that a schema of their columns accepts", () => {
+  const whole = z.number().int().nonnegative();
+  const schema = z.array(z.tuple([z.string(), z.string(), z.string().nullable(), whole, whole]));
+  const good: unknown[] = ["CPT", "00100", "Synthetic", 3, 0];
+  const values = [null, "", "x", 0, -0, 1, -1, 0.5, 2 ** 53 - 1, 2 ** 53, true, [], ["x"], {}];
+  const rows: unknown[] = [
+    ...good.flatMap((_, column) => values.map((value) => good.with(column, value))),
+    ...[good.slice(0, 4), [...good, 0], [], null, "CPT", 1, {}, { ...good, length: 5 }],
+  ];
+  const isAccepted = (value: unknown) =>
+    NATIVE_JSON["search.json"].safeParse({ blocks: [], rows: value }).success;
+  const accepted = rows.filter((row) => {
+    expect(isAccepted([good, row]), JSON.stringify(row)).toBe(
+      schema.safeParse([good, row]).success,
+    );
+    return isAccepted([row]);
+  });
+  // Two texts, a text or null, and two whole numbers from 0 to the largest safe one.
+  expect(accepted).toHaveLength(2 + 2 + 3 + 4 + 4);
+  expect(isAccepted([])).toBe(true);
+  for (const other of [undefined, null, {}, "", 1]) expect(isAccepted(other)).toBe(false);
+});
 
 describe("a long search over HTTP", () => {
   let server: Server;
