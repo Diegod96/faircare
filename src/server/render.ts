@@ -192,6 +192,10 @@ export function renderComparison(
   const qualityByCcn = new Map(
     quality.map((r) => QualityMeasureSchema.parse(r)).map((q) => [q.facility_id, q]),
   );
+  // They are all for one measure and period, so a second row would silently replace the first.
+  if (qualityByCcn.size !== quality.length) {
+    throw new ReleaseUnavailableError("A hospital has more than one rating for a measure");
+  }
   const resolveAid = createFinancialAidResolver(
     aidInputs,
     verifiedFinancialAid,

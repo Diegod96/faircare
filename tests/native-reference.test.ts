@@ -608,6 +608,28 @@ describe("prices that a brief could describe wrongly", () => {
     TIMEOUT,
   );
 
+  it(
+    "answers nothing from two ratings of one hospital",
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "faircare-native-ratings-"));
+      const db = await createDb();
+      try {
+        const { quality_measures } = PARITY_TABLES;
+        const repeated = more(quality_measures, quality_measures.rows);
+        await buildWorkedFixture(dir, {
+          tableOverrides: { ...PARITY_TABLES, quality_measures: repeated } as Tables,
+        });
+        const reader = duckDbReader(db, loadManifest(dir));
+        const request = { name: "compare", path: comparePath(CPT_00200) };
+        expect((await answerCase({ reader }, request)).status).toBe(503);
+      } finally {
+        db.closeSync();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
   const ndc = (n: number) => ({ type: "NDC", code: `0000${n}-0800-01` });
   const J = { type: "HCPCS", code: "J0002" };
   const ml = { unit: "10", type: "ML" };

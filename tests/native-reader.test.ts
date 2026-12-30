@@ -151,7 +151,7 @@ describe("pack", () => {
     expect(large.map((block: unknown[]) => block[3])).toEqual([1]);
   });
 
-  const { mrf_sources, mrf_to_ccn, item_codes } = PARITY_TABLES;
+  const { mrf_sources, mrf_to_ccn, item_codes, quality_measures } = PARITY_TABLES;
   const [source = [], ...sources] = mrf_sources.rows;
   const withQuality = (name: string, value: string) => {
     const { columns, rows } = PARITY_TABLES.quality_measures;
@@ -187,6 +187,15 @@ describe("pack", () => {
     [
       "items without a source record",
       { mrf_sources: { ...mrf_sources, rows: [source, ...sources].filter(([id]) => id !== "M1") } },
+    ],
+    [
+      "more than one rating for a hospital, measure and period",
+      {
+        quality_measures: {
+          ...quality_measures,
+          rows: [...quality_measures.rows, ...quality_measures.rows.slice(0, 1)],
+        },
+      },
     ],
     ...["score_numeric", "lower_estimate", "higher_estimate"].flatMap((name) =>
       ["NaN", "-Infinity"].map((value): [string, object] => [
