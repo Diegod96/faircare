@@ -371,3 +371,60 @@ test("explains offline catalog refresh and exact procedure checks after a snapsh
   await expect(billing.locator("option:checked")).toHaveText("1 ML");
   await expect(page.getByRole("list", { name: "Comparison summary" })).toBeVisible();
 });
+
+test("keeps this tab's comparison when its procedure can't be looked up after a reload", async ({
+  page,
+  baseURL,
+  fetchFixtureJson,
+}) => {
+  const origin = new URL(baseURL ?? "").origin;
+  const procedure = page.getByRole("combobox", { name: "Procedure", exact: true });
+  const search = page.getByRole("searchbox");
+  const summary = page.getByRole("list", { name: "Comparison summary" });
+  const stored = () => page.evaluate(() => sessionStorage.getItem("faircare-tab-choices"));
+  await procedure.selectOption("MS-DRG|001");
+  await search.fill("stay");
+  await expect(summary).toContainText("$75,000.00 at Synthetic Summit Regional Hospital");
+  const kept = await stored();
+  expect(kept).toContain("billing_code=001");
+
+  // The first catalog page now omits the procedure, and looking it up fails.
+  const catalog = await fetchFixtureJson<CatalogResult>("/api/catalog");
+  const procedures = catalog.procedures.filter((p) => p.code_type !== "MS-DRG");
+  await page.route(
+    (url) => url.origin === origin && url.pathname === "/api/catalog" && !url.search,
+    (route) => route.fulfill({ json: { ...catalog, procedures } }),
+  );
+  const lookup = (url: URL) =>
+    url.origin === origin &&
+    url.pathname === "/api/catalog" &&
+    url.searchParams.get("code_type") === "MS-DRG";
+  await page.route(lookup, (route) => route.fulfill({ status: 500, json: { error: "failed" } }));
+  await page.reload();
+  const error = page.getByRole("alert").filter({ hasText: "Your choices are still here" });
+  await expect(error).toBeVisible({ timeout: 12_000 });
+  await expect(summary).toHaveCount(0);
+  await expect(page.getByText("No supported price type")).toHaveCount(0);
+  expect(await stored()).toBe(kept);
+
+  // Offline, the retry waits and says so.
+  await page.unroute(lookup);
+  await page.evaluate(() => window.dispatchEvent(new Event("offline")));
+  await error.getByRole("button", { name: "Retry" }).click();
+  await expect(error).toHaveCount(0);
+  await expect(
+    page.getByRole("status").filter({ hasText: /restoring.*paused.*online/i }),
+  ).toBeVisible();
+  expect(await stored()).toBe(kept);
+  await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  await expect(procedure).toHaveValue("MS-DRG|001");
+  await expect(search).toHaveValue("stay");
+  await expect(summary).toContainText("$75,000.00 at Synthetic Summit Regional Hospital");
+
+  // A lookup that works and no longer finds the procedure does drop it.
+  await page.route(lookup, (route) => route.fulfill({ json: { ...catalog, procedures: [] } }));
+  await page.reload();
+  await expect(procedure).toHaveValue("CPT|00100");
+  await expect(search).toHaveValue("stay");
+  await expect.poll(stored).not.toContain("billing_code");
+});

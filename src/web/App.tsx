@@ -600,7 +600,7 @@ export function App() {
   });
   // A shared or saved comparison, pinned to its snapshot until the user changes a choice.
   const [link, setLink] = useState(readLink);
-  // The choices this tab had before a reload. An opened link wins over them.
+  // The choices this tab had before a reload or an opened link. A link wins over them.
   const [kept, setKept] = useState(() => (readLink() ? null : tab.comparison));
   const saved = useSavedComparisons();
   const focusNext = useRef<"results-heading" | "search-heading" | null>(null);
@@ -703,7 +703,7 @@ export function App() {
   }
   if (catalog && kept) {
     if (!restoring) setKept(null);
-    else if (!lookupProc || revalidation.isSuccess || revalidation.isError) {
+    else if (!lookupProc || revalidation.isSuccess) {
       const { params: wanted } = restoring;
       const procedure =
         listedProc ?? revalidation.data?.data.procedures.find((p) => sameProcedure(p, wanted));
@@ -797,15 +797,15 @@ export function App() {
     setLink(null);
     clearLink();
   };
-  const clearFilters = () => {
+  const setFilters = (text = "", commonOnly = false) => {
     setSearchVersion((version) => version + 1);
-    setSearchInput("");
-    setSearch("");
-    setCms70Only(false);
+    setSearchInput(text);
+    setSearch(text.trim());
+    setCms70Only(commonOnly);
   };
   const resetSearch = () => {
     setKept(null);
-    clearFilters();
+    setFilters();
     leaveLink();
     setSelection(null);
     setCoverageOverride(null);
@@ -819,8 +819,10 @@ export function App() {
     if (!next && !link) return;
     // The server may have moved on since this tab loaded its catalog.
     if (next && next !== "invalid" && next.snapshot_id !== snapshotId) refresh();
-    setKept(null);
-    clearFilters();
+    // Nothing is stored while a link is open, so Back finds what the tab had before it.
+    const before = next ? null : readTab();
+    setKept(before?.comparison ?? null);
+    setFilters(before?.search, before?.cms70Only);
     setLink(next);
     setSelection(null);
     setCoverageOverride(null);
@@ -873,7 +875,7 @@ export function App() {
     return (
       <main className="mx-auto max-w-6xl p-6">
         <ErrorCard
-          message="We couldn't verify financial assistance policies. Retry to reload the comparison."
+          message="We couldn't confirm the data behind this comparison, so it is hidden. Retry to reload it."
           action="Retry"
           onAction={retryPolicy}
         />
@@ -961,27 +963,36 @@ export function App() {
           onOpen={(savedLink) => openLink(decodeComparison(savedLink))}
           onRemove={saved.remove}
         />
-        {lookupProc && !restoring && (revalidation.isFetching || revalidation.isPaused) && (
+        {lookupProc && (revalidation.isPaused || (revalidation.isFetching && !restoring)) && (
           <p role="status" className="text-sm">
-            {openingLink
-              ? revalidation.isPaused
-                ? "Opening this comparison is paused until you’re back online."
-                : "Opening this comparison…"
-              : revalidation.isPaused
-                ? "Procedure check paused. We’ll check the updated data when you’re back online."
-                : "Checking your procedure in the updated data…"}
+            {restoring
+              ? "Restoring your comparison is paused until you’re back online."
+              : openingLink
+                ? revalidation.isPaused
+                  ? "Opening this comparison is paused until you’re back online."
+                  : "Opening this comparison…"
+                : revalidation.isPaused
+                  ? "Procedure check paused. We’ll check the updated data when you’re back online."
+                  : "Checking your procedure in the updated data…"}
           </p>
         )}
         {revalidationError && !linkNotice && (
           <ErrorCard
-            message={revalidationError}
+            message={
+              restoring
+                ? loadError(
+                    revalidation.error,
+                    "Your earlier comparison didn't load. Your choices are still here.",
+                  )
+                : revalidationError
+            }
             action={revalidationError === SNAPSHOT_UPDATED_MESSAGE ? "Refresh" : "Retry"}
             onAction={() =>
               revalidationError === SNAPSHOT_UPDATED_MESSAGE ? refresh() : revalidation.refetch()
             }
           />
         )}
-        {catalog && !params && !previousSelection && !linkBlocked && (
+        {catalog && !params && !previousSelection && !linkBlocked && !restoring && (
           <p className="card text-sm">
             {catalog.procedures.length
               ? "No supported price type is available for these procedures."
