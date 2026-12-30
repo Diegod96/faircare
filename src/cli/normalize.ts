@@ -17,7 +17,7 @@ import {
   type RateRow,
   type Setting,
 } from "../shared/ingest-schemas.js";
-import { isFdaNdc, namesDrug } from "../shared/policy.js";
+import { isDrugHcpcs, isFdaNdc } from "../shared/policy.js";
 
 // ---------------------------------------------------------------------------
 // Schema version
@@ -771,7 +771,7 @@ export class MrfRowEmitter {
     if (
       (drugUnit === "1" || drugUnit === "1.0") &&
       drugType?.toUpperCase() === "EA" &&
-      !codes.codes.some(namesDrug)
+      !codes.codes.some((code) => isFdaNdc(code) || isDrugHcpcs(code))
     ) {
       drugUnit = null;
       drugType = null;

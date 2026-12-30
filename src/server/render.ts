@@ -4,7 +4,7 @@
  */
 import { compareText } from "../shared/compare-text.js";
 import { computeParetoFrontier } from "../shared/pareto.js";
-import { isDrugCode, namesDrug } from "../shared/policy.js";
+import { isCatchAll, isDrugCode, namesDrug } from "../shared/policy.js";
 import {
   type CatalogResult,
   CatalogResultSchema,
@@ -178,7 +178,16 @@ export function renderComparison(
   if (oneUnit && !namesDrug(query)) {
     drug = matchedDrug(badges, namesDrug);
     // With a unit these are drugs. If no code names one, hospitals' own item numbers must agree.
-    if (drug?.length === 0 && !units.has(null)) drug = matchedDrug(badges, isDrugCode);
+    if (drug?.length === 0 && !units.has(null)) {
+      drug = matchedDrug(badges, ({ code_type }) => code_type === "NDC");
+    }
+    // A catch-all code covers many drugs, so something else has to say which one it is.
+    if (
+      drug?.length === 0 &&
+      (isCatchAll(query) || matchedDrug(badges, isCatchAll)?.length !== 0)
+    ) {
+      drug = null;
+    }
   }
   const comparable =
     oneUnit &&

@@ -720,6 +720,8 @@ describe("prices that a brief could describe wrongly", () => {
   const ndc = (n: number) => ({ type: "NDC", code: `0000${n}-0800-01` });
   const J = { type: "HCPCS", code: "J0002" };
   const ml = { unit: "10", type: "ML" };
+  /** "Unclassified drugs", which covers many. */
+  const other = { type: "HCPCS", code: "J3490" };
   const lowerJ = (n: number) => ({ type: "HCPCS", code: `j000${n}` });
   /** A hospital's own number in the NDC column, which is too short to be an NDC. */
   const item = (n: number) => ({ type: "NDC", code: `6110000${n}` });
@@ -747,6 +749,28 @@ describe("prices that a brief could describe wrongly", () => {
       true,
     ],
     ["two item numbers without units", [[item(1)], [item(2)]], {}, true],
+    ["a catch-all code in one unit", [[other], [other]], ml, false],
+    ["a catch-all code and no code, in one unit", [[other], []], ml, false],
+    ["a catch-all code without units", [[other], [other]], {}, false],
+    ["a catch-all code in lower case", [[{ ...other, code: "j3490" }], []], ml, false],
+    [
+      "two drugs under a catch-all code",
+      [
+        [other, ndc(1)],
+        [other, ndc(2)],
+      ],
+      ml,
+      false,
+    ],
+    [
+      "one drug under a catch-all code",
+      [
+        [other, ndc(1)],
+        [other, ndc(1)],
+      ],
+      ml,
+      true,
+    ],
     ["no drug", [[{ type: "CPT", code: "00701" }], [{ type: "CPT", code: "00702" }]], {}, true],
   ] as const)(
     "ranks revenue code 250 only for one drug and unit: %s",
@@ -764,25 +788,58 @@ describe("prices that a brief could describe wrongly", () => {
     TIMEOUT,
   );
 
-  /** Compares one file per set of codes, all with `requested`, in any code set. */
+  it(
+    "looks only at the code sets it compares",
+    async () => {
+      const code = { type: "RC", code: "250" };
+      // A third file with another drug has another unit, so it is left out.
+      await widened(code, [[ndc(1)], [ndc(1)]], ml, true, { leftOut: [ndc(2)] });
+      await widened(code, [[item(1)], [item(1)]], ml, true, { leftOut: [ndc(2)] });
+    },
+    TIMEOUT,
+  );
+
+  it.each([
+    ["J3490", "HCPCS", false],
+    ["J9999", "HCPCS", false],
+    ["C9399", "HCPCS", false],
+    ["A9270", "HCPCS", false],
+    ["90749", "CPT", false],
+    ["J0003", "HCPCS", true],
+    ["90715", "CPT", true],
+  ])(
+    "ranks a code that covers many drugs only if something else names the drug: %s",
+    async (code, type, ranked) => {
+      const requested = { type, code };
+      await widened(requested, [[], []], ml, ranked, { strict: true });
+      await widened(requested, [[], []], ml, ranked);
+      await widened(requested, [[ndc(1)], [ndc(2)]], ml, ranked && type === "HCPCS");
+      await widened(requested, [[ndc(1)], [ndc(1)]], ml, true);
+    },
+    TIMEOUT,
+  );
+
+  /** Compares one file per set of codes, all with `requested`, in any code set unless `strict`. */
   async function widened(
     requested: Codes[number],
     sets: readonly (readonly Codes[number][])[],
     units: Partial<typeof ml>,
     ranked: boolean,
+    { leftOut, strict }: { leftOut?: Codes; strict?: true } = {},
   ) {
-    const added = sets.map((codes, n) => ({
+    const added = [...sets, ...(leftOut ? [leftOut] : [])].map((codes, n) => ({
       mrf: ["M1", "M3", "M4"][n] ?? "",
       codes: [requested, ...codes],
       amounts: [`${n + 1}0.00`],
       ...units,
+      ...(n === sets.length ? { unit: "20" } : {}),
     }));
     const { unit: drug_unit = null, type: drug_type = null } = units;
     const { type: code_type, code: billing_code } = requested;
     const query = { ...CPT_00200, code_type, billing_code, drug_unit, drug_type };
     const { comparison, claims, text } = await answers(
       withItems(added),
-      relaxed(query, "code_set_signature"),
+      strict ? query : relaxed(query, "code_set_signature"),
     );
     const { hospitals, unrated_hospitals, cohort_p25, cohort_p50, cohort_p75 } = comparison;
     expect(comparison.price_cohort_n).toBe(sets.length);

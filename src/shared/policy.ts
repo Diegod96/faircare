@@ -9,9 +9,44 @@ export function isFdaNdc(code: { code_type: string; billing_code: string }) {
   return code.code_type === "NDC" && /^\d{10,11}$/.test(code.billing_code.replace(/-/g, ""));
 }
 
+/** Codes for whatever has no code of its own, by their official text. One covers many drugs. */
+const CATCH_ALL = new Set([
+  "CPT:90399", // Unlisted immune globulin
+  "CPT:90749", // Unlisted vaccine
+  "HCPCS:A4641", // Diagnostic radiopharmaceutical, not otherwise classified
+  "HCPCS:A9150", // Non-prescription drugs
+  "HCPCS:A9152", // Single vitamin, not otherwise specified
+  "HCPCS:A9153", // Multiple vitamins, not otherwise specified
+  "HCPCS:A9270", // Non-covered item or service
+  "HCPCS:A9597", // PET radiopharmaceutical for tumors, not otherwise classified
+  "HCPCS:A9598", // PET radiopharmaceutical, not for tumors, not otherwise classified
+  "HCPCS:A9698", // Contrast material, not otherwise classified
+  "HCPCS:A9699", // Therapeutic radiopharmaceutical, not otherwise classified
+  "HCPCS:C9399", // Unclassified drugs or biologicals
+  "HCPCS:J3490", // Unclassified drugs
+  "HCPCS:J3590", // Unclassified biologics
+  "HCPCS:J3591", // Unclassified drug for dialysis
+  "HCPCS:J7199", // Clotting factor, not otherwise classified
+  "HCPCS:J7599", // Immunosuppressive drug, not otherwise classified
+  "HCPCS:J7699", // Inhalation drugs, not otherwise classified
+  "HCPCS:J7799", // Other drugs given through equipment, not otherwise classified
+  "HCPCS:J7999", // Compounded drug, not otherwise classified
+  "HCPCS:J8498", // Rectal antiemetic, not otherwise specified
+  "HCPCS:J8499", // Oral drug, not otherwise specified
+  "HCPCS:J8597", // Oral antiemetic, not otherwise specified
+  "HCPCS:J8999", // Oral cancer drug, not otherwise specified
+  "HCPCS:J9999", // Cancer drugs, not otherwise classified
+  "HCPCS:Q0181", // Unspecified oral antiemetic
+  "HCPCS:Q4082", // Drug or biological, not otherwise classified
+  "HCPCS:Q9977", // Compounded drug, not otherwise classified
+]);
+export function isCatchAll(code: { code_type: string; billing_code: string }) {
+  return CATCH_ALL.has(`${code.code_type}:${code.billing_code}`.toUpperCase());
+}
+
 /** Whether the code itself says which drug it is. */
 export function namesDrug(code: { code_type: string; billing_code: string }) {
-  return isFdaNdc(code) || isDrugHcpcs(code);
+  return (isFdaNdc(code) || isDrugHcpcs(code)) && !isCatchAll(code);
 }
 
 /** Whether amounts for the code mean nothing without a unit: any NDC, even one that names no drug. */
