@@ -205,6 +205,9 @@ export function CohortStateNotice(props: {
   onTryRelaxed?: () => void;
 }) {
   const c = props.comparison;
+  const excluded = c.excluded_counts.filter((e) => e.count > 0);
+  // Package prices are never comparable, so a wider match can't bring them in.
+  const packageOnly = excluded.length > 0 && excluded.every((e) => e.reason === "package_item");
   const box =
     "rounded-lg border border-slate-300 bg-white p-4 text-sm dark:border-slate-700 dark:bg-slate-900";
   if (c.price_cohort_n === 0) {
@@ -212,8 +215,13 @@ export function CohortStateNotice(props: {
       <section role="status" data-state="zero-results" className={`${box} space-y-3`}>
         <h2 className="section-heading">No comparable prices found</h2>
         <p>
-          No hospital price file published a rate for this exact combination of procedure,
-          insurance, price type, setting, and billing class. Try another option, or widen the match.
+          {packageOnly
+            ? "Hospitals publish this procedure only as part of a package, so it has no price of its own to compare. Try another procedure."
+            : `${
+                excluded.length > 0
+                  ? "No published rates met the comparison rules"
+                  : "No hospital price file published a rate"
+              } for this exact combination of procedure, insurance, price type, setting, and billing class. Try another option, or widen the match.`}
         </p>
         <div className="flex flex-wrap gap-2">
           {props.onReset && (
@@ -221,7 +229,7 @@ export function CohortStateNotice(props: {
               Reset search
             </button>
           )}
-          {c.policy_tier === "strict" && props.onTryRelaxed && (
+          {c.policy_tier === "strict" && !packageOnly && props.onTryRelaxed && (
             <button type="button" className="btn-secondary" onClick={props.onTryRelaxed}>
               Include prices that don't match exactly
             </button>

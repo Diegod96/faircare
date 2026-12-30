@@ -50,6 +50,7 @@ import {
   formatReportingPeriod,
   isReadyToCompare,
   priceRankText,
+  publishedAmount,
   rankTied,
   type SearchParams,
   syncParamsForAmountBasis,
@@ -679,6 +680,30 @@ describe("frozen consumer states", () => {
     expect(text(out)).not.toContain("0 price files");
   });
 
+  it("State 1: tells excluded rates from rates nobody published", () => {
+    const empty = (excluded_counts: ComparisonResult["excluded_counts"]) =>
+      text(view(comparison({ price_cohort_n: 0, excluded_counts })));
+    const none = "No hospital price file published a rate";
+    const widen = "Include prices that don't match exactly";
+
+    expect(empty([])).toContain(none);
+
+    const excluded = empty([
+      { reason: "package_item", count: 1 },
+      { reason: "setting_mismatch", count: 2 },
+    ]);
+    expect(excluded).toContain("No published rates met the comparison rules");
+    expect(excluded).toContain(widen);
+    expect(excluded).not.toContain(none);
+
+    // Nothing the wider match lets differ can bring a package price in.
+    const packaged = empty([{ reason: "package_item", count: 1 }]);
+    expect(packaged).toContain("only as part of a package");
+    expect(packaged).toContain("Reset search");
+    expect(packaged).not.toContain(none);
+    expect(packaged).not.toMatch(/widen the match|don't match exactly/);
+  });
+
   it("State 2: a single price source has percentile N/A and no comparative price claims", () => {
     const c = comparison({
       price_cohort_n: 1,
@@ -797,6 +822,40 @@ describe("Hospital evidence", () => {
     const control = ratedComparison(false, { relaxed_dimensions: ["drug_type"] });
     expect(renderMap(control)).toContain("Median published rate: $1,000.00");
     expect(list(control)).toContain("Lowest of 3 price files");
+  });
+
+  it("never says a measure of one kind of care is about the chosen procedure", () => {
+    const base = ratedComparison(false);
+    const c = {
+      ...base,
+      hospitals: base.hospitals.map((h) => ({
+        ...h,
+        quality: h.quality && { ...h.quality, scope: "procedure_specific" as const },
+      })),
+    };
+    const key = "M990101:990101";
+    const map = createElement(HospitalMap, {
+      comparison: c,
+      selectedKey: key,
+      initialStatus: "offline",
+      onSelect: noop,
+    });
+    const chart = createElement(ParetoChart, { comparison: c, selectedKey: key, onSelect: noop });
+    for (const out of [list(c), text(html(map)), text(html(chart))]) {
+      expect(out).toContain("one kind of care, which may not be the procedure you chose");
+      expect(out).not.toContain("this procedure only");
+    }
+  });
+
+  it("explains unranked prices without claiming that only the units differ", () => {
+    // The server also leaves prices unranked when one code covers different drugs.
+    const c = ratedComparison(false, { cohort_p50: null });
+    const reason = "The drugs or their units differ or are missing.";
+    expect(publishedAmount(hospital("990101", 1000), true)).toBe(
+      `Published amounts: $900.00–$1,100.00. ${reason} No unit conversion.`,
+    );
+    const chart = createElement(ParetoChart, { comparison: c, selectedKey: null, onSelect: noop });
+    expect(text(html(chart))).toContain(reason);
   });
 
   it("shows quality units once, plus scope and period in printable rows", () => {

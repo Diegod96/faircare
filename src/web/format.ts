@@ -132,13 +132,21 @@ export function formatQualityScore(q: QualityMeasure | null): string {
   return formatQualityValue(value, q.score_unit);
 }
 
+/** A measure of one kind of care is offered for every procedure, so it never claims to match. */
 export function qualityContext(q: QualityMeasure) {
-  return `${q.measure_label}, from CMS, ${q.scope === "hospital_wide" ? "whole hospital" : "this procedure only"}, ${formatReportingPeriod(q.reporting_period)}`;
+  const scope =
+    q.scope === "hospital_wide"
+      ? "whole hospital"
+      : "one kind of care, which may not be the procedure you chose";
+  return `${q.measure_label}, from CMS, ${scope}, ${formatReportingPeriod(q.reporting_period)}`;
 }
 
 export function unrankedPrices(c: ComparisonResult) {
   return c.price_cohort_n > 0 && c.cohort_p50 === null;
 }
+
+/** Why the server left prices unranked: one code can also cover different drugs. */
+export const UNRANKED_REASON = "The drugs or their units differ or are missing.";
 
 export function publishedAmount(h: HospitalResult, unranked: boolean) {
   if (!unranked) {
@@ -149,7 +157,7 @@ export function publishedAmount(h: HospitalResult, unranked: boolean) {
     h.mrf_min_usd === h.mrf_max_usd
       ? formatUsd(h.mrf_min_usd)
       : `${formatUsd(h.mrf_min_usd)}–${formatUsd(h.mrf_max_usd)}`;
-  return `Published amounts: ${range}. Drug units differ or are missing. No unit conversion.`;
+  return `Published amounts: ${range}. ${UNRANKED_REASON} No unit conversion.`;
 }
 
 export const formatDirection = (q: Pick<QualityMeasure, "direction">) =>
@@ -179,6 +187,20 @@ export function formatDrugBilling(
   return `${unit} ${type}`;
 }
 
+/** A choice as it was asked for, or that it may vary once the match no longer holds it fixed. */
+export function relaxableChoice(
+  p: Pick<CompareParams, "setting" | "billing_class" | "methodology" | "relaxed_dimensions">,
+  field: "setting" | "billing_class" | "methodology",
+): string {
+  const asked = {
+    setting: formatSetting(p.setting),
+    billing_class: formatBillingClass(p.billing_class),
+    methodology: formatMethodology(p.methodology),
+  }[field];
+  if (!p.relaxed_dimensions.includes(field)) return asked;
+  return p[field] === null ? "May vary" : `May vary (you asked for ${asked})`;
+}
+
 /** The choices behind a comparison, each with its name. */
 export function contextFacts(p: CompareParams): [label: string, value: string][] {
   const drug =
@@ -190,13 +212,11 @@ export function contextFacts(p: CompareParams): [label: string, value: string][]
     ["Code", `${p.code_type} ${p.billing_code}`],
     ["Insurance", formatPayer(p.payer_canonical, p.line_of_business)],
     ["Price type", formatAmountBasis(p.amount_basis)],
-    ["Setting", formatSetting(p.setting)],
-    [
-      "Fee",
-      p.relaxed_dimensions.includes("billing_class")
-        ? "Billing classes may vary"
-        : formatBillingClass(p.billing_class),
-    ],
+    ["Setting", relaxableChoice(p, "setting")],
+    ["Fee", relaxableChoice(p, "billing_class")],
+    ...(p.relaxed_dimensions.includes("methodology")
+      ? [["How the rate was set", relaxableChoice(p, "methodology")] as [string, string]]
+      : []),
     ...(p.modifiers !== null && !p.relaxed_dimensions.includes("modifiers")
       ? [["Billing modifiers", p.modifiers] as [string, string]]
       : []),

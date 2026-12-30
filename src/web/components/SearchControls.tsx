@@ -32,6 +32,7 @@ import {
   hasSupportedBasis,
   isReadyToCompare,
   type Procedure,
+  relaxableChoice,
   type SearchParams,
   syncParamsForAmountBasis,
   syncParamsForDrugBilling,
@@ -770,8 +771,8 @@ export function SearchControls(props: {
           Billing and quality filters
           <span className="ml-2 font-normal text-slate-600 dark:text-slate-300">
             {[
-              formatBillingClass(p.billing_class),
-              p.methodology && formatMethodology(p.methodology),
+              relaxableChoice(p, "billing_class"),
+              p.methodology && relaxableChoice(p, "methodology"),
               measure && `${measure.measure_label} (${formatDirection(measure)})`,
             ]
               .filter(Boolean)

@@ -7,6 +7,7 @@ import {
   formatUsdAxis,
   qualityContext,
   qualityUnits,
+  UNRANKED_REASON,
   unrankedPrices,
 } from "../format.js";
 
@@ -249,8 +250,7 @@ export function ParetoChart(props: {
   if (unrankedPrices(c))
     return (
       <Notice>
-        Drug quantities or unit types differ or are missing. See published amounts above. No price
-        ranking or conversion is available.
+        {UNRANKED_REASON} See published amounts above. No price ranking or conversion is available.
       </Notice>
     );
   if (c.price_cohort_n === 0) {
