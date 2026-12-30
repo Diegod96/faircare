@@ -26,15 +26,38 @@ const usdWhole = new Intl.NumberFormat("en-US", {
   currency: "USD",
   maximumFractionDigits: 0,
 });
-const usdCompact = new Intl.NumberFormat("en-US", {
-  style: "currency",
-  currency: "USD",
-  notation: "compact",
-  maximumFractionDigits: 1,
-});
-/** Axis labels: written in full below $10,000, so a mark never looks rounder than its place. */
-export const formatUsdAxis = (n: number) =>
-  n >= 10_000 ? usdCompact.format(n) : (Number.isInteger(n) ? usdWhole : usdFormat).format(n);
+const usdCompact = (maximumFractionDigits: number) =>
+  new Intl.NumberFormat("en-US", {
+    style: "currency",
+    currency: "USD",
+    notation: "compact",
+    minimumFractionDigits: 0,
+    maximumFractionDigits,
+  });
+const usdShort = usdCompact(3);
+const usdShortUnrounded = usdCompact(10);
+/**
+ * One label per tick, all different, and never rounder than the tick's place. Amounts from $10,000
+ * are shortened ("$10.5K") unless that would round one or save no room.
+ */
+export function formatUsdAxis(ticks: readonly number[]): string[] {
+  const decimals =
+    [2, 3, 4, 5].find((d) => new Set(ticks.map((n) => n.toFixed(d))).size === ticks.length) ?? 6;
+  const usdExact = new Intl.NumberFormat("en-US", {
+    style: "currency",
+    currency: "USD",
+    minimumFractionDigits: 2,
+    maximumFractionDigits: decimals,
+  });
+  const inFull = (n: number) => (Number.isInteger(n) ? usdWhole : usdExact).format(n);
+  const full = ticks.map(inFull);
+  const short = ticks.map((n) => (n >= 10_000 ? usdShort.format(n) : inFull(n)));
+  const longest = (labels: string[]) => Math.max(...labels.map((label) => label.length));
+  const rounded = ticks.some(
+    (n) => n >= 10_000 && usdShort.format(n) !== usdShortUnrounded.format(n),
+  );
+  return !rounded && longest(short) < longest(full) ? short : full;
+}
 
 const humanize = (s: string) =>
   s

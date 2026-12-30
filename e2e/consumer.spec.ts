@@ -821,6 +821,89 @@ test("keeps the price axis readable when the chart narrows", async ({ page }) =>
   await checkAxis();
 });
 
+for (const { range, price, step } of [
+  { range: "$10 around $10,000", price: 10_000, step: 5 },
+  { range: "$10 around $1,000,000", price: 1_000_000, step: 5 },
+  { range: "a cent around $12", price: 12, step: 0.005 },
+  { range: "$40,000", price: 20_000, step: 20_000 },
+]) {
+  test(`gives close values their own axis labels: prices within ${range}`, async ({
+    page,
+    baseURL,
+    fetchFixtureJson,
+  }) => {
+    await page.route(
+      (url) => url.origin === baseURL && url.pathname === "/api/compare",
+      async (route) => {
+        const result = await fetchFixtureJson<ComparisonResult>(route.request().url());
+        result.hospitals = result.hospitals.slice(0, 3).map((h, i) => ({
+          ...h,
+          mrf_median_usd: price + i * step,
+          mrf_min_usd: price + i * step,
+          mrf_max_usd: price + i * step,
+          quality: h.quality && {
+            ...h.quality,
+            score_raw: null,
+            score_numeric: 1.001 + i * 0.0015,
+            lower_estimate: null,
+            higher_estimate: null,
+          },
+        }));
+        await route.fulfill({ json: result });
+      },
+    );
+    await page.setViewportSize({ width: 320, height: 800 });
+    await page.reload();
+    const chart = page.getByRole("region", { name: "Price vs. quality" });
+    const plot = chart.locator("svg");
+    const checkLabels = async () => {
+      await expect(plot).toBeVisible();
+      // The plot takes its container's width once it is on the page.
+      await expect
+        .poll(() =>
+          plot.evaluate((svg: SVGSVGElement) => {
+            const width = svg.parentElement?.getBoundingClientRect().width ?? 0;
+            return Math.abs(svg.viewBox.baseVal.width - Math.min(640, Math.floor(width)));
+          }),
+        )
+        .toBe(0);
+      const { prices, scores, clipped, touching } = await plot.evaluate((svg) => {
+        const labels = [...svg.querySelectorAll("text:not([data-label])")];
+        const x = labels.filter((label) => label.textContent?.startsWith("$"));
+        const frame = svg.getBoundingClientRect();
+        const boxes = x.map((label) => label.getBoundingClientRect());
+        const read = (all: Element[]) => all.map((label) => label.textContent);
+        return {
+          prices: read(x),
+          scores: read(labels.filter((label) => !x.includes(label))),
+          clipped: read(
+            labels.filter((label) => {
+              const box = label.getBoundingClientRect();
+              return box.left < frame.left || box.right > frame.right;
+            }),
+          ),
+          touching: read(
+            x.filter((_, i) => i > 0 && (boxes[i]?.left ?? 0) - (boxes[i - 1]?.right ?? 0) < 3),
+          ),
+        };
+      });
+      for (const axis of [prices, scores]) {
+        expect(axis.length).toBeGreaterThan(1);
+        expect(new Set(axis).size, axis.join()).toBe(axis.length);
+      }
+      expect({ clipped, touching }, prices.join()).toEqual({ clipped: [], touching: [] });
+    };
+    await checkLabels();
+    await chart.getByText("Chart options").click();
+    await chart.getByRole("button", { name: "Log", exact: true }).click();
+    await checkLabels();
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await checkLabels();
+    await chart.getByRole("button", { name: "Linear", exact: true }).click();
+    await checkLabels();
+  });
+}
+
 test("a reload keeps this tab's choices, and an opened link wins over them", async ({ page }) => {
   await page.goto("/");
   const insurance = page.getByRole("combobox", { name: "Insurance" });

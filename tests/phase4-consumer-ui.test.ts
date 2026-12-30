@@ -48,6 +48,7 @@ import {
   formatPayer,
   formatQualityScore,
   formatReportingPeriod,
+  formatUsdAxis,
   isReadyToCompare,
   priceRankText,
   publishedAmount,
@@ -1007,6 +1008,44 @@ describe("ParetoChart", () => {
         expect(Number.isFinite(t) && t > 0).toBe(true);
         expect(Math.log10(t)).toBeGreaterThanOrEqual(lo - 1e-6);
         expect(Math.log10(t)).toBeLessThanOrEqual(hi + 1e-6);
+      }
+    }
+  });
+
+  it.each([
+    ["short when that is exact", [20_000, 30_000, 40_000], ["$20K", "$30K", "$40K"]],
+    ["one decimal", [10_000, 10_500, 11_000], ["$10K", "$10.5K", "$11K"]],
+    ["never rounder than the mark", [1e6, 1.5e6, 3e6], ["$1M", "$1.5M", "$3M"]],
+    ["in full when no shorter", [10_000, 10_005, 10_010], ["$10,000", "$10,005", "$10,010"]],
+    ["in full for millions", [1e6, 1_000_020], ["$1,000,000", "$1,000,020"]],
+    ["across $10,000", [9_500, 10_000, 10_500], ["$9,500", "$10K", "$10.5K"]],
+    ["cents", [0.5, 1, 1.5], ["$0.50", "$1", "$1.50"]],
+    ["parts of a cent", [10, 10.002, 10.004], ["$10", "$10.002", "$10.004"]],
+  ])("writes price axis labels %s", (_, ticks, labels) => {
+    expect(formatUsdAxis(ticks)).toEqual(labels);
+  });
+
+  it("gives every tick on both axes its own label when prices and scores are close", () => {
+    const close = (price: number, step: number) =>
+      ratedComparison(false, {
+        hospitals: [0, 1, 2].map((i) =>
+          hospital(`99010${i}`, price + i * step, {
+            mrf_min_usd: price + i * step,
+            mrf_max_usd: price + i * step,
+            quality: quality(1.001 + i * 0.0015, null, null),
+          }),
+        ),
+      });
+    for (const c of [close(10_000, 5), close(1_000_000, 5), close(12, 0.005), close(20_000, 9e3)]) {
+      const labels = Array.from(
+        chart(c).matchAll(/class="fill-current text-xs">([^<]+)</g),
+        (match) => match[1] as string,
+      );
+      const prices = labels.filter((label) => label.startsWith("$"));
+      const scores = labels.filter((label) => !label.startsWith("$"));
+      for (const axis of [prices, scores]) {
+        expect(axis.length, axis.join()).toBeGreaterThan(1);
+        expect(new Set(axis).size, axis.join()).toBe(axis.length);
       }
     }
   });
