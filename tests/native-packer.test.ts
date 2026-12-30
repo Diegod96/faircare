@@ -29,6 +29,7 @@ import { loadManifest, type Snapshot } from "../src/server/manifest.js";
 import {
   type Block,
   type CodeEntry,
+  HARD_REASONS,
   MAX_CODES_BYTES,
   NATIVE_FILES,
   NATIVE_FORMAT,
@@ -732,6 +733,16 @@ describe("verifyNative", () => {
       },
     ],
     [
+      "a hard exclusion that no rule gives",
+      "A block has the wrong rows",
+      (dir) =>
+        editFile(
+          join(dir, "eligibility.ndjson"),
+          '["package_item","HCPCS:J0001"',
+          '["package_ite?","HCPCS:J0001"',
+        ),
+    ],
+    [
       "a wrong membership total",
       "the codes do not add up to the manifest's counts",
       (_, { counts }) => void counts.memberships++,
@@ -816,6 +827,29 @@ describe("verifyNative", () => {
   ])("rejects %s, although every hash is right", async (_, message, edit) => {
     const { root } = copy();
     await expect(verifyNative(root, deriveNative(root, DIGEST, edit))).rejects.toThrow(message);
+  });
+
+  it("rejects the reserved amount as a price, although every hash is right", async () => {
+    const { root } = copy();
+    const price = ',"M5",8500,1]\n';
+    let changed = 0;
+    const digest = deriveNative(
+      root,
+      DIGEST,
+      () => {},
+      (data) => {
+        const text = data.toString();
+        if (text.includes(price)) changed++;
+        return deflateSync(text.replace(price, `,"M5",${POLICY.sentinel_amount_usd}00,1]\n`));
+      },
+    );
+    expect(changed).toBe(1);
+    await expect(verifyNative(root, digest)).rejects.toThrow("A block has the wrong rows");
+  });
+
+  it("knows every reason that the hard exclusions give, and no other", () => {
+    const given = [...HARD_EXCLUSIONS_SQL.matchAll(/THEN '(\w+)'/g)].map(([, reason]) => reason);
+    expect([...HARD_REASONS]).toEqual(given);
   });
 
   it("reads the manifest only once, with the checks of every other file", async () => {

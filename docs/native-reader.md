@@ -31,7 +31,7 @@ The [reader contract](release-parity.md#reader-contract) applies in full: one ge
 
 **A missing code is proven missing.** The catalog is a tree of rows, 32 entries to each, in which every row carries the hashes of the rows below and the manifest carries the root's. The path to a code proves its entry, or proves that the neighbours have nothing between them. A deleted or edited row on that path is a 503 and never an empty answer. A damaged row elsewhere doesn't affect the request. A row that Postgres withholds because of its size is a 503 as well, since it proves nothing.
 
-**A release that is intact but malformed is unavailable too.** Block columns are checked for their types, and billing choices and JSON files against the schemas that responses use, so a value that a response could not show is a 503. Assistance policies are the exception: the shared render step skips those it cannot use, for every reader.
+**A release that is intact but malformed is unavailable too.** Block columns are checked for their types, prices for the policy's reserved amount, hard exclusions for the four that exist, and billing choices and JSON files against the schemas that responses use, so a value that a response could not show is a 503. Assistance policies are the exception: the shared render step skips those it cannot use, for every reader.
 
 **Bounds.** Whatever is too large is refused before it is read or sent, with the usual 503.
 

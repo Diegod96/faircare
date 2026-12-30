@@ -97,22 +97,32 @@ export const NATIVE_COLUMNS = {
 export type BlockFile = keyof typeof NATIVE_COLUMNS;
 export const BLOCK_FILES = Object.keys(NATIVE_COLUMNS) as BlockFile[];
 
-type ColumnType = "text" | "text?" | "integer" | "whole" | "count" | "object";
+/** What `HARD_EXCLUSIONS_SQL` gives, in its order. That is in a module that loads DuckDB. */
+export const HARD_REASONS: ReadonlySet<string> = new Set([
+  ...["sentinel_amount", "missing_amount", "low_volume_allowed_amount", "package_item"],
+]);
+/** Stands for no price, so a hard rule excludes it. */
+const SENTINEL_CENTS = POLICY.sentinel_amount_usd * 100;
+
+type ColumnType = "text" | "text?" | "reason?" | "cents" | "whole" | "count" | "object";
 const COLUMN_TYPES: Record<BlockFile, ColumnType[]> = {
-  prices: ["text", "text", ...Array(8).fill("text?"), "text", "integer", "count"],
-  eligibility: [...Array(11).fill("text?"), "count"],
+  prices: ["text", "text", ...Array(8).fill("text?"), "text", "cents", "count"],
+  eligibility: ["reason?", ...Array(10).fill("text?"), "count"],
   rights: ["text", "text", "text", "text?", "text", "text"],
   lists: ["text", "text", "object"],
 };
 /** Of search.json: a `SearchRow`. */
 const SEARCH_TYPES: ColumnType[] = ["text", "text", "text?", "whole", "whole"];
 function hasType(value: unknown, type: ColumnType | undefined) {
-  if (typeof value === "string") return type === "text" || type === "text?";
-  if (value === null) return type === "text?";
+  if (typeof value === "string") {
+    return type === "text" || type === "text?" || (type === "reason?" && HARD_REASONS.has(value));
+  }
+  if (value === null) return type === "text?" || type === "reason?";
   if (type === "object") return typeof value === "object";
   if (!Number.isSafeInteger(value)) return false;
   if (type === "whole") return Number(value) >= 0;
-  return type === "integer" || (type === "count" && Number(value) > 0);
+  if (type === "cents") return value !== SENTINEL_CENTS;
+  return type === "count" && Number(value) > 0;
 }
 
 /** A plain loop without a schema, because a request can read a million rows. */
