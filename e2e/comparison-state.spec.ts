@@ -126,10 +126,12 @@ test("widens the match by what left the prices out", async ({ page }) => {
   await page
     .getByRole("combobox", { name: "Insurance", exact: true })
     .selectOption({ label: "Self-Pay / Uninsured" });
-  await page.getByRole("button", { name: "Include prices that don't match exactly" }).click();
+  const widen = "Include prices that don't match exactly";
+  await page.getByRole("button", { name: widen }).click();
   await expect(page.getByRole("list", { name: "Comparison summary" })).toContainText(
     "May differ: which fees are included",
   );
+  await expect(page.getByRole("checkbox", { name: widen })).toBeFocused();
   await expect(page.getByText("$700.00", { exact: true })).toBeVisible();
 });
 

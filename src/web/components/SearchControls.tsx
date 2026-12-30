@@ -748,6 +748,7 @@ export function SearchControls(props: {
             <legend className="sr-only">Price matching</legend>
             <label className="flex min-h-9 items-center gap-2 text-sm">
               <input
+                id="inexact-prices"
                 type="checkbox"
                 checked={relaxed}
                 onChange={(e) => setTier(e.target.checked)}

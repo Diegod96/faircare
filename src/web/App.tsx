@@ -1197,13 +1197,15 @@ export function App() {
                 searchInputRef.current?.focus();
               }}
               onTryRelaxed={(field) => {
-                if (canAct)
-                  update(
-                    syncParamsForDrugBilling(
-                      { ...displayed.query, tier: "relaxed", relaxed_dimensions: [field] },
-                      proc,
-                    ),
-                  );
+                if (!canAct) return;
+                update(
+                  syncParamsForDrugBilling(
+                    { ...displayed.query, tier: "relaxed", relaxed_dimensions: [field] },
+                    proc,
+                  ),
+                );
+                // The button goes away, so focus moves to the box it ticked.
+                document.getElementById("inexact-prices")?.focus({ preventScroll: true });
               }}
               aiOn={ai?.enabled}
               insuranceMode={activeCoverage ?? undefined}
