@@ -404,7 +404,7 @@ test("keeps this tab's comparison when its procedure can't be looked up after a 
   const procedure = page.getByRole("combobox", { name: "Procedure", exact: true });
   const search = page.getByRole("searchbox");
   const summary = page.getByRole("list", { name: "Comparison summary" });
-  const stored = () => page.evaluate(() => sessionStorage.getItem("faircare-tab-choices"));
+  const stored = () => page.evaluate(() => JSON.stringify(history.state));
   await procedure.selectOption("MS-DRG|001");
   await search.fill("stay");
   await expect(summary).toContainText("$75,000.00 at Synthetic Summit Regional Hospital");
@@ -459,14 +459,14 @@ test("typing stores the search once it pauses and never listens for links again"
   await page.addInitScript(() => {
     const seen = { stored: [] as string[], listeners: 0 };
     Object.assign(window, { seen });
-    const { setItem } = Storage.prototype;
-    Storage.prototype.setItem = function (key, value) {
-      if (key === "faircare-tab-choices") seen.stored.push(value);
-      setItem.call(this, key, value);
+    const { replaceState } = History.prototype;
+    History.prototype.replaceState = function (state, ...rest) {
+      seen.stored.push(JSON.stringify(state));
+      replaceState.call(this, state, ...rest);
     };
     const { addEventListener } = window;
     window.addEventListener = (...args: Parameters<typeof addEventListener>) => {
-      if (String(args[0]) === "hashchange") seen.listeners++;
+      if (String(args[0]) === "popstate") seen.listeners++;
       addEventListener.apply(window, args);
     };
   });

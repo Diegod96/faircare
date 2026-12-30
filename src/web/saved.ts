@@ -225,20 +225,19 @@ export function parseSaved(text: string): (SavedEntry & { comparison: SharedComp
   return { name, saved_at, link: encodeComparison(comparison), comparison };
 }
 
-// ---- This tab only ----
+// ---- This step in the tab's history only ----
 
-export const TAB_KEY = "faircare-tab-choices";
 export type TabChoices = {
   search: string;
   cms70Only: boolean;
   comparison: SharedComparison | null;
 };
 
-/** What this tab last showed. Damaged, outdated or unavailable storage counts as nothing. */
+/** What the page last showed at this step of Back and Forward. Damaged state counts as nothing. */
 export function readTab(): TabChoices {
   const empty = { search: "", cms70Only: false, comparison: null };
   try {
-    const item: unknown = JSON.parse(sessionStorage.getItem(TAB_KEY) ?? "null");
+    const item: unknown = window.history.state;
     if (typeof item !== "object" || item === null) return empty;
     const { search, cms70Only, link } = item as Partial<Record<string, unknown>>;
     if (typeof search !== "string" || typeof cms70Only !== "boolean") return empty;
@@ -249,12 +248,12 @@ export function readTab(): TabChoices {
   }
 }
 
-/** Stored as the same versioned form as a link, but never put in the address. */
+/** Kept in the same versioned form as a link, but never put in the address. */
 export function writeTab({ search, cms70Only, comparison }: TabChoices): void {
   try {
     const link = comparison && encodeComparison(comparison);
-    sessionStorage.setItem(TAB_KEY, JSON.stringify({ search, cms70Only, link }));
+    window.history.replaceState({ search, cms70Only, link }, "");
   } catch {
-    // Storage is blocked or full: a reload starts over, as before.
+    // The browser refuses too many changes in a row: a reload shows the last one it took.
   }
 }

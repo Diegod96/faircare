@@ -643,7 +643,7 @@ export function App() {
   });
   // A shared or saved comparison, pinned to its snapshot until the user changes a choice.
   const [link, setLink] = useState(readLink);
-  // The choices this tab had before a reload or an opened link. A link wins over them.
+  // The choices from before a reload, Back or Forward. A link wins over them.
   const [kept, setKept] = useState(() => (readLink() ? null : tab.comparison));
   const saved = useSavedComparisons();
   const focusNext = useRef<"results-heading" | "search-heading" | null>(null);
@@ -860,35 +860,38 @@ export function App() {
     focusNext.current = "search-heading";
   };
   const openLink = (next: ReturnType<typeof readLink>) => {
-    if (!next && !link) return;
     // The server may have moved on since this tab loaded its catalog.
     if (next && next !== "invalid" && next.snapshot_id !== snapshotId) refresh();
-    // Nothing is stored while a link is open, so Back finds what the tab had before it.
-    const before = next ? null : readTab();
-    setKept(before?.comparison ?? null);
-    setFilters(before?.search, before?.cms70Only);
+    const before = readTab();
+    setKept(next ? null : before.comparison);
+    setFilters(before.search, before.cms70Only);
     setLink(next);
     setSelection(null);
     setCoverageOverride(null);
     focusNext.current = "results-heading";
   };
-  const onHashChange = useEffectEvent(() => openLink(readLink()));
+  // Back, Forward and following a link all end here. A fragment that is no link changes nothing.
+  const onPopState = useEffectEvent(() => {
+    const next = readLink();
+    if (next || link || window.history.state) openLink(next);
+  });
   useEffect(() => {
-    const listener = () => onHashChange();
-    window.addEventListener("hashchange", listener);
-    return () => window.removeEventListener("hashchange", listener);
+    const listener = () => onPopState();
+    window.addEventListener("popstate", listener);
+    return () => window.removeEventListener("popstate", listener);
   }, []);
-  // Keep this tab's choices for a reload. Insurance stays in storage, never in the address.
+  // Keep the choices with this step in the tab's history, for a reload, Back and Forward.
+  // Insurance stays out of the address.
   const tabSnapshot = currentSelection?.snapshotId;
   const tabParams = currentSelection?.params;
   useEffect(() => {
     // Until the data has loaded and any earlier choices are back, there is nothing newer to keep.
-    if (!snapshotId || kept || link) return;
+    if (!snapshotId || kept) return;
     writeTab({
       search,
       cms70Only,
       comparison:
-        tabSnapshot && tabParams && isReadyToCompare(tabParams)
+        !link && tabSnapshot && tabParams && isReadyToCompare(tabParams)
           ? { snapshot_id: tabSnapshot, params: tabParams }
           : null,
     });
@@ -1006,12 +1009,7 @@ export function App() {
             onRefreshSnapshot={refresh}
           />
         )}
-        <SavedComparisons
-          items={saved.items}
-          snapshotId={snapshotId}
-          onOpen={(savedLink) => openLink(decodeComparison(savedLink))}
-          onRemove={saved.remove}
-        />
+        <SavedComparisons items={saved.items} snapshotId={snapshotId} onRemove={saved.remove} />
         {lookupProc && (revalidation.isPaused || (revalidation.isFetching && !restoring)) && (
           <p role="status" className="text-sm">
             {restoring

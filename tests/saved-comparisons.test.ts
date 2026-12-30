@@ -29,7 +29,6 @@ import {
   readSaved,
   readTab,
   SAVED_KEY,
-  TAB_KEY,
   type TabChoices,
   writeSaved,
   writeTab,
@@ -437,7 +436,6 @@ describe("saved comparisons", () => {
       createElement(SavedComparisons, {
         items,
         snapshotId: null,
-        onOpen: () => {},
         onRemove: () => true,
       }),
     );
@@ -483,46 +481,49 @@ describe("this tab's choices", () => {
     },
   } as const;
   const empty = { search: "", cms70Only: false, comparison: null };
-  const store = (initial?: string) => {
-    const data = new Map(initial === undefined ? [] : [[TAB_KEY, initial]]);
-    vi.stubGlobal("sessionStorage", {
-      getItem: (key: string) => data.get(key) ?? null,
-      setItem: (key: string, value: string) => data.set(key, value),
-    });
-    return data;
+  const entry = (state: unknown = null) => {
+    const history = {
+      state,
+      replaceState: (next: unknown) => {
+        history.state = structuredClone(next);
+      },
+    };
+    vi.stubGlobal("window", { history });
   };
   afterEach(() => vi.unstubAllGlobals());
 
   it("comes back as it was written", () => {
-    store();
+    entry();
     const choices = { search: "stay", cms70Only: true, comparison: { ...comparison } };
     writeTab(choices as unknown as TabChoices);
     expect(readTab()).toEqual(choices);
   });
 
   it.each([
-    "not json",
-    "null",
-    "[]",
-    '{"search":1,"cms70Only":false}',
-    '{"search":"x","cms70Only":"no"}',
-  ])("ignores damaged storage: %s", (value) => {
-    store(value);
+    "not an object",
+    null,
+    [],
+    { search: 1, cms70Only: false },
+    { search: "x", cms70Only: "no" },
+  ])("ignores a damaged or unknown state: %j", (state) => {
+    entry(state);
     expect(readTab()).toEqual(empty);
   });
 
   it("drops a comparison saved by another version and keeps the search", () => {
-    store('{"search":"x","cms70Only":false,"link":"#compare=0&billing_code=00100"}');
+    entry({ search: "x", cms70Only: false, link: "#compare=0&billing_code=00100" });
     expect(readTab()).toEqual({ ...empty, search: "x" });
   });
 
-  it("does not break when storage is unavailable", () => {
-    vi.stubGlobal("sessionStorage", {
-      getItem: () => {
-        throw new Error("blocked");
-      },
-      setItem: () => {
-        throw new Error("blocked");
+  it("does not break when the browser refuses", () => {
+    vi.stubGlobal("window", {
+      history: {
+        get state() {
+          throw new Error("blocked");
+        },
+        replaceState: () => {
+          throw new Error("blocked");
+        },
       },
     });
     expect(readTab()).toEqual(empty);
