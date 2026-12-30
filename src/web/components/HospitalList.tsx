@@ -285,6 +285,9 @@ export function HospitalList(props: {
   const c = props.comparison;
   const [order, setOrder] = useState("lowest");
   const measure = c.hospitals.find((h) => h.quality)?.quality;
+  const shown = new Set([...c.hospitals, ...c.unrated_hospitals].map((h) => h.mrf_id)).size;
+  const notShown = c.price_cohort_n - shown;
+  const unrated = new Set(c.unrated_hospitals.map((h) => h.ccn)).size;
   function ordered(rows: HospitalResult[]) {
     return [...rows].sort((a, b) => {
       if (unrankedPrices(c) || order === "name")
@@ -306,17 +309,26 @@ export function HospitalList(props: {
   return (
     <div className="space-y-4">
       <div className="flex flex-col gap-3 md:flex-row md:items-center md:gap-5">
-        <p
+        <div
           role="note"
-          className="rounded-lg border border-sky-200 bg-sky-50 p-3 md:flex-1 text-sm text-slate-900 dark:border-sky-800 dark:bg-sky-950 dark:text-slate-100"
+          className="space-y-2 rounded-lg border border-sky-200 bg-sky-50 p-3 md:flex-1 text-sm text-slate-900 dark:border-sky-800 dark:bg-sky-950 dark:text-slate-100"
         >
-          {props.billingClass === "facility" && !c.relaxed_dimensions.includes("billing_class")
-            ? FACILITY_RATE_CAVEAT
-            : billingScopeNote(
-                props.billingClass ?? "unknown",
-                c.relaxed_dimensions.includes("billing_class"),
-              )}
-        </p>
+          <p>
+            {props.billingClass === "facility" && !c.relaxed_dimensions.includes("billing_class")
+              ? FACILITY_RATE_CAVEAT
+              : billingScopeNote(
+                  props.billingClass ?? "unknown",
+                  c.relaxed_dimensions.includes("billing_class"),
+                )}
+          </p>
+          {notShown > 0 && !unrankedPrices(c) && (
+            <p>
+              Price positions count all {c.price_cohort_n} comparable price files. {notShown} of
+              them {notShown === 1 ? "isn't" : "aren't"} matched to a hospital, so{" "}
+              {notShown === 1 ? "it isn't" : "they aren't"} in this list.
+            </p>
+          )}
+        </div>
         {!unrankedPrices(c) && (c.hospitals.length > 1 || c.unrated_hospitals.length > 1) && (
           <label className="flex shrink-0 flex-col gap-1 text-sm font-semibold">
             Sort each hospital group by
@@ -331,7 +343,7 @@ export function HospitalList(props: {
       {c.hospitals.length > 0 && (
         <section aria-labelledby="rated-heading" className="card p-0">
           <h3 id="rated-heading" className="px-4 pt-4 text-base font-semibold">
-            Rated hospitals ({c.hospitals.length})
+            Rated hospitals ({c.rated_ccn_count})
           </h3>
           {measure && (
             <p className="px-4 pt-1 text-sm">
@@ -352,11 +364,12 @@ export function HospitalList(props: {
         <section aria-labelledby="unrated-heading" className="card p-0" data-lane="unrated">
           <div className="break-inside-avoid break-after-avoid space-y-1 px-4 pt-4">
             <h3 id="unrated-heading" className="text-base font-semibold">
-              No rating for this measure ({c.unrated_hospitals.length})
+              No rating for this measure ({unrated})
             </h3>
             <p className="text-sm text-slate-600 dark:text-slate-300">
-              These hospitals are included in the published prices ({c.price_cohort_n} price files).
-              CMS has no numeric score for this measure and period.
+              {unrated === 1 ? "This hospital is" : "These hospitals are"} included in the published
+              prices ({c.price_cohort_n} price file{c.price_cohort_n === 1 ? "" : "s"}). CMS has no
+              numeric score for this measure and period.
             </p>
           </div>
           <HospitalRows

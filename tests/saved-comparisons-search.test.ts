@@ -105,8 +105,9 @@ it.each([null, "outpatient"] as const)("shows effective care and payer for hint 
     );
   const html = panel(inpatient);
   expect(html).toContain("Inpatient");
-  expect(html).toContain("Self-Pay / Uninsured");
-  expect(html).toContain("Discounted cash price");
+  // This procedure has only a cash price, but the words asked for no change of insurance.
+  expect(html).toContain("Plan (Commercial)");
+  expect(html).toContain("Negotiated rate");
   expect(html).toContain("CMS");
   expect(panel(outpatient)).toContain("Outpatient");
 });

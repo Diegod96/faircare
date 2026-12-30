@@ -496,11 +496,38 @@ describe("deriveInitialParams", () => {
     expect(syncParamsForProcedure(start, inpatientOnly, catalog)).toMatchObject({
       billing_code: "99009",
       setting: "inpatient",
-      amount_basis: "gross_charge",
-      payer_canonical: "hospital_standard",
+      payer_canonical: start.payer_canonical,
       methodology: null,
       tier: "strict",
     });
+  });
+
+  it("keeps who pays when the next procedure has no such price", () => {
+    const catalog = phlCatalog();
+    const both = catalog.procedures[2] as CatalogResult["procedures"][number];
+    const insured = deriveInitialParams(catalog) as CompareParams;
+    const selfPay = syncParamsForPayer(insured, catalog.payers[1] as never, both);
+    const insurersOnly = phlProcedure("99010", {
+      available_amount_bases: ["negotiated_dollar"],
+      available_methodologies: ["fee schedule"],
+    });
+    const cashOnly = phlProcedure("99011", {
+      available_amount_bases: ["discounted_cash", "gross_charge"],
+      available_methodologies: [null],
+    });
+    const cash = { payer_canonical: "self_pay", amount_basis: "discounted_cash" };
+    const plan = { payer_canonical: "independence_blue_cross", amount_basis: "negotiated_dollar" };
+    expect(syncParamsForProcedure(selfPay, insurersOnly, catalog)).toMatchObject(cash);
+    expect(syncParamsForProcedure(insured, cashOnly, catalog)).toMatchObject(plan);
+    expect(syncParamsForProcedure(insured, insurersOnly, catalog)).toMatchObject(plan);
+    // Another price for the same payer is still a like answer, so that one is picked.
+    const allowed = phlProcedure("99012", { available_amount_bases: ["v3_allowed_median"] });
+    expect(syncParamsForProcedure(insured, allowed, catalog)).toMatchObject({
+      payer_canonical: "independence_blue_cross",
+      amount_basis: "v3_allowed_median",
+    });
+    // Nobody has chosen yet on a first visit, so it opens on a price that exists.
+    expect(deriveInitialParams({ ...catalog, procedures: [cashOnly] })).toMatchObject(cash);
   });
 });
 
@@ -1269,6 +1296,51 @@ describe("HospitalList", () => {
     expect(count(text(out), "Where this price comes from")).toBe(4);
     expect(count(text(out), "No verified financial assistance link on file")).toBe(4);
     expect(text(out)).toContain("Not beaten on both price and quality");
+  });
+
+  it("explains price positions that count files missing from the list", () => {
+    const listed = (over: Partial<ComparisonResult>) =>
+      text(
+        html(
+          createElement(HospitalList, {
+            comparison: ratedComparison(false, over),
+            selectedKey: null,
+            onSelect: noop,
+            onViewSource: noop,
+          }),
+        ),
+      );
+    expect(listed({ price_cohort_n: 4 })).toContain(
+      "Price positions count all 4 comparable price files. 1 of them isn't matched to a hospital, so it isn't in this list.",
+    );
+    expect(listed({ price_cohort_n: 5 })).toContain(
+      "2 of them aren't matched to a hospital, so they aren't in this list.",
+    );
+    expect(listed({})).not.toContain("Price positions");
+    // Without a ranking there are no positions to explain.
+    expect(listed({ price_cohort_n: 4, cohort_p50: null })).not.toContain("Price positions");
+  });
+
+  it("counts hospitals, not rows, and says one as one", () => {
+    const [first, ...rest] = ratedComparison(false).hospitals;
+    if (!first) throw new Error("Missing rated fixture row");
+    const out = text(
+      html(
+        createElement(HospitalList, {
+          comparison: ratedComparison(false, {
+            price_cohort_n: 1,
+            hospitals: [first, { ...first, mrf_id: "M-second-campus" }, ...rest],
+            unrated_hospitals: [hospital("993301", 800), hospital("993301", 900, { mrf_id: "M2" })],
+          }),
+          selectedKey: null,
+          onSelect: noop,
+          onViewSource: noop,
+        }),
+      ),
+    );
+    expect(out).toContain("Rated hospitals (3)");
+    expect(out).toContain("No rating for this measure (1)");
+    expect(out).toContain("This hospital is included in the published prices (1 price file).");
   });
 
   it("Charity-Care gate: drafts link only, verified adds excerpt + FPL, null renders no link", () => {

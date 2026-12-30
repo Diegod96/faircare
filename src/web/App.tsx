@@ -953,7 +953,11 @@ export function App() {
               )
             }
             ai={health.isError ? null : health.data?.data.ai}
-            onApplyInterpreted={(p, next) => update(next, p)}
+            onApplyInterpreted={(p, next) => {
+              // An earlier search would keep listing procedures that have nothing to do with this one.
+              setSearchInput("");
+              update(next, p);
+            }}
             onRefreshSnapshot={refresh}
           />
         )}

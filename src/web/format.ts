@@ -339,6 +339,8 @@ const HOSPITAL_BASIS_PAYER: Partial<Record<AmountBasis, string>> = {
   deidentified_max: "hospital_standard",
 };
 const isPayerSpecificBasis = (b: string) => !(b in HOSPITAL_BASIS_PAYER);
+/** Who a price is for: someone paying cash, an insurer's members, or nobody in particular. */
+const payerKind = (b: AmountBasis) => HOSPITAL_BASIS_PAYER[b] ?? "plan";
 const isPlanPayer = (p: Payer) =>
   p.payer_canonical !== "self_pay" && p.payer_canonical !== "hospital_standard";
 
@@ -409,12 +411,19 @@ function contextForProcedure(
     (p) =>
       p.payer_canonical === prev?.payer_canonical && p.line_of_business === prev?.line_of_business,
   );
-  const basis = pick(
-    bases,
-    prev?.amount_basis,
-    hasCommercialPayer ? "negotiated_dollar" : null,
-    "discounted_cash",
-  );
+  if (bases.length === 0) return null;
+  // Paying cash or through insurance is the person's choice. When a procedure has no such price,
+  // say so instead of quietly showing someone else's.
+  const kept = prev && bases.filter((b) => payerKind(b) === payerKind(prev.amount_basis));
+  const basis =
+    prev && kept?.length === 0
+      ? prev.amount_basis
+      : pick(
+          kept ?? bases,
+          prev?.amount_basis,
+          hasCommercialPayer ? "negotiated_dollar" : null,
+          "discounted_cash",
+        );
   if (!basis) return null;
   const payer = payerForBasis(basis, catalog.payers, prevPayer) ?? catalog.payers[0];
   const measure =

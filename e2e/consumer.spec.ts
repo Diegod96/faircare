@@ -611,6 +611,11 @@ test("shows complete procedure and quality labels with keyboard access to option
   await match.press("Enter");
   await expect(procedure).toHaveValue("CPT|00100");
   await expect(procedure).toBeFocused();
+  await helper.fill("inpatient stay group");
+  await helper.press("Enter");
+  await search.getByRole("button", { name: "Apply these filters" }).press("Enter");
+  await expect(procedure).toHaveValue("MS-DRG|001");
+  await expect(search.getByRole("searchbox")).toHaveValue("");
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 });
 
