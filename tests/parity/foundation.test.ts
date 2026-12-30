@@ -1,33 +1,12 @@
-import {
-  cpSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  truncateSync,
-  writeFileSync,
-} from "node:fs";
+import { cpSync, mkdtempSync, readFileSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { dirname, join } from "node:path";
 import { inspect } from "node:util";
 import type { DuckDBInstance } from "@duckdb/node-api";
 import { HTTPException } from "hono/http-exception";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { createDb } from "../../src/server/db.js";
 import { loadManifest, type Snapshot } from "../../src/server/manifest.js";
-import {
-  BLOCK_COLUMNS,
-  BLOCK_KINDS,
-  type BlockKind,
-  type BlockRow,
-  type CodeRow,
-  manifestText,
-  parseReleaseManifest,
-  RELEASE_COPIES,
-  type ReleaseManifest,
-  sha256Hex,
-  verifyCatalogRows,
-} from "../../src/server/release-format.js";
 import {
   duckDbRelease,
   type Release,
@@ -41,11 +20,8 @@ import {
   loadCorpus,
   PARITY_CASES,
   type ParityCase,
-  RELEASE_LIMITS,
-  RELEASES_DIR,
   SNAPSHOT_DIR,
 } from "./fixture.js";
-import { packOracle } from "./pack-oracle.js";
 
 const corpus = loadCorpus();
 let db: DuckDBInstance;
@@ -484,232 +460,6 @@ describe("text order", () => {
       (a, b) => byBytes(a.hospital_name, b.hospital_name) || byBytes(a.mrf_id, b.mrf_id),
     );
     expect(summaries.map((c) => c.ccn)).toEqual([...new Set(expected.map((h) => h.ccn))]);
-  });
-});
-
-describe("frozen release fixture", () => {
-  const [digest = "", ...others] = readdirSync(RELEASES_DIR);
-  const dir = join(RELEASES_DIR, digest);
-  const read = (name: string) => readFileSync(join(dir, name));
-  const lines = <T>(data: Buffer) =>
-    data
-      .toString("utf8")
-      .split("\n")
-      .slice(0, -1)
-      .map((line) => JSON.parse(line) as T);
-  const describeFile = (data: Buffer) => ({ bytes: data.length, sha256: sha256Hex(data) });
-  let manifest: ReleaseManifest;
-  let blocks: BlockRow[];
-  let codes: CodeRow[];
-
-  beforeAll(() => {
-    manifest = parseReleaseManifest(read("manifest.json").toString("utf8"), digest);
-    blocks = lines(read("blocks.ndjson"));
-    codes = lines(read("codes.ndjson"));
-  });
-
-  /** A block's rows, keyed by column. */
-  const blockRows = (block: BlockRow) => {
-    const data = read(`${block.kind}.ndjson`).subarray(
-      block.byte_offset,
-      block.byte_offset + block.byte_length,
-    );
-    expect(sha256Hex(data)).toBe(block.sha256);
-    const columns = Object.keys(BLOCK_COLUMNS[block.kind]);
-    const parsed = lines<unknown[]>(data);
-    expect(parsed).toHaveLength(block.row_count);
-    return parsed.map((row) => {
-      expect(row).toHaveLength(columns.length);
-      return Object.fromEntries(columns.map((c, i) => [c, row[i]]));
-    });
-  };
-  const ofKind = (kind: BlockKind) => blocks.filter((b) => b.kind === kind);
-
-  it("is one release named by its manifest digest", () => {
-    expect(others).toEqual([]);
-    expect(manifestText(manifest)).toBe(read("manifest.json").toString("utf8"));
-    expect(() => parseReleaseManifest(`${manifestText(manifest)} `, digest)).toThrow("digest");
-    const next = manifestText(manifest).replace('"format_version": 1', '"format_version": 2');
-    expect(() => parseReleaseManifest(next, sha256Hex(next))).toThrow(ReleaseUnavailableError);
-    const { snapshot_id, created_at, normalizer_version, is_synthetic_demo } = snapshot;
-    expect(manifest.snapshot).toEqual({
-      snapshot_id,
-      created_at,
-      normalizer_version,
-      is_synthetic_demo,
-    });
-    expect(manifest.limits).toEqual(RELEASE_LIMITS);
-  });
-
-  it("matches every hash and copies the frozen snapshot unchanged", () => {
-    const source = dirname(snapshot.files.rates);
-    for (const name of RELEASE_COPIES) {
-      expect(describeFile(read(name)), name).toEqual(manifest.copies[name]);
-      expect(describeFile(readFileSync(join(source, name))), name).toEqual(manifest.copies[name]);
-    }
-    for (const table of ["items", "item_codes", "rates"] as const) {
-      expect(basename(snapshot.files[table])).toBe(`${table}.parquet`);
-      expect(describeFile(readFileSync(snapshot.files[table]))).toEqual(manifest.source[table]);
-    }
-    for (const [name, expected] of [
-      ...BLOCK_KINDS.map((kind) => [`${kind}.ndjson`, manifest.blocks[kind]] as const),
-      ["blocks.ndjson", manifest.catalog.blocks] as const,
-      ["codes.ndjson", manifest.catalog.codes] as const,
-    ]) {
-      const data = read(name);
-      expect({ ...describeFile(data), rows: lines(data).length }, name).toEqual(expected);
-    }
-    expect(readdirSync(dir)).toHaveLength(RELEASE_COPIES.length + BLOCK_KINDS.length + 3);
-  });
-
-  it("answers only from a catalog proven complete by the manifest", async () => {
-    // As a driver returns them: any order, BIGINT as text, and the digest column.
-    const stored = {
-      blocks: blocks
-        .map((b) => ({ digest, ...b, byte_offset: String(b.byte_offset) }))
-        .reverse() as unknown[],
-      codes: codes
-        .map((c) => ({ digest, ...c, rate_count: String(c.rate_count) }))
-        .reverse() as unknown[],
-    };
-    expect(verifyCatalogRows(manifest, stored)).toEqual({ blocks, codes });
-
-    const answer = async (rows: typeof stored, billing_code: string) => {
-      const reader = async () => {
-        const verified = verifyCatalogRows(manifest, rows);
-        const listed = verified.codes.some((c) => c.billing_code === billing_code);
-        expect(listed).toBe(billing_code === "00100");
-        return duckDbRelease(db, snapshot);
-      };
-      const { path } = caseNamed("compare: worked example");
-      return answerCase({ reader }, { name: "", path: path.replace("00100", billing_code) });
-    };
-    expect(await answer(stored, "00100")).toMatchObject({ status: 200 });
-    expect(await answer(stored, "99999")).toMatchObject({
-      status: 200,
-      body: { price_cohort_n: 0, excluded_counts: [] },
-    });
-
-    const isKnown = (c: unknown) => (c as CodeRow).billing_code === "00100";
-    const edit = (change: Partial<CodeRow>) =>
-      stored.codes.map((c) => (isKnown(c) ? { ...(c as CodeRow), ...change } : c));
-    const faults = {
-      "deleted code": { ...stored, codes: stored.codes.filter((c) => !isKnown(c)) },
-      "added code": { ...stored, codes: [...stored.codes, stored.codes[0]] },
-      "edited count": { ...stored, codes: edit({ rate_count: 1 }) },
-      "dropped reference": { ...stored, codes: edit({ price_blocks: [] }) },
-      "null count": { ...stored, codes: edit({ rate_count: null as never }) },
-      "deleted block": { ...stored, blocks: stored.blocks.slice(1) },
-      "no rows": { blocks: [], codes: [] },
-    };
-    for (const [fault, rows] of Object.entries(faults)) {
-      // Nothing is verified absent while the catalog is damaged, not even an unknown code.
-      for (const code of ["00100", "99999"]) {
-        expect(await answer(rows, code), `${fault} ${code}`).toMatchObject(UNAVAILABLE);
-      }
-    }
-    const tight = { ...manifest, limits: { ...manifest.limits, block_bytes: 2_977 } };
-    expect(() => verifyCatalogRows(tight, stored)).toThrow("limits");
-  });
-
-  it("packs a row of exactly the byte limit and rejects one byte more", async () => {
-    const rowBytes = BLOCK_KINDS.flatMap((kind) =>
-      lines(read(`${kind}.ndjson`)).map((row) => Buffer.byteLength(`${JSON.stringify(row)}\n`)),
-    );
-    const largest = Math.max(...rowBytes);
-    const root = mkdtempSync(join(scratch, "limits-"));
-    const packed = await packOracle(snapshot, root, { block_rows: 16, block_bytes: largest });
-    const sizes = lines<BlockRow>(readFileSync(join(root, packed, "blocks.ndjson"))).map(
-      (b) => b.byte_length,
-    );
-    expect(Math.max(...sizes)).toBe(largest);
-
-    const rejected = mkdtempSync(join(scratch, "limits-"));
-    await expect(
-      packOracle(snapshot, rejected, { block_rows: 16, block_bytes: largest - 1 }),
-    ).rejects.toThrow(`exceeds ${largest - 1} bytes`);
-    expect(readdirSync(rejected)).toEqual(["staging"]);
-  });
-
-  it("covers each file with bounded, contiguous blocks", () => {
-    expect(blocks.map((b) => b.block_id)).toEqual(blocks.map((_, i) => i));
-    for (const kind of BLOCK_KINDS) {
-      let end = 0;
-      for (const block of ofKind(kind)) {
-        expect(block.byte_offset).toBe(end);
-        expect(block.row_count).toBeLessThanOrEqual(RELEASE_LIMITS.block_rows);
-        expect(block.byte_length).toBeLessThanOrEqual(RELEASE_LIMITS.block_bytes);
-        end += block.byte_length;
-        for (const row of blockRows(block)) {
-          if (kind !== "prices") continue;
-          expect([row.payer_canonical, row.line_of_business]).toEqual([
-            block.payer_canonical,
-            block.line_of_business,
-          ]);
-        }
-      }
-      expect(end).toBe(manifest.blocks[kind].bytes);
-    }
-  });
-
-  it("reconciles rates once and memberships per code", () => {
-    const prices = ofKind("prices").flatMap((block) =>
-      blockRows(block).map((row) => ({ row, block: block.block_id })),
-    );
-    const ordinals = prices.map(({ row }) => Number(row.file_row_number)).sort((a, b) => a - b);
-    expect(ordinals).toEqual(Array.from({ length: manifest.counts.rates }, (_, i) => i));
-
-    const memberships = prices.flatMap(({ row, block }) =>
-      (row.codes as [string, string][]).map((code) => ({ key: code.join(":"), block })),
-    );
-    expect(memberships).toHaveLength(manifest.counts.memberships);
-    const eligibility = ofKind("eligibility").flatMap(blockRows);
-    for (const code of codes) {
-      const key = `${code.code_type}:${code.billing_code}`;
-      const own = memberships.filter((m) => m.key === key);
-      expect(own, key).toHaveLength(code.rate_count);
-      expect(code.price_blocks, key).toEqual([...new Set(own.map((m) => m.block))]);
-      const counted = eligibility
-        .filter((r) => `${r.code_type}:${r.billing_code}` === key)
-        .reduce((sum, r) => sum + Number(r.rate_count), 0);
-      expect(counted, key).toBe(code.rate_count);
-    }
-    expect(codes.reduce((sum, c) => sum + c.rate_count, 0)).toBe(manifest.counts.memberships);
-  });
-
-  it("explains every recorded exclusion and cohort from the eligibility counts", () => {
-    const fields = Object.keys(BLOCK_COLUMNS.eligibility).slice(3, -1);
-    const eligibility = ofKind("eligibility").flatMap(blockRows);
-    let checked = 0;
-    for (const { path, response } of corpus.responses) {
-      if (!path.startsWith("/api/compare") || response.status !== 200) continue;
-      checked++;
-      const body = response.body as ComparisonResult;
-      const query = Object.fromEntries(new URL(path, "https://fixture.example").searchParams);
-      const code = `${query.code_type}:${query.billing_code}`;
-      const requested = { ...query, code_set_signature: code } as Record<string, string>;
-      const excluded = new Map<string, number>();
-      let eligible = 0;
-      for (const row of eligibility) {
-        if (`${row.code_type}:${row.billing_code}` !== code) continue;
-        const mismatch = fields.find(
-          (f) =>
-            !(body.relaxed_dimensions as string[]).includes(f) && row[f] !== (requested[f] || null),
-        );
-        const reason = row.hard_reason ?? (mismatch && `${mismatch}_mismatch`);
-        const n = Number(row.rate_count);
-        if (reason) excluded.set(String(reason), (excluded.get(String(reason)) ?? 0) + n);
-        else eligible += n;
-      }
-      expect(
-        [...excluded]
-          .map(([reason, count]) => ({ reason, count }))
-          .sort((a, b) => (a.reason < b.reason ? -1 : 1)),
-        path,
-      ).toEqual(body.excluded_counts);
-      expect(eligible > 0, path).toBe(body.price_cohort_n > 0);
-    }
-    expect(checked).toBeGreaterThan(20);
   });
 });
 

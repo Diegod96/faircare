@@ -1,7 +1,6 @@
 /**
  * Native release format 3 (`faircare-native-3`): what a reader without DuckDB needs, as one
- * immutable directory named by the SHA-256 of its manifest.json, plus a Postgres catalog. Separate
- * from release format v1 in release-format.ts, which it never reads or changes. Rules:
+ * immutable directory named by the SHA-256 of its manifest.json, plus a Postgres catalog. Rules:
  * docs/native-reader.md.
  */
 import { setImmediate } from "node:timers/promises";
@@ -26,12 +25,7 @@ import {
   readVerified,
   verified,
 } from "./release-files.js";
-import {
-  BLOCK_COLUMNS,
-  MAX_MANIFEST_BYTES,
-  ReleaseUnavailableError,
-  sha256Hex,
-} from "./release-format.js";
+import { MAX_MANIFEST_BYTES, ReleaseUnavailableError, sha256Hex } from "./release-format.js";
 
 export const NATIVE_FORMAT = "faircare-native-3";
 
@@ -71,9 +65,20 @@ export const NATIVE_COLUMNS = {
    * All rates of one code, across all payers, by hard exclusion and policy fields. A request can
    * only ask for the code's own signature, so any other is stored as null: neither can match.
    */
-  eligibility: Object.keys(BLOCK_COLUMNS.eligibility).slice(2),
+  eligibility: [
+    ...["hard_reason", "code_set_signature", "setting", "billing_class", "amount_basis"],
+    ...["methodology", "modifiers", "drug_unit", "drug_type", "payer_canonical"],
+    ...["line_of_business", "rate_count"],
+  ],
   /** Distinct code provenance per file, for one code type. */
-  rights: Object.keys(BLOCK_COLUMNS.rights),
+  rights: [
+    "code_type",
+    "billing_code",
+    "code_system",
+    "source_release",
+    "license_rights",
+    "mrf_id",
+  ],
   /** The billing choices of each searchable code. */
   lists: ["code_type", "billing_code", "lists"],
 } as const satisfies Record<string, readonly string[]>;
@@ -256,7 +261,7 @@ export function parseNativeManifest(text: string, digest: string): NativeManifes
   }
 }
 
-/** Disposable local catalog. Its tables are apart from v1's, so both can share a database. */
+/** Disposable local catalog. */
 export const NATIVE_CATALOG_DDL = `
 CREATE TABLE native_releases (
   digest text PRIMARY KEY CHECK (digest ~ '^[0-9a-f]{64}$'),

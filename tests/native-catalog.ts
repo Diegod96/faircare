@@ -5,20 +5,11 @@ import {
   FIND_CODES_SQL,
   MAX_NODE_BYTES,
   MAX_NODES_BYTES,
-  NATIVE_CATALOG_DDL,
   nodesDigest,
 } from "../src/server/native-format.js";
 import type { CatalogClient } from "../src/server/release-files.js";
 import { MAX_MANIFEST_BYTES, sha256Hex } from "../src/server/release-format.js";
-import { createTestDatabase, PG_CONTAINER } from "./release-candidate-pg.js";
-
-const { FAIRCARE_PARITY_READER } = process.env;
-if (FAIRCARE_PARITY_READER && (FAIRCARE_PARITY_READER !== "native" || !PG_CONTAINER)) {
-  // Never quietly test another reader than the one that was asked for.
-  throw new Error("FAIRCARE_PARITY_READER can only be native, and needs FAIRCARE_PARITY_PG");
-}
-/** Points the browser suite at the native reader instead of format v1's. */
-export const NATIVE = Boolean(FAIRCARE_PARITY_READER);
+import { createTestDatabase } from "./postgres.js";
 
 /** A catalog, and the faults that tests cause in it. Every edit replaces plain text. */
 export type TestCatalog = CatalogClient & {
@@ -155,17 +146,11 @@ export function memoryCatalog(): TestCatalog {
   };
 }
 
-/** A new database in the disposable container, which holds the v1 catalog's tables too. */
+/** A new database in the disposable container. */
 export async function postgresCatalog(container: string): Promise<TestCatalog> {
   const db = await createTestDatabase(container);
   const text = (value: string) => `'${value.replaceAll("'", "''")}'`;
   const run = async (sql: string) => void (await db.script(sql));
-  try {
-    await run(NATIVE_CATALOG_DDL);
-  } catch (error) {
-    await db.drop();
-    throw error;
-  }
   return {
     query: db.query,
     pointer: async () =>

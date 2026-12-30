@@ -7,8 +7,8 @@
  */
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import type { CatalogClient } from "../src/server/release-candidate.js";
-import { RELEASE_CATALOG_DDL } from "../src/server/release-format.js";
+import { NATIVE_CATALOG_DDL } from "../src/server/native-format.js";
+import type { CatalogClient } from "../src/server/release-files.js";
 
 /** The container to use, or undefined to skip Postgres tests. */
 export const PG_CONTAINER = process.env.FAIRCARE_PARITY_PG || undefined;
@@ -74,7 +74,7 @@ DROP DATABASE IF EXISTS ${name} WITH (FORCE);`,
   };
   try {
     await psql(container, "postgres", `CREATE DATABASE ${name};`);
-    await script(RELEASE_CATALOG_DDL);
+    await script(NATIVE_CATALOG_DDL);
   } catch (error) {
     // A failed creation may have committed, so the database is dropped by name either way.
     await drop().catch((cause) => {

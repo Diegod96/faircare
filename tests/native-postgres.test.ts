@@ -1,6 +1,6 @@
 /** What only a real Postgres can show about the native catalog. Skipped unless FAIRCARE_PARITY_PG names one. */
 import { randomUUID } from "node:crypto";
-import { cpSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -13,12 +13,11 @@ import {
 import { loadManifest } from "../src/server/manifest.js";
 import { buildTree, FIND_CODES_SQL, NATIVE_CATALOG_DDL } from "../src/server/native-format.js";
 import { nativeReader } from "../src/server/native-reader.js";
-import { activateRelease, candidateReader, loadRelease } from "../src/server/release-candidate.js";
 import { ReleaseUnavailableError } from "../src/server/release-format.js";
 import { deriveNative, packSmall, readEntries } from "./native-fixture.js";
-import { answerCase, RELEASES_DIR, SNAPSHOT_DIR } from "./parity/fixture.js";
-import { recorded, UNAVAILABLE, DIGEST as V1_DIGEST } from "./release-candidate-fixture.js";
-import { createTestDatabase, PG_CONTAINER, type TestDatabase } from "./release-candidate-pg.js";
+import { answerCase, SNAPSHOT_DIR } from "./parity/fixture.js";
+import { createTestDatabase, PG_CONTAINER, type TestDatabase } from "./postgres.js";
+import { recorded, UNAVAILABLE } from "./recorded.js";
 
 const TIMEOUT = 60_000;
 
@@ -30,7 +29,6 @@ describe.skipIf(!PG_CONTAINER)("native catalog on Postgres", () => {
     root = mkdtempSync(join(tmpdir(), "faircare-native-postgres-"));
     digest = await packSmall(loadManifest(SNAPSHOT_DIR), root);
     db = await createTestDatabase(String(PG_CONTAINER));
-    await db.script(NATIVE_CATALOG_DDL);
   }, TIMEOUT);
   afterAll(async () => {
     await db?.drop();
@@ -140,26 +138,10 @@ WHERE digest = '${padded}';`);
     TIMEOUT,
   );
 
-  it(
-    "shares a database with release format v1 without touching it",
-    async () => {
-      const old = join(root, "v1");
-      cpSync(RELEASES_DIR, old, { recursive: true });
-      await loadRelease(db, old, V1_DIGEST);
-      await activateRelease(db, V1_DIGEST, null);
-      const { request, response } = recorded("compare: worked example");
-      expect(await answerCase({ reader: candidateReader(db, old) }, request)).toEqual(response);
-      const { status } = await answerCase({ reader: nativeReader(db, root) }, request);
-      expect(status).toBe(200);
-    },
-    TIMEOUT,
-  );
-
   describe("in a database of its own", () => {
     let own: TestDatabase;
     beforeEach(async () => {
       own = await createTestDatabase(String(PG_CONTAINER));
-      await own.script(NATIVE_CATALOG_DDL);
     }, TIMEOUT);
     afterEach(() => own?.drop(), TIMEOUT);
     const { request, response } = recorded("compare: worked example");

@@ -1,8 +1,8 @@
 import { createServer, request as forwardHttp, get } from "node:http";
 import { json } from "node:stream/consumers";
 import { expect, test as playwright } from "@playwright/test";
-import { READER_HEADER } from "../../tests/parity/pipeline";
-import { PG_CONTAINER } from "../../tests/release-candidate-pg";
+import { READER_HEADER } from "../../tests/parity/label";
+import { PG_CONTAINER } from "../../tests/postgres";
 import { closeLoopback, listenOnLoopback } from "./loopback";
 
 export { expect };

@@ -1,4 +1,4 @@
-/** Verified reads of immutable release files and sanitized catalog calls, shared by the readers that use Postgres. No DuckDB. */
+/** Verified reads of immutable release files and sanitized catalog calls. No DuckDB. */
 import { isUtf8 } from "node:buffer";
 import { constants } from "node:fs";
 import { lstat, open, realpath } from "node:fs/promises";

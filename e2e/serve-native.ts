@@ -24,7 +24,7 @@ import {
 } from "../src/server/routes.js";
 import { memoryCatalog, postgresCatalog, type TestCatalog } from "../tests/native-catalog.js";
 import { labelled } from "../tests/parity/label.js";
-import { PG_CONTAINER } from "../tests/release-candidate-pg.js";
+import { PG_CONTAINER } from "../tests/postgres.js";
 
 const { FAIRCARE_NATIVE_CONFIG: config = "config", PORT = "0" } = process.env;
 const root =

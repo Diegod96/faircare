@@ -38,7 +38,7 @@ import { MAX_MANIFEST_BYTES, sha256Hex } from "../src/server/release-format.js";
 import { memoryCatalog } from "./native-catalog.js";
 import { deriveNative, editFile, editJson, packSmall, readEntries } from "./native-fixture.js";
 import { answerCase, SNAPSHOT_DIR } from "./parity/fixture.js";
-import { CORPUS } from "./release-candidate-fixture.js";
+import { CORPUS } from "./recorded.js";
 
 const TIMEOUT = 60_000;
 let scratch: string;
@@ -289,7 +289,6 @@ describe("packNative", () => {
   });
 });
 
-/** v1 read each copy with its own columns and types. */
 describe("a snapshot from before some columns", () => {
   const lacks = (table: string, column: string) => `SELECT * EXCLUDE (${column}) FROM ${table}`;
   it.each<[string, Edits]>([

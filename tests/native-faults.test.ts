@@ -32,7 +32,7 @@ import {
   PARITY_SNAPSHOT_ID,
   SNAPSHOT_DIR,
 } from "./parity/fixture.js";
-import { captureOutput, recorded } from "./release-candidate-fixture.js";
+import { captureOutput, recorded } from "./recorded.js";
 
 /** Every step a read starts, in order. `at` runs as one starts, and can hold it or make it fail. */
 const work = vi.hoisted(() => {

@@ -12,10 +12,7 @@ import { CPT_00100_QUERY, TABLES } from "../fixtures/worked-comparison/build-fix
 
 export const FIXTURE_DIR = join(import.meta.dirname, "fixture-v1");
 export const SNAPSHOT_DIR = join(FIXTURE_DIR, "snapshot");
-export const RELEASES_DIR = join(FIXTURE_DIR, "releases");
 export const PARITY_SNAPSHOT_ID = "synthetic-parity-v1";
-/** Small enough that codes span blocks and both limits cut some. */
-export const RELEASE_LIMITS = { block_rows: 16, block_bytes: 3_000 };
 
 type Row = (string | number | boolean | null | string[])[];
 const HOST = "https://policies.synthetic-health.example";

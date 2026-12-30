@@ -17,8 +17,8 @@ import { ReleaseUnavailableError, sha256Hex } from "../src/server/release-format
 import { memoryCatalog, postgresCatalog, type TestCatalog } from "./native-catalog.js";
 import { deriveNative, packSmall } from "./native-fixture.js";
 import { answerCase, SNAPSHOT_DIR } from "./parity/fixture.js";
-import { recorded, UNAVAILABLE } from "./release-candidate-fixture.js";
-import { PG_CONTAINER } from "./release-candidate-pg.js";
+import { PG_CONTAINER } from "./postgres.js";
+import { recorded, UNAVAILABLE } from "./recorded.js";
 
 const TIMEOUT = 60_000;
 const worked = recorded("compare: worked example");

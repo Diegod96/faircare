@@ -9,9 +9,8 @@ import { expect, test } from "@playwright/test";
 import { loadManifest } from "../src/server/manifest.js";
 import { POLICY_LOOKUPS_FILENAME } from "../src/server/policy-lookups.js";
 import { buildWorkedFixture } from "../tests/fixtures/worked-comparison/build-fixture.js";
-import { NATIVE } from "../tests/native-catalog.js";
 import { packSmall } from "../tests/native-fixture.js";
-import { PG_CONTAINER } from "../tests/release-candidate-pg.js";
+import { PG_CONTAINER } from "../tests/postgres.js";
 import { closeLoopback, listenOnLoopback } from "./fixtures/loopback";
 import { openReader } from "./fixtures/reader";
 
@@ -153,9 +152,9 @@ test("a manifest that names another file with the same name is refused, not swap
   }
 });
 
-/** What to hold until `release()`: a copy just written, a creation just committed, or a drop. */
-type Hold = "read" | "creation" | "drop";
-type CandidateServer = {
+/** What to hold until `release()`: a creation just committed, or a drop. */
+type Hold = "creation" | "drop";
+type NativeServer = {
   output(): string;
   url(): Promise<string>;
   /** Signals the whole process group, as Playwright does. The group is the server's own. */
@@ -165,7 +164,6 @@ type CandidateServer = {
   closed: Promise<unknown>;
   databases(): Promise<string[]>;
   existing(): string[];
-  files(): Promise<string[]>;
   expectCleanExit(code: number): Promise<void>;
 };
 
@@ -190,22 +188,8 @@ fi
 exit $code
 `;
 
-// Holds the reader after it writes a private copy, and prints the tracing settings on exit.
+// Prints the tracing settings on exit.
 const preload = `
-  import { existsSync, writeFileSync } from "node:fs";
-  import fs from "node:fs/promises";
-  import { syncBuiltinESMExports } from "node:module";
-  const { HOLD, SCRATCH } = process.env;
-  const { writeFile } = fs;
-  if (HOLD === "read") {
-    fs.writeFile = async (path, ...rest) => {
-      await writeFile(path, ...rest);
-      if (!String(path).includes("/faircare-release-")) return;
-      writeFileSync(SCRATCH + "/held", "");
-      while (!existsSync(SCRATCH + "/open")) await new Promise((done) => setTimeout(done, 20));
-    };
-    syncBuiltinESMExports();
-  }
   process.on("exit", () =>
     console.log("tracing", process.env.LANGSMITH_TRACING, process.env.LANGCHAIN_TRACING_V2));
 `;
@@ -221,7 +205,7 @@ const psql = (sql: string) =>
 
 // A fixture, so that a test that fails or times out still removes its server, database and files.
 const serverTest = test.extend<{
-  start: (env?: NodeJS.ProcessEnv, hold?: Hold) => Promise<CandidateServer>;
+  start: (env?: NodeJS.ProcessEnv, hold?: Hold) => Promise<NativeServer>;
 }>({
   start: async ({ browserName }, use) => {
     const cleanups: (() => Promise<void>)[] = [];
@@ -229,14 +213,10 @@ const serverTest = test.extend<{
       const scratch = await mkdtemp(join(tmpdir(), `faircare-${browserName}-server-`));
       cleanups.push(() => rm(scratch, { recursive: true, force: true }));
       const data = join(scratch, "data");
-      const temporary = join(scratch, "tmp");
       await buildWorkedFixture(data);
-      if (NATIVE) {
-        const snapshot = loadManifest(data);
-        await writeFile(join(dirname(snapshot.files.rates), POLICY_LOOKUPS_FILENAME), "{}\n");
-        await packSmall(snapshot, join(data, "releases"));
-      }
-      await mkdir(temporary);
+      const snapshot = loadManifest(data);
+      await writeFile(join(dirname(snapshot.files.rates), POLICY_LOOKUPS_FILENAME), "{}\n");
+      await packSmall(snapshot, join(data, "releases"));
       await writeFile(join(scratch, "created"), "");
       await writeFile(join(scratch, "docker"), dockerShim, { mode: 0o755 });
       const child = spawn(
@@ -244,14 +224,13 @@ const serverTest = test.extend<{
         [
           ...["--import", "tsx", "--import"],
           `data:text/javascript,${encodeURIComponent(preload)}`,
-          NATIVE ? "e2e/serve-native.ts" : "e2e/serve-candidate.ts",
+          "e2e/serve-native.ts",
         ],
         {
           detached: true,
           env: {
             ...process.env,
             FAIRCARE_DATA_DIR: data,
-            TMPDIR: temporary,
             SCRATCH: scratch,
             HOLD: hold,
             REAL_PATH: process.env.PATH,
@@ -275,8 +254,6 @@ const serverTest = test.extend<{
       const databases = async () =>
         (await readFile(join(scratch, "created"), "utf8")).match(/parity_[0-9a-f]{32}/g) ?? [];
       const existing = () => psql("SELECT datname FROM pg_database");
-      const files = async () =>
-        (await readdir(temporary)).filter((name) => name.startsWith("faircare-"));
       const release = () => writeFile(join(scratch, "open"), "");
 
       cleanups[cleanups.length - 1] = async () => {
@@ -298,7 +275,6 @@ const serverTest = test.extend<{
         release,
         databases,
         existing,
-        files,
         async url() {
           await expect.poll(() => output, { timeout: 15_000 }).toContain("on http://127.0.0.1:");
           return output.match(/http:\S+/)?.[0] ?? "";
@@ -306,7 +282,7 @@ const serverTest = test.extend<{
         async held() {
           await expect.poll(() => readdir(scratch), { timeout: 15_000 }).toContain("held");
         },
-        /** Waits for the exit, then checks that its one database and its files are gone. */
+        /** Waits for the exit, then checks that its one database is gone. */
         async expectCleanExit(code) {
           expect(await closed, output).toEqual([code, null]);
           const [created = "none", ...others] = await databases();
@@ -315,7 +291,6 @@ const serverTest = test.extend<{
           const left = existing();
           expect(left).toContain("postgres");
           expect(left).not.toContain(created);
-          expect(await files()).toEqual([]);
         },
       };
     });
@@ -323,7 +298,7 @@ const serverTest = test.extend<{
   },
 });
 
-serverTest.describe("the server of the reader under test, started directly", () => {
+serverTest.describe("the native server started directly", () => {
   serverTest.skip(!PG_CONTAINER, "Needs the disposable Postgres container");
   serverTest.skip(process.platform === "win32", "Uses POSIX signals and a shell script");
 
@@ -365,42 +340,6 @@ serverTest.describe("the server of the reader under test, started directly", () 
       }
     },
   );
-
-  for (const client of ["waits", "has gone"]) {
-    serverTest(`finishes a read whose client ${client} before it stops`, async ({ start }) => {
-      serverTest.skip(NATIVE, "It cuts reads off after half a second, and they leave no files");
-      const server = await start({}, "read");
-      const connection = new AbortController();
-      const answer = fetch(`${await server.url()}/api/catalog`, { signal: connection.signal });
-      answer.catch(() => {}); // Checked below, and expected when the client goes.
-      await server.held();
-      // The catalog is two reads at once, each held with a private directory.
-      const reads = async () =>
-        (await server.files()).filter((name) => name.startsWith("faircare-release-"));
-      await expect.poll(reads).toHaveLength(2);
-      const copies = await server.files();
-      if (client === "has gone") {
-        connection.abort();
-        await expect(answer).rejects.toThrow("aborted");
-      }
-      server.signal("SIGTERM");
-      server.signal("SIGINT");
-
-      // Long enough for a server that doesn't wait to drop its database and exit.
-      const waited = new Promise((resolve) => setTimeout(resolve, 1_000, "still running"));
-      expect(await Promise.race([server.closed, waited])).toBe("still running");
-      expect(server.existing()).toEqual(expect.arrayContaining(await server.databases()));
-      expect(await server.files()).toEqual(copies);
-
-      await server.release();
-      if (client === "waits") {
-        const response = await answer;
-        expect(response.status).toBe(200);
-        expect((await response.json()).procedures.length).toBeGreaterThan(0);
-      }
-      await server.expectCleanExit(0);
-    });
-  }
 
   serverTest("cleans up when signalled while it is still starting", async ({ start }) => {
     const server = await start();
