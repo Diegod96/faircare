@@ -276,6 +276,7 @@ export function ComparisonView(props: {
   onReset?: () => void;
   onTryRelaxed?: () => void;
   onRefreshSnapshot?: () => void;
+  aiOn?: boolean;
   insuranceMode?: InsuranceMode;
   onInsuranceModeChange?: (mode: InsuranceMode) => void;
   mapInitialStatus?: MapStatus;
@@ -439,6 +440,7 @@ export function ComparisonView(props: {
         key={JSON.stringify(compareQueryKey(query, c.snapshot_id))}
         comparison={c}
         query={query}
+        aiOn={props.aiOn}
         insuranceMode={props.insuranceMode}
         onInsuranceModeChange={props.onInsuranceModeChange}
         onRefreshSnapshot={props.onRefreshSnapshot}
@@ -616,6 +618,7 @@ export function App() {
     queryKey: ["health"],
     queryFn: ({ signal }) => fetchHealth(signal),
   });
+  const ai = health.isError ? null : health.data?.data.ai;
   const base = useQuery({
     queryKey: BASE_CATALOG_KEY,
     queryFn: ({ signal }) => fetchCatalog({ q: "", cms70_only: false }, signal),
@@ -952,7 +955,7 @@ export function App() {
                 field === "billing" || (field === "measure" && !!currentSelection?.explicitBilling),
               )
             }
-            ai={health.isError ? null : health.data?.data.ai}
+            ai={ai}
             onApplyInterpreted={(p, next) => update(next, p)}
             onRefreshSnapshot={refresh}
           />
@@ -1109,6 +1112,7 @@ export function App() {
                     ),
                   );
               }}
+              aiOn={ai?.enabled}
               insuranceMode={activeCoverage ?? undefined}
               onInsuranceModeChange={setCoverageOverride}
               onRefreshSnapshot={refresh}
@@ -1122,7 +1126,7 @@ export function App() {
             catalogMs: base.data?.elapsedMs ?? null,
             compareMs: displayed?.elapsedMs ?? null,
           }}
-          ai={health.data?.data.ai}
+          ai={ai}
           brief={briefDiag.data?.data}
           coverageMode={activeCoverage}
         />

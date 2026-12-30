@@ -1,7 +1,9 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { Page } from "@playwright/test";
 import { loadManifest } from "../src/server/manifest.js";
+import type { HealthResult } from "../src/shared/schemas.js";
 import {
   buildWorkedFixture,
   WORKED_SNAPSHOT_ID,
@@ -9,11 +11,25 @@ import {
 import { expect, test } from "./fixtures/faircare";
 import { openTestApp } from "./fixtures/reader";
 
+type FetchJson = <T>(url: string) => Promise<T>;
+
+/** The page asks for a brief only while the server says AI is on. */
+async function turnAiOn(page: Page, baseURL: string | undefined, fetchFixtureJson: FetchJson) {
+  const health = await fetchFixtureJson<HealthResult>("/api/health");
+  const ai = { ...health.ai, enabled: true, provider: "ollama", model: "synthetic" };
+  await page.route(`${baseURL}/api/health`, (route) => route.fulfill({ json: { ...health, ai } }));
+  const brief = page.waitForResponse(`${baseURL}/api/brief`);
+  await page.reload();
+  expect((await brief).status()).toBe(200);
+}
+
 for (const endpoint of ["compare", "brief", "provenance"]) {
   test(`hides cached policy content after a ${endpoint} authorization failure until retry`, async ({
     page,
     baseURL,
+    fetchFixtureJson,
   }) => {
+    if (endpoint === "brief") await turnAiOn(page, baseURL, fetchFixtureJson);
     const matches = (url: URL) => url.origin === baseURL && url.pathname === `/api/${endpoint}`;
     const excerpt = page.getByText(/income at or below 250%/).first();
     await expect(excerpt).toBeVisible();
@@ -58,7 +74,9 @@ for (const endpoint of ["compare", "brief", "provenance"]) {
 test("a successful source response with a revoked host invalidates the comparison and self-pay brief", async ({
   page,
   baseURL,
+  fetchFixtureJson,
 }) => {
+  await turnAiOn(page, baseURL, fetchFixtureJson);
   const excerpt = page.getByText(/income at or below 250%/).first();
   await expect(excerpt).toBeVisible();
   const scripts = page.getByRole("region", { name: "Questions to ask when you call" });
@@ -126,4 +144,42 @@ test("a successful source response with a revoked host invalidates the compariso
     await app?.close();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("asks for a brief only once the server says AI is on", async ({
+  page,
+  baseURL,
+  fetchFixtureJson,
+}) => {
+  const briefs: string[] = [];
+  page.on("request", (r) => r.url() === `${baseURL}/api/brief` && briefs.push(r.url()));
+  const facts = page.getByRole("region", { name: "What the numbers say" });
+  const scripts = page.getByRole("region", { name: "Questions to ask when you call" });
+  const details = page.getByTestId("diagnostics");
+  const own = async (ai: string) => {
+    await expect(facts).toContainText("Lowest median");
+    await scripts.getByRole("button", { name: "Self-Pay / Uninsured" }).click();
+    await expect(scripts).toContainText("Good Faith Estimate");
+    await page.waitForLoadState("networkidle");
+    await expect(details).toContainText(`ai${ai}`);
+    await expect(details).toContainText("not requested, computed in the page");
+    await expect(facts.getByRole("alert")).toHaveCount(0);
+    expect(briefs).toEqual([]);
+  };
+  await page.reload();
+  await own("off");
+
+  // No answer from the health check yet, or none at all.
+  await page.route(`${baseURL}/api/health`, (route) => route.fulfill({ status: 500, json: {} }));
+  await page.reload();
+  await own("unknown");
+  await expect(page.getByRole("button", { name: "Retry" }).first()).toBeVisible({
+    timeout: 12_000,
+  });
+  await own("unknown");
+
+  await page.unroute(`${baseURL}/api/health`);
+  await turnAiOn(page, baseURL, fetchFixtureJson);
+  expect(briefs).toHaveLength(1);
+  await expect(details).toContainText("deterministic_baseline (attempts: 0)");
 });

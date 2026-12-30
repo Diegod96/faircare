@@ -1,4 +1,4 @@
-import { useQuery } from "@tanstack/react-query";
+import { skipToken, useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import { buildApprovedScriptPrompts, buildBriefClaims } from "../../shared/brief-claims.js";
 import type {
@@ -100,12 +100,14 @@ function ClaimList({
 export function BriefAndScripts({
   comparison,
   query,
+  aiOn = false,
   insuranceMode,
   onInsuranceModeChange,
   onRefreshSnapshot,
 }: {
   comparison: ComparisonResult;
   query: CompareParams;
+  aiOn?: boolean;
   insuranceMode?: InsuranceMode;
   onInsuranceModeChange?: (mode: InsuranceMode) => void;
   onRefreshSnapshot?: () => void;
@@ -124,21 +126,23 @@ export function BriefAndScripts({
   };
   const brief = useQuery({
     queryKey: briefQueryKey(query, comparison.snapshot_id, mode),
-    queryFn: ({ signal }) =>
-      fetchBrief(
-        { snapshot_id: comparison.snapshot_id, comparison_params: query, insurance_mode: mode },
-        signal,
-      ),
+    queryFn: aiOn
+      ? ({ signal }) =>
+          fetchBrief(
+            { snapshot_id: comparison.snapshot_id, comparison_params: query, insurance_mode: mode },
+            signal,
+          )
+      : skipToken,
     retry: false,
   });
-  const server = brief.data?.data;
+  const server = aiOn ? brief.data?.data : undefined;
   const claims = server?.claims ?? buildBriefClaims(comparison, query);
   // The "No comparable prices found" box already says there are none.
   const main = claims.filter(
     (c) => c.kind !== "hospital_summary" && c.id !== "claim:notice:zero_results",
   );
   const prompts = server?.script_prompts ?? buildApprovedScriptPrompts(comparison, mode);
-  const errorMessage = brief.isError ? friendlyError(brief.error) : null;
+  const errorMessage = aiOn && brief.isError ? friendlyError(brief.error) : null;
   const stale = errorMessage === SNAPSHOT_UPDATED_MESSAGE;
 
   return (
