@@ -164,12 +164,16 @@ export function qualityContext(q: QualityMeasure) {
   return `${q.measure_label}, from CMS, ${scope}, ${formatReportingPeriod(q.reporting_period)}`;
 }
 
+/** Price files can match while none belongs to a hospital, which leaves nothing to show. */
+export const hasHospitals = (c: ComparisonResult) =>
+  c.hospitals.length + c.unrated_hospitals.length > 0;
+
 export function unrankedPrices(c: ComparisonResult) {
   return c.price_cohort_n > 0 && c.cohort_p50 === null;
 }
 
-/** Why the server left prices unranked: one code can also cover different drugs. */
-export const UNRANKED_REASON = "The drugs or their units differ or are missing.";
+/** Why the server left prices unranked, as the brief's caveat says it. */
+export const UNRANKED_REASON = "Drugs, drug quantities or unit types differ or are missing.";
 
 export function publishedAmount(h: HospitalResult, unranked: boolean) {
   if (!unranked) {
@@ -180,7 +184,7 @@ export function publishedAmount(h: HospitalResult, unranked: boolean) {
     h.mrf_min_usd === h.mrf_max_usd
       ? formatUsd(h.mrf_min_usd)
       : `${formatUsd(h.mrf_min_usd)}–${formatUsd(h.mrf_max_usd)}`;
-  return `Published amounts: ${range}. ${UNRANKED_REASON} No unit conversion.`;
+  return `Published amounts: ${range}. ${UNRANKED_REASON} No unit conversion was made.`;
 }
 
 export const formatDirection = (q: Pick<QualityMeasure, "direction">) =>

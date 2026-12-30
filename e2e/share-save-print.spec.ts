@@ -149,6 +149,10 @@ test("Back from an opened link returns to the tab's own choices and search", asy
   await search.fill("stay");
   await common.check();
   await expect(summary).toContainText("$75,000.00 at Synthetic Summit Regional Hospital");
+  // The search is kept once typing pauses.
+  await expect
+    .poll(() => page.evaluate(() => sessionStorage.getItem("faircare-tab-choices")))
+    .toContain("stay");
   // Two links in a row, so the first Back stays inside a link.
   await follow(page, linkTo(cash));
   await expect(insurance).toHaveValue("self_pay|self_pay");

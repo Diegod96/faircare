@@ -134,6 +134,7 @@ export function HospitalMap({
   const [attempt, setAttempt] = useState(0);
   const [canMount, setCanMount] = useState(false);
   const mapRef = useRef<MapRef>(null);
+  const boxRef = useRef<HTMLDivElement>(null);
   const unranked = unrankedPrices(comparison);
   const all = [...comparison.hospitals, ...comparison.unrated_hospitals];
   const navigate = useHospitalNavigation(all.map(hospitalKey), selectedKey);
@@ -144,12 +145,23 @@ export function HospitalMap({
   const selectedPoint = plottable.find((h) => hospitalKey(h) === selectedKey);
   const goOffline = () => setStatus("offline");
 
+  // The map's 1.7 MB load only when its box is about to come into view.
   // WebGL probe runs only in the browser; SSR and tests never mount <Map>.
   // biome-ignore lint/correctness/useExhaustiveDependencies: re-probe on every Retry map attempt.
   useEffect(() => {
     if (status !== "ready") return;
-    if (hasWebGL()) setCanMount(true);
-    else setStatus("offline");
+    if (!hasWebGL()) return setStatus("offline");
+    if (!boxRef.current || !("IntersectionObserver" in window)) return setCanMount(true);
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (!entries.some((e) => e.isIntersecting)) return;
+        observer.disconnect();
+        setCanMount(true);
+      },
+      { rootMargin: "300px" },
+    );
+    observer.observe(boxRef.current);
+    return () => observer.disconnect();
   }, [status, attempt]);
 
   const boundsKey = JSON.stringify(bounds);
@@ -206,8 +218,8 @@ export function HospitalMap({
           </button>
         </div>
       ) : (
-        canMount && (
-          <div className="h-64 overflow-hidden rounded-lg sm:h-72">
+        <div ref={boxRef} className="h-64 overflow-hidden rounded-lg sm:h-72">
+          {canMount && (
             <MapErrorBoundary key={attempt} onError={goOffline}>
               <MapLibreMap
                 ref={mapRef}
@@ -266,8 +278,8 @@ export function HospitalMap({
                 )}
               </MapLibreMap>
             </MapErrorBoundary>
-          </div>
-        )
+          )}
+        </div>
       )}
       <ul className="flex flex-wrap gap-x-3 gap-y-1 text-xs text-slate-600 dark:text-slate-300">
         <li className="flex items-center gap-1">

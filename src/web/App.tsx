@@ -5,7 +5,7 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
-import { type ReactNode, useEffect, useId, useRef, useState } from "react";
+import { type ReactNode, useEffect, useEffectEvent, useId, useRef, useState } from "react";
 import { AMOUNT_BASES } from "../shared/policy.js";
 import type { ComparisonResult, HospitalResult, InsuranceMode } from "../shared/schemas.js";
 import {
@@ -38,6 +38,7 @@ import {
   formatPayer,
   formatRelaxableField,
   formatUsd,
+  hasHospitals,
   hasSupportedBasis,
   insuranceModeFor,
   isReadyToCompare,
@@ -48,6 +49,7 @@ import {
   type SearchParams,
   syncParamsForDrugBilling,
   syncParamsForProcedure,
+  UNRANKED_REASON,
   unrankedPrices,
 } from "./format.js";
 import { decodeComparison, isOffered, readTab, writeTab } from "./saved.js";
@@ -198,7 +200,7 @@ export function SummaryChips({ comparison: c }: { comparison: ComparisonResult }
   );
 }
 
-/** States 1–3: zero results, a single price source, or a single rated hospital. */
+/** States 1–3: nothing to show, a single price source, or a single rated hospital. */
 export function CohortStateNotice(props: {
   comparison: ComparisonResult;
   onReset?: () => void;
@@ -206,22 +208,34 @@ export function CohortStateNotice(props: {
 }) {
   const c = props.comparison;
   const excluded = c.excluded_counts.filter((e) => e.count > 0);
+  const unmatched = c.price_cohort_n;
   // Package prices are never comparable, so a wider match can't bring them in.
-  const packageOnly = excluded.length > 0 && excluded.every((e) => e.reason === "package_item");
+  const packageOnly =
+    unmatched === 0 && excluded.length > 0 && excluded.every((e) => e.reason === "package_item");
   const box =
     "rounded-lg border border-slate-300 bg-white p-4 text-sm dark:border-slate-700 dark:bg-slate-900";
-  if (c.price_cohort_n === 0) {
+  if (!hasHospitals(c)) {
     return (
-      <section role="status" data-state="zero-results" className={`${box} space-y-3`}>
-        <h2 className="section-heading">No comparable prices found</h2>
+      <section
+        role="status"
+        data-state={unmatched ? "no-matched-hospital" : "zero-results"}
+        className={`${box} space-y-3`}
+      >
+        <h2 className="section-heading">
+          {unmatched ? "No hospital to show prices for" : "No comparable prices found"}
+        </h2>
         <p>
-          {packageOnly
-            ? "Hospitals publish this procedure only as part of a package, so it has no price of its own to compare. Try another procedure."
-            : `${
-                excluded.length > 0
-                  ? "No published rates met the comparison rules"
-                  : "No hospital price file published a rate"
-              } for this exact combination of procedure, insurance, price type, setting, and billing class. Try another option, or widen the match.`}
+          {unmatched
+            ? `${unmatched} hospital price file${unmatched === 1 ? "" : "s"} matched, but ${
+                unmatched === 1 ? "it isn't" : "none is"
+              } linked to a hospital, so no prices can be shown. Try another option, or widen the match.`
+            : packageOnly
+              ? "Hospitals publish this procedure only as part of a package, so it has no price of its own to compare. Try another procedure."
+              : `${
+                  excluded.length > 0
+                    ? "No published rates met the comparison rules"
+                    : "No hospital price file published a rate"
+                } for this exact combination of procedure, insurance, price type, setting, and billing class. Try another option, or widen the match.`}
         </p>
         <div className="flex flex-wrap gap-2">
           {props.onReset && (
@@ -276,6 +290,7 @@ export function ComparisonView(props: {
   onReset?: () => void;
   onTryRelaxed?: () => void;
   onRefreshSnapshot?: () => void;
+  aiOn?: boolean;
   insuranceMode?: InsuranceMode;
   onInsuranceModeChange?: (mode: InsuranceMode) => void;
   mapInitialStatus?: MapStatus;
@@ -283,6 +298,8 @@ export function ComparisonView(props: {
 }) {
   const { comparison: c, query, sourceFor, onCloseSource } = props;
   const sourceQuality = sourceFor?.quality;
+  // With any code set accepted, one code can cover different drugs, not only different units.
+  const mixedDrugs = unrankedPrices(c) && c.relaxed_dimensions.includes("code_set_signature");
   const hospitalsHeadingRef = useRef<HTMLHeadingElement>(null);
   const sourceTriggerRef = useRef<HTMLButtonElement>(null);
   const sourceRef = useRef<HTMLElement>(null);
@@ -324,20 +341,23 @@ export function ComparisonView(props: {
                 </div>
               ))}
             </dl>
-            {c.price_cohort_n > 0 && <SummaryChips comparison={c} />}
+            {hasHospitals(c) && <SummaryChips comparison={c} />}
           </div>
         </div>
         {props.actions}
-        {c.price_cohort_n > 0 &&
-          c.relaxed_dimensions.some((d) => d === "drug_unit" || d === "drug_type") && (
+        {hasHospitals(c) &&
+          (mixedDrugs ||
+            c.relaxed_dimensions.some((d) => d === "drug_unit" || d === "drug_type")) && (
             <p role="note" className="text-sm text-amber-900 dark:text-amber-100">
-              This comparison can include different drug billing units. Prices are shown as
-              published, without converting them to a common unit.
+              {mixedDrugs
+                ? UNRANKED_REASON
+                : "This comparison can include different drug billing units."}{" "}
+              Prices are shown as published, without converting them to a common unit.
             </p>
           )}
       </div>
       <CohortStateNotice comparison={c} onReset={props.onReset} onTryRelaxed={props.onTryRelaxed} />
-      {c.price_cohort_n > 0 && (
+      {hasHospitals(c) && (
         <>
           <section aria-labelledby="hospitals-heading" className="space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-3">
@@ -439,6 +459,7 @@ export function ComparisonView(props: {
         key={JSON.stringify(compareQueryKey(query, c.snapshot_id))}
         comparison={c}
         query={query}
+        aiOn={props.aiOn}
         insuranceMode={props.insuranceMode}
         onInsuranceModeChange={props.onInsuranceModeChange}
         onRefreshSnapshot={props.onRefreshSnapshot}
@@ -616,6 +637,7 @@ export function App() {
     queryKey: ["health"],
     queryFn: ({ signal }) => fetchHealth(signal),
   });
+  const ai = health.isError ? null : health.data?.data.ai;
   const base = useQuery({
     queryKey: BASE_CATALOG_KEY,
     queryFn: ({ signal }) => fetchCatalog({ q: "", cms70_only: false }, signal),
@@ -828,11 +850,12 @@ export function App() {
     setCoverageOverride(null);
     focusNext.current = "results-heading";
   };
+  const onHashChange = useEffectEvent(() => openLink(readLink()));
   useEffect(() => {
-    const onHashChange = () => openLink(readLink());
-    window.addEventListener("hashchange", onHashChange);
-    return () => window.removeEventListener("hashchange", onHashChange);
-  });
+    const listener = () => onHashChange();
+    window.addEventListener("hashchange", listener);
+    return () => window.removeEventListener("hashchange", listener);
+  }, []);
   // Keep this tab's choices for a reload. Insurance stays in storage, never in the address.
   const tabSnapshot = currentSelection?.snapshotId;
   const tabParams = currentSelection?.params;
@@ -840,14 +863,14 @@ export function App() {
     // Until the data has loaded and any earlier choices are back, there is nothing newer to keep.
     if (!snapshotId || kept || link) return;
     writeTab({
-      search: searchInput,
+      search,
       cms70Only,
       comparison:
         tabSnapshot && tabParams && isReadyToCompare(tabParams)
           ? { snapshot_id: tabSnapshot, params: tabParams }
           : null,
     });
-  }, [snapshotId, kept, link, searchInput, cms70Only, tabSnapshot, tabParams]);
+  }, [snapshotId, kept, link, search, cms70Only, tabSnapshot, tabParams]);
   // After opening a comparison or starting over, move focus once its destination has rendered.
   useEffect(() => {
     if (!focusNext.current || (focusNext.current === "results-heading" && !linkNotice && !canAct))
@@ -952,7 +975,7 @@ export function App() {
                 field === "billing" || (field === "measure" && !!currentSelection?.explicitBilling),
               )
             }
-            ai={health.isError ? null : health.data?.data.ai}
+            ai={ai}
             onApplyInterpreted={(p, next) => {
               // An earlier search would keep listing procedures that have nothing to do with this one.
               setSearchInput("");
@@ -1113,6 +1136,7 @@ export function App() {
                     ),
                   );
               }}
+              aiOn={ai?.enabled}
               insuranceMode={activeCoverage ?? undefined}
               onInsuranceModeChange={setCoverageOverride}
               onRefreshSnapshot={refresh}
@@ -1126,7 +1150,7 @@ export function App() {
             catalogMs: base.data?.elapsedMs ?? null,
             compareMs: displayed?.elapsedMs ?? null,
           }}
-          ai={health.data?.data.ai}
+          ai={ai}
           brief={briefDiag.data?.data}
           coverageMode={activeCoverage}
         />

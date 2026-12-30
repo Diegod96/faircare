@@ -19,7 +19,7 @@ export function DiagnosticsDrawer({
   comparison: ComparisonResult | undefined;
   catalogSnapshotId: string | undefined;
   timings: Timings;
-  ai?: AiStatus;
+  ai?: AiStatus | null;
   brief?: Pick<BriefResponse, "mode" | "attempts">;
   coverageMode?: InsuranceMode | null;
 }) {
@@ -45,12 +45,20 @@ export function DiagnosticsDrawer({
         <dd>
           {ai?.enabled
             ? `${ai.provider}:${ai.model}${ai.is_local ? " (local endpoint)" : ""}`
-            : "off"}
+            : ai
+              ? "off"
+              : "unknown"}
         </dd>
         <dt>coverage_mode</dt>
         <dd>{coverageMode ?? "—"}</dd>
         <dt>brief_mode</dt>
-        <dd>{brief ? `${brief.mode} (attempts: ${brief.attempts})` : "—"}</dd>
+        <dd>
+          {!ai?.enabled
+            ? "not requested, computed in the page"
+            : brief
+              ? `${brief.mode} (attempts: ${brief.attempts})`
+              : "—"}
+        </dd>
         <dt>excluded_rows</dt>
         <dd>
           {excluded.reduce((total, e) => total + e.count, 0)}

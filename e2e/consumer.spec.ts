@@ -998,6 +998,10 @@ test("a reload keeps this tab's choices, and an opened link wins over them", asy
   await insurance.selectOption({ index: 1 });
   const payer = await insurance.inputValue();
   await search.fill("stay");
+  // The search is kept once typing pauses, like the search itself.
+  await expect
+    .poll(() => page.evaluate(() => sessionStorage.getItem("faircare-tab-choices")))
+    .toContain("stay");
   await page.reload();
   await expect(procedure).toHaveValue("MS-DRG|001");
   await expect(insurance).toHaveValue(payer);

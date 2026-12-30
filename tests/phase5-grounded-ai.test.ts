@@ -45,6 +45,7 @@ import {
 } from "../src/web/components/SearchControls.js";
 import { deriveInitialParams } from "../src/web/format.js";
 import { buildWorkedFixture, CPT_00100_QUERY } from "./fixtures/worked-comparison/build-fixture.js";
+import { comparePath, loadCorpus } from "./parity/fixture.js";
 
 const SNAP = "synthetic-worked-v1";
 const ANTHROPIC_ENV = { FAIRCARE_AI_MODEL: "anthropic:claude-haiku-5-5" };
@@ -1001,7 +1002,65 @@ describe("InterpretConfirmationPanel", () => {
 
 describe("BriefAndScripts with POST /api/brief", () => {
   const view = (query: CompareParams, client: QueryClient) =>
-    render(createElement(BriefAndScripts, { comparison, query, onRefreshSnapshot: noop }), client);
+    render(
+      createElement(BriefAndScripts, { comparison, query, aiOn: true, onRefreshSnapshot: noop }),
+      client,
+    );
+
+  // With AI off the page never asks for the brief, so its own text has to be the same.
+  const recorded = loadCorpus().responses;
+  const briefs = recorded.filter((r) => r.path === "/api/brief" && r.response.status === 200);
+  it("has every kind of recorded brief to compare with", () => expect(briefs).toHaveLength(5));
+  it.each(briefs)("shows the same text without asking as with the recorded $name", (r) => {
+    const { comparison_params: query, insurance_mode } = JSON.parse(r.body ?? "");
+    const compared = recorded.find((c) => c.path === comparePath(query))?.response;
+    expect(compared?.status).toBe(200);
+    const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity } } });
+    const show = (aiOn: boolean) =>
+      render(
+        createElement(BriefAndScripts, {
+          comparison: compared?.body as ComparisonResult,
+          query,
+          aiOn,
+          insuranceMode: insurance_mode,
+        }),
+        client,
+      );
+    const own = show(false);
+    const server = r.response.body as BriefResponse;
+    const key = briefQueryKey(query, server.snapshot_id, insurance_mode);
+    client.setQueryData(key, { data: server, elapsedMs: 1 });
+    expect(own).toBe(show(true));
+    // Proof that the second one came from the server: a changed brief shows.
+    const script_prompts = server.script_prompts.map((p) => ({ ...p, question: "Changed?" }));
+    client.setQueryData(key, { data: { ...server, script_prompts }, elapsedMs: 1 });
+    expect(show(true)).toContain("Changed?");
+    expect(show(false)).toBe(own);
+  });
+
+  it("says in the technical details when no brief was asked for", () => {
+    const drawer = (ai: AiStatus | null | undefined) =>
+      text(
+        render(
+          createElement(DiagnosticsDrawer, {
+            comparison,
+            catalogSnapshotId: SNAP,
+            timings: { catalogMs: 10, compareMs: 20 },
+            ai,
+          }),
+        ),
+      );
+    const off = drawer(getAiStatus({}));
+    expect(off).toContain("ai off");
+    expect(off).toContain("brief_mode not requested, computed in the page");
+    // The health check hasn't answered, or it failed.
+    for (const ai of [undefined, null]) {
+      expect(drawer(ai)).toContain("ai unknown");
+      expect(drawer(ai)).toContain("brief_mode not requested, computed in the page");
+    }
+    const on = drawer(getAiStatus({ FAIRCARE_AI_MODEL: "ollama:llama3.2" }));
+    expect(on).not.toContain("not requested");
+  });
 
   it("renders the server brief with its disclosure and no internals", async () => {
     const fetch = scriptedFetch([anthropic.ok("brief_selection", SELECTION)]);
@@ -1071,6 +1130,7 @@ describe("BriefAndScripts with POST /api/brief", () => {
       createElement(BriefAndScripts, {
         comparison,
         query: QUERY,
+        aiOn: true,
         insuranceMode: "self_pay",
         onInsuranceModeChange: noop,
         onRefreshSnapshot: noop,

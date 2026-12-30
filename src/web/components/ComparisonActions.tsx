@@ -7,7 +7,7 @@ import {
   friendlyError,
   SNAPSHOT_UPDATED_MESSAGE,
 } from "../api.js";
-import { formatDay } from "../format.js";
+import { formatDay, hasHospitals } from "../format.js";
 import { describeChoices, encodeComparison } from "../saved.js";
 import { ProvenanceDetails, provenanceQueryKey } from "./ProvenancePanel.js";
 import type { SaveResult } from "./SavedComparisons.js";
@@ -218,7 +218,7 @@ export function PrintDetails(props: Shown) {
         <Choices {...props} />
         {sources && <p>Data snapshot created: {formatDay(sources.created_at)}</p>}
       </section>
-      {c.price_cohort_n > 0 && (
+      {hasHospitals(c) && (
         <section className="space-y-2">
           <h2 className="section-heading">Price sources</h2>
           {sources ? (
