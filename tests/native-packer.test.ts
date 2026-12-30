@@ -746,6 +746,24 @@ describe("verifyNative", () => {
       },
     ],
     [
+      "fewer rates than its code sets have together",
+      "the code sets have more rates than the snapshot",
+      (_, { counts }) => {
+        counts.rates = 68;
+      },
+    ],
+    [
+      "a rate with another code's code set",
+      "a rate has another code's code set",
+      (dir) =>
+        // Excluded, so that no price has to agree.
+        editFile(
+          join(dir, "eligibility.ndjson"),
+          '["package_item","HCPCS:J0001"',
+          '["package_item","HCPCS:J0002"',
+        ),
+    ],
+    [
       "a file at another hospital in the comparison than in the provenance",
       "campuses and mappings differ",
       (dir) =>
@@ -915,6 +933,14 @@ describe("verifyNative", () => {
   it("knows every reason that the hard exclusions give, and no other", () => {
     const given = [...HARD_EXCLUSIONS_SQL.matchAll(/THEN '(\w+)'/g)].map(([, reason]) => reason);
     expect([...HARD_REASONS]).toEqual(given);
+  });
+
+  it("accepts as many rates as its code sets prove together", async () => {
+    const { root } = copy();
+    const least = deriveNative(root, DIGEST, (_, { counts }) => {
+      counts.rates = 69;
+    });
+    expect((await verifyNative(root, least)).counts.rates).toBe(69);
   });
 
   it("reads the manifest only once, with the checks of every other file", async () => {

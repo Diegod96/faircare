@@ -254,6 +254,7 @@ async function verifyFiles(files: OpenRelease) {
   const priceFields = NATIVE_COLUMNS.eligibility
     .slice(1, -1)
     .map((name) => (NATIVE_COLUMNS.prices as readonly string[]).indexOf(name));
+  const eligibleSignature = NATIVE_COLUMNS.eligibility.indexOf("code_set_signature");
   const signature = NATIVE_COLUMNS.prices.indexOf("code_set_signature");
   const mrf = NATIVE_COLUMNS.prices.indexOf("mrf_id");
   const choices = new Map<unknown, Set<unknown>>();
@@ -262,19 +263,25 @@ async function verifyFiles(files: OpenRelease) {
     choices.set(payer_canonical, plans.add(line_of_business));
   }
   const available = new Set<string>();
+  /** The most rates that one code gives each code set. */
+  const codeSets = new Map<string, number>();
   let memberships = 0;
   for (const [type, code, rateCount, eligibility, codeRights, prices] of entries) {
     const right = rights.get(JSON.stringify([type, code]));
     if (!right || JSON.stringify(right.blocks) !== JSON.stringify(codeRights)) {
       return fail("a code names the wrong rights");
     }
+    const codeSet = `${type}:${code}`;
     let rates = 0;
+    let inCodeSet = 0;
     let isAvailable = false;
     const eligible = new Map<string, number>();
     await readBlocks(files, "eligibility", eligibility, (rows) => {
       for (const row of rows) {
         const n = row.at(-1);
         rates += Number(n);
+        if (row[eligibleSignature] === codeSet) inCodeSet += Number(n);
+        else if (row[eligibleSignature] !== null) fail("a rate has another code's code set");
         // Any other rate has a real amount, which makes its code searchable.
         isAvailable ||= row[0] !== "sentinel_amount" && row[0] !== "missing_amount";
         const reachable = row[payer] !== null && row[payer + 1] !== null;
@@ -286,6 +293,8 @@ async function verifyFiles(files: OpenRelease) {
     // A rate counts once for each of its codes. How many rates have no code, the files cannot say.
     if (rates > manifest.counts.rates) fail("a code has more rates than the snapshot");
     memberships += rates;
+    // Two codes share a code set only if a colon in one's type makes them look the same.
+    if (inCodeSet > (codeSets.get(codeSet) ?? 0)) codeSets.set(codeSet, inCodeSet);
     const mrfs = new Set<unknown>();
     const priced = new Map<string, number>();
     await readBlocks(files, "prices", prices, (rows, i) => {
@@ -310,7 +319,7 @@ async function verifyFiles(files: OpenRelease) {
         }
         // As eligibility stores it.
         const fields = priceFields.map((column) =>
-          column === signature && row[column] !== `${type}:${code}` ? null : row[column],
+          column === signature && row[column] !== codeSet ? null : row[column],
         );
         add(priced, fields, row.at(-1));
       }
@@ -324,6 +333,10 @@ async function verifyFiles(files: OpenRelease) {
     right.priced = mrfs.size;
   }
   const { counts } = manifest;
+  // A rate has one code set at most, so these cannot overlap.
+  let distinct = 0;
+  for (const rates of codeSets.values()) distinct += rates;
+  if (distinct > counts.rates) fail("the code sets have more rates than the snapshot");
   if (counts.codes !== entries.length || counts.memberships !== memberships) {
     fail("the codes do not add up to the manifest's counts");
   }
