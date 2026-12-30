@@ -1143,12 +1143,14 @@ describe("ParetoChart", () => {
       [Math.log10(1046.9), Math.log10(1093.3)],
       [3 - 0.024, 3 + 0.024],
       [0, 9.5],
+      [Math.log10(9.99) - 0.00004, 1 + 0.00004],
     ];
     for (const [lo, hi] of cases) {
       const ts = logTicks(lo, hi);
       expect(ts.length).toBeGreaterThanOrEqual(2);
       expect(ts.length).toBeLessThanOrEqual(8);
       expect(new Set(ts).size).toBe(ts.length);
+      expect(ts).toEqual([...ts].sort((a, b) => a - b));
       for (const t of ts) {
         expect(Number.isFinite(t) && t > 0).toBe(true);
         expect(Math.log10(t)).toBeGreaterThanOrEqual(lo - 1e-6);

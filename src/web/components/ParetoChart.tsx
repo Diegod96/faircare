@@ -23,6 +23,7 @@ export const hospitalKey = (h: Pick<HospitalResult, "mrf_id" | "ccn">) => `${h.m
 
 const M = { l: 56, r: 28, t: 22, b: 28 };
 const PRICE_TICK_SPACING = 54;
+const SCORE_GAP = 8;
 
 type Rated = HospitalResult & { quality: QualityMeasure & { score_numeric: number } };
 type Scale = "linear" | "log";
@@ -98,7 +99,7 @@ export function logTicks(lo: number, hi: number): number[] {
       out.push(rounded);
     }
   }
-  return out;
+  return out.sort((a, b) => a - b);
 }
 
 /** One colour for every hospital, so colour only ever marks the selected one. */
@@ -292,13 +293,23 @@ export function ParetoChart(props: {
   const maxX = Math.max(...xs);
   const logAllowed = minX > 0;
   const scale: Scale = logAllowed ? scaleChoice : "linear";
-  const plotW = W - M.l - M.r;
+  const minY = Math.min(...ys);
+  const [y0Raw, y1] = pad(minY, Math.max(...ys));
+  const y0 = minY >= 0 ? Math.max(0, y0Raw) : y0Raw;
+  const y = (v: number) => {
+    const t = (v - y0) / (y1 - y0);
+    return H - M.b - (lowerBetter ? 1 - t : t) * (H - M.t - M.b);
+  };
+  const yTicks = yAxisTicks(y0, y1, q0.score_unit);
+  // Room for the longest score, which can have many decimals.
+  const left = Math.max(M.l, ...yTicks.map((t) => amountWidth(String(t)) + SCORE_GAP + 4));
+  const plotW = W - left - M.r;
 
   let x: (v: number) => number;
   let xTicks: number[];
   if (scale === "log") {
     const [lx0, lx1] = pad(Math.log10(minX), Math.log10(maxX));
-    x = (v) => M.l + ((Math.log10(v) - lx0) / (lx1 - lx0)) * plotW;
+    x = (v) => left + ((Math.log10(v) - lx0) / (lx1 - lx0)) * plotW;
     xTicks = [];
     for (const value of logTicks(lx0, lx1)) {
       const last = xTicks.at(-1);
@@ -311,31 +322,30 @@ export function ParetoChart(props: {
     const low = Math.floor(x0Raw / step) * step;
     const x0 = minX >= 0 ? Math.max(0, low) : low;
     const x1 = Math.ceil(x1Raw / step) * step;
-    x = (v) => M.l + ((v - x0) / (x1 - x0)) * plotW;
+    x = (v) => left + ((v - x0) / (x1 - x0)) * plotW;
     xTicks = stepTicks(x0, x1, step);
   }
-  const xTexts = formatUsdAxis(xTicks);
-  const xLabels = xTicks.map((value, i) => {
-    const text = xTexts[i] as string;
-    const half = amountWidth(text) / 2;
-    // A wide label at the right end stays inside the picture.
-    return { value, text, half, at: Math.min(x(value), W - half) };
-  });
-  // Amounts written in full can be too wide for every tick, so label every second one, or third.
-  const crowded = (all: typeof xLabels) =>
-    all.some((label, i) => {
-      const last = all[i - 1];
-      return last && label.at - label.half < last.at + last.half + AXIS_LABEL_GAP;
+  const axisLabels = (values: number[]) => {
+    const texts = formatUsdAxis(values);
+    const all = values.map((value, i) => {
+      const text = texts[i] as string;
+      const half = amountWidth(text) / 2;
+      // A wide label at the right end stays inside the picture.
+      return { value, text, half, at: Math.min(x(value), W - half) };
     });
-  let shownX = xLabels;
-  for (let every = 2; crowded(shownX); every++) shownX = xLabels.filter((_, i) => i % every === 0);
-  const minY = Math.min(...ys);
-  const [y0Raw, y1] = pad(minY, Math.max(...ys));
-  const y0 = minY >= 0 ? Math.max(0, y0Raw) : y0Raw;
-  const y = (v: number) => {
-    const t = (v - y0) / (y1 - y0);
-    return H - M.b - (lowerBetter ? 1 - t : t) * (H - M.t - M.b);
+    // Amounts written in full can be too wide for every tick, so label every second one, or third.
+    const crowded = (some: typeof all) =>
+      some.some((label, i) => {
+        const last = some[i - 1];
+        return last && label.at - label.half < last.at + last.half + AXIS_LABEL_GAP;
+      });
+    let shown = all;
+    for (let every = 2; crowded(shown); every++) shown = all.filter((_, i) => i % every === 0);
+    return shown;
   };
+  let shownX = axisLabels(xTicks);
+  // Without room for two round amounts, name the lowest and highest price instead.
+  if (shownX.length < 2 && maxX > minX) shownX = axisLabels([minX, maxX]);
 
   const distinguishable = c.quality_distinguishable;
   const frontier = rated
@@ -473,7 +483,7 @@ export function ParetoChart(props: {
         })
         .find(
           ({ box }) =>
-            box.x0 >= M.l + 2 &&
+            box.x0 >= left + 2 &&
             box.x1 <= W - 6 &&
             box.y0 >= M.t - 10 &&
             box.y1 <= H - M.b - 2 &&
@@ -567,20 +577,25 @@ export function ParetoChart(props: {
         {yAxisTicks(y0, y1, q0.score_unit).map((t) => (
           <g key={`y${t}`}>
             <line
-              x1={M.l}
+              x1={left}
               x2={W - M.r}
               y1={y(t)}
               y2={y(t)}
               strokeDasharray="2 5"
               className="stroke-slate-300 dark:stroke-slate-700"
             />
-            <text x={M.l - 8} y={y(t) + 4} textAnchor="end" className="fill-current text-xs">
+            <text
+              x={left - SCORE_GAP}
+              y={y(t) + 4}
+              textAnchor="end"
+              className="fill-current text-xs"
+            >
               {t}
             </text>
           </g>
         ))}
         <line
-          x1={M.l}
+          x1={left}
           x2={W - M.r}
           y1={H - M.b}
           y2={H - M.b}

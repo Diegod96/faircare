@@ -826,11 +826,13 @@ test("keeps the price axis readable when the chart narrows", async ({ page }) =>
   await checkAxis();
 });
 
-for (const { range, price, step } of [
+for (const { range, price, step, score = 0.0015 } of [
   { range: "$10 around $10,000", price: 10_000, step: 5 },
   { range: "$10 around $1,000,000", price: 1_000_000, step: 5 },
   { range: "a cent around $12", price: 12, step: 0.005 },
   { range: "$40,000", price: 20_000, step: 20_000 },
+  { range: "a cent below $10", price: 9.99, step: 0.005 },
+  { range: "a cent around $12, with long scores", price: 12, step: 0.005, score: 0.000002 },
 ]) {
   test(`gives close values their own axis labels: prices within ${range}`, async ({
     page,
@@ -849,7 +851,7 @@ for (const { range, price, step } of [
           quality: h.quality && {
             ...h.quality,
             score_raw: null,
-            score_numeric: 1.001 + i * 0.0015,
+            score_numeric: 1.001 + i * score,
             lower_estimate: null,
             higher_estimate: null,
           },
