@@ -30,6 +30,8 @@ import { loadManifest, type Snapshot } from "../src/server/manifest.js";
 import {
   type Block,
   type CodeEntry,
+  compareRanked,
+  HARD_REASONS,
   MAX_CODES_BYTES,
   NATIVE_FILES,
   NATIVE_FORMAT,
@@ -47,9 +49,13 @@ import { deriveNative, editFile, editJson, packSmall, readEntries } from "./nati
 import { answerCase, SNAPSHOT_DIR } from "./parity/fixture.js";
 import { CORPUS } from "./recorded.js";
 
-/** What a test does just before a rename, and the renames and syncs since it was last cleared. */
+/**
+ * What a test does just before a rename or a sync, and the renames, syncs and whole reads since it
+ * was last cleared.
+ */
 const disk = vi.hoisted(() => ({
   beforeRename: (_to: string) => {},
+  beforeSync: (_path: string | undefined) => {},
   done: [] as string[],
   paths: new Map<number, string>(),
 }));
@@ -62,7 +68,12 @@ vi.mock("node:fs", async (original) => {
       disk.paths.set(fd, String(args[0]));
       return fd;
     },
+    readFileSync: (...args: Parameters<typeof fs.readFileSync>) => {
+      disk.done.push(`read ${args[0]}`);
+      return fs.readFileSync(...args);
+    },
     fsyncSync: (fd: number) => {
+      disk.beforeSync(disk.paths.get(fd));
       fs.fsyncSync(fd);
       disk.done.push(`sync ${disk.paths.get(fd)}`);
     },
@@ -191,6 +202,22 @@ describe("packNative", () => {
     expect(disk.done.slice(-2)).toEqual([`rename ${join(root, DIGEST)}`, `sync ${root}`]);
   });
 
+  it("syncs the release root on a retry after that sync failed", async () => {
+    const root = temp();
+    disk.beforeSync = (path) => {
+      if (path === root) throw new Error("the disk failed");
+    };
+    try {
+      await expect(packSmall(loadManifest(SNAPSHOT_DIR), root)).rejects.toThrow("the disk failed");
+    } finally {
+      disk.beforeSync = () => {};
+    }
+    expect(readdirSync(root)).toEqual([DIGEST]);
+    disk.done = [];
+    expect(await packSmall(loadManifest(SNAPSHOT_DIR), root)).toBe(DIGEST);
+    expect(disk.done.at(-1)).toBe(`sync ${root}`);
+  });
+
   it("refuses codes.ndjson over its own limit", async () => {
     vi.resetModules();
     vi.doMock("../src/server/native-format.js", async (original) => {
@@ -291,6 +318,19 @@ describe("packNative", () => {
     expect(readdirSync(root)).toEqual([]);
   });
 
+  it("rejects amounts with fractions of a cent, however their column is capitalized", async () => {
+    const snapshot = await snapshotWith({
+      rates: `SELECT * RENAME (amount_usd AS AMOUNT_USD) FROM (
+        SELECT * REPLACE (CASE WHEN item_id = 'N3' THEN 85.005 ELSE amount_usd END::DECIMAL(15,3)
+          AS amount_usd) FROM rates)`,
+    });
+    const root = temp();
+    await expect(packSmall(snapshot, root)).rejects.toThrow(
+      "rates.AMOUNT_USD is DECIMAL(15,3), not DECIMAL(14,2)",
+    );
+    expect(readdirSync(root)).toEqual([]);
+  });
+
   it("rejects prices that do not match the catalog lists receipt", async () => {
     const dir = temp();
     cpSync(SNAPSHOT_DIR, dir, { recursive: true });
@@ -381,6 +421,18 @@ describe("packNative", () => {
     expect(counts.codes).toBeGreaterThan(0);
     expect(files["prices.ndjson"]).toEqual({ bytes: 0, sha256: sha256Hex("") });
   });
+});
+
+it("packs prices without a payer, which count in the search but are not stored", async () => {
+  const root = temp();
+  const snapshot = await snapshotWith({
+    rates: "SELECT * REPLACE (NULL::VARCHAR AS payer_canonical) FROM rates",
+  });
+  const digest = await packSmall(snapshot, root);
+  const json = (name: string) => JSON.parse(readFileSync(join(root, digest, name), "utf8"));
+  expect(json("pickers.json").payers).toEqual([]);
+  expect(readEntries(join(root, digest)).flatMap(([, , , , , prices]) => prices)).toEqual([]);
+  expect(json("search.json").rows).toContainEqual(["CPT", "00600", expect.any(String), 1, 0]);
 });
 
 describe("a snapshot from before some columns", () => {
@@ -696,6 +748,86 @@ describe("verifyNative", () => {
       },
     ],
     [
+      "fewer rates than its code sets have together",
+      "the code sets have more rates than the snapshot",
+      (_, { counts }) => {
+        counts.rates = 68;
+      },
+    ],
+    [
+      "a rate with another code's code set",
+      "a rate has another code's code set",
+      (dir) =>
+        // Excluded, so that no price has to agree.
+        editFile(
+          join(dir, "eligibility.ndjson"),
+          '["package_item","HCPCS:J0001"',
+          '["package_item","HCPCS:J0002"',
+        ),
+    ],
+    [
+      "a file at another hospital in the comparison than in the provenance",
+      "campuses and mappings differ",
+      (dir) =>
+        editJson(dir, "sources.json", ({ campuses }) => {
+          const [m1, m5] = ["M1", "M5"].map((id) => campuses.find(({ mrf_id }) => mrf_id === id));
+          Object.assign(m5 ?? {}, { ...m1, mrf_id: "M5" });
+        }),
+    ],
+    [
+      "a hospital that only the provenance names",
+      "campuses and mappings differ",
+      (dir) =>
+        editJson(dir, "sources.json", (value) => {
+          value.campuses = value.campuses.filter(({ mrf_id }) => mrf_id !== "M5");
+        }),
+    ],
+    [
+      "a hospital with another name in the comparison than in the provenance",
+      "a hospital has two names",
+      (dir) =>
+        editJson(dir, "sources.json", ({ campuses }) => {
+          for (const campus of campuses) if (campus.mrf_id === "M5") campus.hospital_name = "Other";
+        }),
+    ],
+    [
+      "a hard exclusion that no rule gives",
+      "A block has the wrong rows",
+      (dir) =>
+        editFile(
+          join(dir, "eligibility.ndjson"),
+          '["package_item","HCPCS:J0001"',
+          '["package_ite?","HCPCS:J0001"',
+        ),
+    ],
+    ...[
+      ["more files than have its rights", "CPT:00600", 999],
+      ["fewer files than have its prices", "CPT:00200", 5],
+    ].map(([name, code, files]): [string, string, (dir: string) => void] => [
+      `a searchable code with ${name}`,
+      "a searchable code has an impossible number of files",
+      (dir) =>
+        editJson(dir, "search.json", ({ rows }) => {
+          for (const row of rows) if (`${row[0]}:${row[1]}` === code) row[3] = Number(files);
+          rows.sort(compareRanked);
+        }),
+    ]),
+    [
+      "no payer to choose",
+      "a payer with prices cannot be chosen",
+      (dir) => editJson(dir, "pickers.json", ({ payers }) => void payers.splice(0)),
+    ],
+    [
+      "a payer to choose without one of its plan types",
+      "a payer with prices cannot be chosen",
+      (dir) =>
+        editJson(dir, "pickers.json", ({ payers }) => {
+          for (const payer of payers) {
+            if (payer.payer_canonical === "self_pay") payer.line_of_business = "commercial";
+          }
+        }),
+    ],
+    [
       "a wrong membership total",
       "the codes do not add up to the manifest's counts",
       (_, { counts }) => void counts.memberships++,
@@ -780,6 +912,53 @@ describe("verifyNative", () => {
   ])("rejects %s, although every hash is right", async (_, message, edit) => {
     const { root } = copy();
     await expect(verifyNative(root, deriveNative(root, DIGEST, edit))).rejects.toThrow(message);
+  });
+
+  it("rejects the reserved amount as a price, although every hash is right", async () => {
+    const { root } = copy();
+    const price = ',"M5",8500,1]\n';
+    let changed = 0;
+    const digest = deriveNative(
+      root,
+      DIGEST,
+      () => {},
+      (data) => {
+        const text = data.toString();
+        if (text.includes(price)) changed++;
+        return deflateSync(text.replace(price, `,"M5",${POLICY.sentinel_amount_usd}00,1]\n`));
+      },
+    );
+    expect(changed).toBe(1);
+    await expect(verifyNative(root, digest)).rejects.toThrow("A block has the wrong rows");
+  });
+
+  it("knows every reason that the hard exclusions give, and no other", () => {
+    const given = [...HARD_EXCLUSIONS_SQL.matchAll(/THEN '(\w+)'/g)].map(([, reason]) => reason);
+    expect([...HARD_REASONS]).toEqual(given);
+  });
+
+  it("accepts as many rates as its code sets prove together", async () => {
+    const { root } = copy();
+    const least = deriveNative(root, DIGEST, (_, { counts }) => {
+      counts.rates = 69;
+    });
+    expect((await verifyNative(root, least)).counts.rates).toBe(69);
+  });
+
+  it("reads the manifest only once, with the checks of every other file", async () => {
+    disk.done = [];
+    await verifyNative(packed, DIGEST);
+    expect(disk.done).toEqual([]);
+  });
+
+  it("refuses a manifest that is not in its exact form, and loads none of it", async () => {
+    const { root, dir } = copy();
+    const text = JSON.stringify(JSON.parse(readFileSync(join(dir, "manifest.json"), "utf8")));
+    writeFileSync(join(dir, "manifest.json"), text);
+    renameSync(dir, join(root, sha256Hex(text)));
+    const inexact = "the manifest is not in its exact form";
+    await expect(verifyNative(root, sha256Hex(text))).rejects.toThrow(inexact);
+    await expect(loadNative(memoryCatalog(), root, sha256Hex(text))).rejects.toThrow(inexact);
   });
 
   it("accepts codes without prices", async () => {

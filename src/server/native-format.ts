@@ -42,6 +42,8 @@ export const MAX_CODES_BYTES = 256 * MiB;
  * row: 9.5 million rows in December 2026. Only a row that is larger by itself exceeds the bytes.
  */
 export const NATIVE_LIMITS = { block_rows: 16_384, block_bytes: 4 * MiB };
+/** Separate reads at once. The usual 25 results of a search are in up to 25 blocks: one round trip. */
+const MAX_BATCH_READS = 25;
 /** Everything one request may read from files and the catalog. Blocks count as inflated. */
 export const MAX_REQUEST_BYTES = 256 * MiB;
 /**
@@ -95,22 +97,32 @@ export const NATIVE_COLUMNS = {
 export type BlockFile = keyof typeof NATIVE_COLUMNS;
 export const BLOCK_FILES = Object.keys(NATIVE_COLUMNS) as BlockFile[];
 
-type ColumnType = "text" | "text?" | "integer" | "whole" | "count" | "object";
+/** What `HARD_EXCLUSIONS_SQL` gives, in its order. That is in a module that loads DuckDB. */
+export const HARD_REASONS: ReadonlySet<string> = new Set([
+  ...["sentinel_amount", "missing_amount", "low_volume_allowed_amount", "package_item"],
+]);
+/** Stands for no price, so a hard rule excludes it. */
+const SENTINEL_CENTS = POLICY.sentinel_amount_usd * 100;
+
+type ColumnType = "text" | "text?" | "reason?" | "cents" | "whole" | "count" | "object";
 const COLUMN_TYPES: Record<BlockFile, ColumnType[]> = {
-  prices: ["text", "text", ...Array(8).fill("text?"), "text", "integer", "count"],
-  eligibility: [...Array(11).fill("text?"), "count"],
+  prices: ["text", "text", ...Array(8).fill("text?"), "text", "cents", "count"],
+  eligibility: ["reason?", ...Array(10).fill("text?"), "count"],
   rights: ["text", "text", "text", "text?", "text", "text"],
   lists: ["text", "text", "object"],
 };
 /** Of search.json: a `SearchRow`. */
 const SEARCH_TYPES: ColumnType[] = ["text", "text", "text?", "whole", "whole"];
 function hasType(value: unknown, type: ColumnType | undefined) {
-  if (typeof value === "string") return type === "text" || type === "text?";
-  if (value === null) return type === "text?";
+  if (typeof value === "string") {
+    return type === "text" || type === "text?" || (type === "reason?" && HARD_REASONS.has(value));
+  }
+  if (value === null) return type === "text?" || type === "reason?";
   if (type === "object") return typeof value === "object";
   if (!Number.isSafeInteger(value)) return false;
   if (type === "whole") return Number(value) >= 0;
-  return type === "integer" || (type === "count" && Number(value) > 0);
+  if (type === "cents") return value !== SENTINEL_CENTS;
+  return type === "count" && Number(value) > 0;
 }
 
 /** A plain loop without a schema, because a request can read a million rows. */
@@ -450,9 +462,10 @@ function inflate(data: Buffer, maxOutputLength: number) {
 
 /**
  * Reads the named blocks from one opened file, verifies each in full and hands it over, in order.
- * They are read in batches of at most `MAX_BLOCK_BYTES` as stored: neighbours in one read, and a
- * batch's reads side by side. `use` gets one block's rows and inflated size, and they are dropped
- * before the next is inflated. Nothing may be answered until this returns: a later block can fail.
+ * They are read in batches of at most `MAX_BLOCK_BYTES` as stored and `MAX_BATCH_READS` reads:
+ * neighbours in one read, and a batch's reads side by side. `use` gets one block's rows and
+ * inflated size, and they are dropped before the next is inflated. Nothing may be answered until
+ * this returns: a later block can fail.
  */
 export async function readBlocks(
   { location, manifest, open = readFrom }: Files,
@@ -475,10 +488,11 @@ export async function readBlocks(
           throw new ReleaseUnavailableError("A block exceeds the release limits");
         }
         if (size > 0 && size + bytes > MAX_BLOCK_BYTES) break;
-        size += bytes;
         const last = batch.at(-1);
         if (last && last.offset + last.bytes === offset) last.bytes += bytes;
-        else batch.push({ offset, bytes });
+        else if (batch.length < MAX_BATCH_READS) batch.push({ offset, bytes });
+        else break;
+        size += bytes;
       }
       const first = next;
       const parts = await all(batch.map(({ offset, bytes }) => read(offset, bytes)));

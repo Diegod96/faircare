@@ -3,7 +3,7 @@
  * Publication works as in docs/release-parity.md#publication, on tables of its own.
  */
 import { createHash } from "node:crypto";
-import { lstatSync, readdirSync, readFileSync } from "node:fs";
+import { lstatSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import {
   BLOCK_FILES,
@@ -19,6 +19,7 @@ import {
   MAX_NODE_BYTES,
   NATIVE_COLUMNS,
   NATIVE_FILES,
+  type NativeJson,
   type NativeManifest,
   NODES_DIGEST_SQL,
   nativeManifestText,
@@ -68,7 +69,10 @@ async function readManifest(location: Location) {
     (read, size) => read(0, size),
   );
   // Before decoding, which can repair invalid bytes.
-  return parseNativeManifest(verified(data, location.digest).toString("utf8"), location.digest);
+  const text = verified(data, location.digest).toString("utf8");
+  const manifest = parseNativeManifest(text, location.digest);
+  if (text !== nativeManifestText(manifest)) fail("the manifest is not in its exact form");
+  return manifest;
 }
 
 /** The catalog the release's code entries build, if it is the one its manifest names. */
@@ -159,19 +163,29 @@ function compareRights(a: unknown[], b: unknown[]) {
   return compareText(String(a[i]), String(b[i]));
 }
 
+/** Both name the hospitals of each file, one for comparisons and one for provenance. */
+function checkHospitals({ campuses, mappings }: NativeJson["sources.json"]) {
+  const pairs = (list: { mrf_id: string; ccn: string }[]) =>
+    JSON.stringify([...new Set(list.map((m) => JSON.stringify([m.mrf_id, m.ccn])))].sort());
+  if (pairs(campuses) !== pairs(mappings)) fail("campuses and mappings differ");
+  const names = new Map<string, string>();
+  for (const { ccn, hospital_name } of [...campuses, ...mappings]) {
+    if (hospital_name === null) continue;
+    if ((names.get(ccn) ?? hospital_name) !== hospital_name) fail("a hospital has two names");
+    names.set(ccn, hospital_name);
+  }
+}
+
 /**
  * Rechecks every hash, block, count and reference on disk, and that the prices of each code are
- * exactly the eligible rates counted for it. Throws on the first fault. Descriptions, billing
- * choices, quality and sources are covered by their hashes and shape only: the packer copies them
- * from the reference.
+ * exactly the eligible rates counted for it. Throws on the first fault. The other values of
+ * descriptions, billing choices, quality and sources are covered by their hashes and shape only: the
+ * packer copies them from the reference.
  */
 export async function verifyNative(root: string, digest: string): Promise<NativeManifest> {
   const location = { root, digest };
   const manifest = await readManifest(location);
   const dir = join(root, digest);
-  if (readFileSync(join(dir, "manifest.json"), "utf8") !== nativeManifestText(manifest)) {
-    fail("the manifest is not in its exact form");
-  }
   const expected = ["manifest.json", ...NATIVE_FILES].sort().join();
   if (readdirSync(dir).sort().join() !== expected) fail("unexpected or missing files");
   for (const name of NATIVE_FILES) {
@@ -192,9 +206,12 @@ async function verifyFiles(files: OpenRelease) {
   const { entries } = await readTree(location, manifest);
   const codeTypes = await readJson(files, "code-types.json");
   const search = await readJson(files, "search.json");
-  const { sources } = await readJson(files, "sources.json");
+  const hospitals = await readJson(files, "sources.json");
   const firstCodes = await readJson(files, "first-codes.json");
-  for (const name of ["pickers.json", "quality.json"] as const) await readJson(files, name);
+  const { payers } = await readJson(files, "pickers.json");
+  await readJson(files, "quality.json");
+  const { sources } = hospitals;
+  checkHospitals(hospitals);
   const named: Record<BlockFile, readonly unknown[][]> = {
     prices: entries.flatMap((e) => e[5]),
     eligibility: entries.flatMap((e) => e[3]),
@@ -210,7 +227,7 @@ async function verifyFiles(files: OpenRelease) {
   // in the reference's order, so the first ones of each file are those its capped list starts with.
   const firstRights = new Map(sources.map(({ mrf_id }) => [mrf_id, [] as unknown[][]]));
   if (firstRights.size !== sources.length) fail("a source is repeated");
-  const rights = new Map<string, { blocks: Block[]; mrfs: Set<unknown> }>();
+  const rights = new Map<string, { blocks: Block[]; mrfs: Set<unknown>; priced: number }>();
   let last: unknown[] | undefined;
   for (const [type, blocks] of codeTypes) {
     await readBlocks(files, "rights", blocks, (rows, i) => {
@@ -220,7 +237,7 @@ async function verifyFiles(files: OpenRelease) {
         if (last && compareRights(last, row) >= 0) fail("rights are repeated or out of order");
         last = row;
         const key = JSON.stringify([row[0], row[1]]);
-        const found = rights.get(key) ?? { blocks: [], mrfs: new Set() };
+        const found = rights.get(key) ?? { blocks: [], mrfs: new Set(), priced: 0 };
         rights.set(key, found);
         if (found.blocks.at(-1) !== block) found.blocks.push(block);
         found.mrfs.add(row[5]);
@@ -237,22 +254,34 @@ async function verifyFiles(files: OpenRelease) {
   const priceFields = NATIVE_COLUMNS.eligibility
     .slice(1, -1)
     .map((name) => (NATIVE_COLUMNS.prices as readonly string[]).indexOf(name));
+  const eligibleSignature = NATIVE_COLUMNS.eligibility.indexOf("code_set_signature");
   const signature = NATIVE_COLUMNS.prices.indexOf("code_set_signature");
   const mrf = NATIVE_COLUMNS.prices.indexOf("mrf_id");
+  const choices = new Map<unknown, Set<unknown>>();
+  for (const { payer_canonical, line_of_business } of payers) {
+    const plans = choices.get(payer_canonical) ?? new Set();
+    choices.set(payer_canonical, plans.add(line_of_business));
+  }
   const available = new Set<string>();
+  /** The most rates that one code gives each code set. */
+  const codeSets = new Map<string, number>();
   let memberships = 0;
   for (const [type, code, rateCount, eligibility, codeRights, prices] of entries) {
     const right = rights.get(JSON.stringify([type, code]));
-    if (JSON.stringify(right?.blocks) !== JSON.stringify(codeRights)) {
-      fail("a code names the wrong rights");
+    if (!right || JSON.stringify(right.blocks) !== JSON.stringify(codeRights)) {
+      return fail("a code names the wrong rights");
     }
+    const codeSet = `${type}:${code}`;
     let rates = 0;
+    let inCodeSet = 0;
     let isAvailable = false;
     const eligible = new Map<string, number>();
     await readBlocks(files, "eligibility", eligibility, (rows) => {
       for (const row of rows) {
         const n = row.at(-1);
         rates += Number(n);
+        if (row[eligibleSignature] === codeSet) inCodeSet += Number(n);
+        else if (row[eligibleSignature] !== null) fail("a rate has another code's code set");
         // Any other rate has a real amount, which makes its code searchable.
         isAvailable ||= row[0] !== "sentinel_amount" && row[0] !== "missing_amount";
         const reachable = row[payer] !== null && row[payer + 1] !== null;
@@ -264,6 +293,9 @@ async function verifyFiles(files: OpenRelease) {
     // A rate counts once for each of its codes. How many rates have no code, the files cannot say.
     if (rates > manifest.counts.rates) fail("a code has more rates than the snapshot");
     memberships += rates;
+    // Two codes share a code set only if a colon in one's type makes them look the same.
+    if (inCodeSet > (codeSets.get(codeSet) ?? 0)) codeSets.set(codeSet, inCodeSet);
+    const mrfs = new Set<unknown>();
     const priced = new Map<string, number>();
     await readBlocks(files, "prices", prices, (rows, i) => {
       const [, , , , ...[firstPayer, firstBusiness, lastPayer, lastBusiness]] = prices[
@@ -277,10 +309,17 @@ async function verifyFiles(files: OpenRelease) {
         ) {
           fail("a price is outside its block's payers");
         }
-        if (!right?.mrfs.has(row[mrf])) fail("rights miss the file of a price");
+        if (!mrfs.has(row[mrf])) {
+          if (!right.mrfs.has(row[mrf])) fail("rights miss the file of a price");
+          mrfs.add(row[mrf]);
+        }
+        // As `SELECTABLE_PAYER` has it: a payer without a name of its own is stored but not offered.
+        if (!choices.get(row[0])?.has(row[1]) && !String(row[0]).startsWith("unmapped:")) {
+          fail("a payer with prices cannot be chosen");
+        }
         // As eligibility stores it.
         const fields = priceFields.map((column) =>
-          column === signature && row[column] !== `${type}:${code}` ? null : row[column],
+          column === signature && row[column] !== codeSet ? null : row[column],
         );
         add(priced, fields, row.at(-1));
       }
@@ -291,8 +330,13 @@ async function verifyFiles(files: OpenRelease) {
     ) {
       fail("a code's prices are not its eligible rates");
     }
+    right.priced = mrfs.size;
   }
   const { counts } = manifest;
+  // A rate has one code set at most, so these cannot overlap.
+  let distinct = 0;
+  for (const rates of codeSets.values()) distinct += rates;
+  if (distinct > counts.rates) fail("the code sets have more rates than the snapshot");
   if (counts.codes !== entries.length || counts.memberships !== memberships) {
     fail("the codes do not add up to the manifest's counts");
   }
@@ -302,7 +346,6 @@ async function verifyFiles(files: OpenRelease) {
   }
 
   // Every searchable code is in the catalog, and exactly its block holds its billing choices, once.
-  const known = new Set(entries.map(([type, code]) => JSON.stringify([type, code])));
   const wanted = new Map(search.rows.map((row) => [JSON.stringify([row[0], row[1]]), row[4]]));
   if (wanted.size !== search.rows.length) fail("a searchable code is repeated");
   let unclaimed = 0;
@@ -318,10 +361,17 @@ async function verifyFiles(files: OpenRelease) {
   if (unclaimed > 0) fail("billing choices are repeated or belong to no searchable code");
   for (const [type, code] of search.rows) {
     const key = JSON.stringify([type, code]);
-    if (!known.has(key)) fail("a searchable code is not in the catalog");
+    if (!rights.has(key)) fail("a searchable code is not in the catalog");
     available.delete(key);
   }
   if (available.size > 0) fail("a code with real amounts is not searchable");
+  for (const [type, code, , mrfCount] of search.rows) {
+    const { priced = 0, mrfs } = rights.get(JSON.stringify([type, code])) ?? {};
+    // It counts every real amount, also of rates that a rule excludes or that name no payer.
+    if (mrfCount < priced || mrfCount > (mrfs?.size ?? 0)) {
+      fail("a searchable code has an impossible number of files");
+    }
+  }
   for (let i = 1; i < search.rows.length; i++) {
     const [before, after] = [search.rows[i - 1], search.rows[i]] as [SearchRow, SearchRow];
     if (compareRanked(before, after) >= 0) fail("the searchable codes are out of order");
