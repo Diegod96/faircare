@@ -117,9 +117,41 @@ export const rankTied = (h: HospitalResult, all: readonly HospitalResult[]) =>
 const usdFormat = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
 const usd = (n: number) => usdFormat.format(n);
 
-/** Medians are exact to a tenth of a cent, but their difference as floats is not. */
-const spreadUsd = (low: HospitalResult, high: HospitalResult) =>
-  (Math.round(high.mrf_median_usd * 1000) - Math.round(low.mrf_median_usd * 1000)) / 1000;
+type Median = Pick<HospitalResult, "mrf_median_usd">;
+type ShownAmount = readonly [mills: number, digits: 2 | 3];
+
+/**
+ * A median as shown, in tenths of a cent: to the cent, and with a third decimal only if another
+ * median in the comparison differs but would look the same.
+ */
+function shownMedian(median: number, all: readonly Median[]): ShownAmount {
+  const mills = (usd: number) => Math.round(usd * 1000);
+  const toCent = (m: number) => Math.round(m / 10) * 10;
+  const exact = mills(median);
+  const cent = toCent(exact);
+  const looksLikeAnother = all.some(({ mrf_median_usd }) => {
+    const other = mills(mrf_median_usd);
+    return other !== exact && toCent(other) === cent;
+  });
+  return looksLikeAnother ? [exact, 3] : [cent, 2];
+}
+const millsFormat = new Intl.NumberFormat("en-US", {
+  style: "currency",
+  currency: "USD",
+  minimumFractionDigits: 3,
+});
+const formatShown = ([mills, digits]: ShownAmount) =>
+  (digits === 3 ? millsFormat : usdFormat).format(mills / 1000);
+
+/** "$100.01", or "$100.005" if another median in `all` differs but would also be "$100.01". */
+export const formatMedianUsd = (median: number, all: readonly Median[]) =>
+  formatShown(shownMedian(median, all));
+
+/** The difference of the two medians as shown, so that it always fits them. */
+function formatSpread(low: number, high: number, all: readonly Median[]) {
+  const [from, to] = [shownMedian(low, all), shownMedian(high, all)];
+  return formatShown([to[0] - from[0], from[1] === 3 || to[1] === 3 ? 3 : 2]);
+}
 
 const ID = {
   priceLow: "claim:price_low",
@@ -311,6 +343,7 @@ export function buildBriefClaims(
   const last = all[all.length - 1] as HospitalResult;
   const lowest = all.filter((h) => h.mrf_median_usd === first.mrf_median_usd);
   const highest = all.filter((h) => h.mrf_median_usd === last.mrf_median_usd);
+  const median = (h: HospitalResult) => formatMedianUsd(h.mrf_median_usd, all);
   const single = <T>(xs: readonly T[]) => (new Set(xs).size === 1 ? (xs[0] as T) : null);
   const label = comparison.hospitals[0]?.quality?.measure_label ?? query.measure_id;
 
@@ -345,7 +378,7 @@ export function buildBriefClaims(
         claim({
           id: ID.priceLow,
           kind: "price_low",
-          text: `Lowest median ${basis} among ${files}: ${joinNames(lowest)} at ${usd(first.mrf_median_usd)}.`,
+          text: `Lowest median ${basis} among ${files}: ${joinNames(lowest)} at ${median(first)}.`,
           ccn: single(lowest.map((h) => h.ccn)),
           mrf_id: single(lowest.map((h) => h.mrf_id)),
           required_comparison_fact: true,
@@ -357,8 +390,8 @@ export function buildBriefClaims(
           kind: "price_high",
           text:
             `Highest median ${basis} among ${files}: ${joinNames(highest)} at ` +
-            `${usd(last.mrf_median_usd)}, a spread of ${usd(spreadUsd(first, last))} ` +
-            `from the lowest (${usd(first.mrf_median_usd)}).`,
+            `${median(last)}, a spread of ${formatSpread(first.mrf_median_usd, last.mrf_median_usd, all)} ` +
+            `from the lowest (${median(first)}).`,
           ccn: single(highest.map((h) => h.ccn)),
           mrf_id: single(highest.map((h) => h.mrf_id)),
           required_comparison_fact: true,
@@ -512,7 +545,7 @@ function describeHospital(
   const parts = [
     (unranked
       ? `${h.hospital_name}: published ${basis} amounts across unconfirmed ${unconfirmed} `
-      : `${h.hospital_name}: median ${basis} ${usd(h.mrf_median_usd)} `) +
+      : `${h.hospital_name}: median ${basis} ${formatMedianUsd(h.mrf_median_usd, all)} `) +
       `(range ${usd(h.mrf_min_usd)}–${usd(h.mrf_max_usd)} across ${h.eligible_row_count} eligible rate${h.eligible_row_count === 1 ? "" : "s"})`,
   ];
   if (!unranked && h.price_percentile_rank !== null && comparison.price_cohort_n >= 2) {

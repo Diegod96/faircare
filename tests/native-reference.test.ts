@@ -590,20 +590,30 @@ describe("prices that a brief could describe wrongly", () => {
     TIMEOUT,
   );
 
-  it(
-    "subtracts half cents exactly",
-    async () => {
+  it.each([
+    [[["100.00"], ["100.00", "100.01"]], "$100.00", "$100.01", "$0.01"],
+    // Both would be $100.01.
+    [[["100.00", "100.01"], ["100.01"]], "$100.005", "$100.010", "$0.005"],
+    [[["100.00", "100.01"], ["200.00"]], "$100.01", "$200.00", "$99.99"],
+  ])(
+    "shows amounts and a spread that fit each other: %j",
+    async ([one, two], low, high, spread) => {
       const codes = [{ type: "CPT", code: "00777" }];
-      const { text } = await answers(
+      const { claims, text } = await answers(
         withItems([
-          { mrf: "M1", codes, amounts: ["100.00"] },
-          { mrf: "M3", codes, amounts: ["100.00", "100.01"] },
+          { mrf: "M1", codes, amounts: one ?? [] },
+          { mrf: "M3", codes, amounts: two ?? [] },
         ]),
         { ...CPT_00200, billing_code: "00777" },
       );
+      expect(text("price_low")).toContain(` at ${low}.`);
       expect(text("price_high")).toContain(
-        "at $100.01, a spread of $0.01 from the lowest ($100.00).",
+        ` at ${high}, a spread of ${spread} from the lowest (${low}).`,
       );
+      const summaries = claims.filter((c) => c.kind === "hospital_summary").map((c) => c.text);
+      for (const amount of [low, high]) {
+        expect(summaries.some((t) => t.includes(`median negotiated rate ${amount} `))).toBe(true);
+      }
     },
     TIMEOUT,
   );
