@@ -32,6 +32,7 @@ import {
   interpretQueryApi,
   SNAPSHOT_UPDATED_MESSAGE,
 } from "../src/web/api.js";
+import { PrintDetails } from "../src/web/components/ComparisonActions.js";
 import { DiagnosticsDrawer } from "../src/web/components/DiagnosticsDrawer.js";
 import { FinancialAidGate, HospitalList } from "../src/web/components/HospitalList.js";
 import { HospitalMap } from "../src/web/components/HospitalMap.js";
@@ -706,6 +707,21 @@ describe("frozen consumer states", () => {
     expect(packaged).not.toMatch(/widen the match|don't match exactly/);
   });
 
+  it.each([
+    [1, "1 hospital price file matched, but it isn't linked to a hospital"],
+    [3, "3 hospital price files matched, but none is linked to a hospital"],
+  ])("State 1: says so when none of %i matched price files belongs to a hospital", (n, said) => {
+    const c = comparison({ price_cohort_n: n, cohort_p25: 75, cohort_p50: 75, cohort_p75: 75 });
+    const out = view(c);
+    expect(text(out)).toContain(said);
+    expect(out.match(/role="status"/g)).toHaveLength(1);
+    // Nothing empty, and no price that belongs to nobody shown.
+    expect(out).not.toMatch(/hospitals-heading|chart-heading|map-heading|Comparison summary/);
+    expect(text(out)).not.toMatch(/No comparable prices found|\$75|Only one hospital price file/);
+    const paper = createElement(PrintDetails, { comparison: c, query: IBX });
+    expect(text(html(paper))).not.toContain("Price sources");
+  });
+
   it("State 2: a single price source has percentile N/A and no comparative price claims", () => {
     const c = comparison({
       price_cohort_n: 1,
@@ -852,12 +868,18 @@ describe("Hospital evidence", () => {
   it("explains unranked prices without claiming that only the units differ", () => {
     // The server also leaves prices unranked when one code covers different drugs.
     const c = ratedComparison(false, { cohort_p50: null });
-    const reason = "The drugs or their units differ or are missing.";
+    const reason = "Drugs, drug quantities or unit types differ or are missing.";
     expect(publishedAmount(hospital("990101", 1000), true)).toBe(
-      `Published amounts: $900.00–$1,100.00. ${reason} No unit conversion.`,
+      `Published amounts: $900.00–$1,100.00. ${reason} No unit conversion was made.`,
     );
     const chart = createElement(ParetoChart, { comparison: c, selectedKey: null, onSelect: noop });
     expect(text(html(chart))).toContain(reason);
+
+    // Accepting any code set can mix drugs without any unit being relaxed.
+    const note = `${reason} Prices are shown as published, without converting them`;
+    const relaxed = { ...c, policy_tier: "relaxed", relaxed_dimensions: ["code_set_signature"] };
+    expect(text(view(relaxed as ComparisonResult))).toContain(note);
+    expect(text(view({ ...relaxed, cohort_p50: 1500 } as ComparisonResult))).not.toContain(note);
   });
 
   it("shows quality units once, plus scope and period in printable rows", () => {

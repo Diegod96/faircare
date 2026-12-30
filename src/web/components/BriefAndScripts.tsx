@@ -95,7 +95,8 @@ function ClaimList({
 
 /**
  * Brief + approved call scripts for the one displayed comparison. The deterministic baseline
- * renders immediately; the server brief (`POST /api/brief`) replaces it once it arrives.
+ * renders immediately. With AI off the server would only repeat it, so `POST /api/brief` is asked
+ * for, and replaces it, only while AI is on.
  */
 export function BriefAndScripts({
   comparison,
@@ -137,9 +138,12 @@ export function BriefAndScripts({
   });
   const server = aiOn ? brief.data?.data : undefined;
   const claims = server?.claims ?? buildBriefClaims(comparison, query);
-  // The "No comparable prices found" box already says there are none.
+  // The notice above already says there are no prices to show.
   const main = claims.filter(
-    (c) => c.kind !== "hospital_summary" && c.id !== "claim:notice:zero_results",
+    (c) =>
+      c.kind !== "hospital_summary" &&
+      c.id !== "claim:notice:zero_results" &&
+      c.id !== "claim:notice:no_matched_hospital",
   );
   const prompts = server?.script_prompts ?? buildApprovedScriptPrompts(comparison, mode);
   const errorMessage = aiOn && brief.isError ? friendlyError(brief.error) : null;
