@@ -924,6 +924,65 @@ test("announces the number of matches and returns from them to the search box on
   await expect(status).toHaveText(/^\d+ matches\. See more in the Procedure menu\.$/);
 });
 
+for (const theme of ["light", "dark"] as const) {
+  test(`draws the edges of ${theme} controls at 3 to 1 or more`, async ({ page }, testInfo) => {
+    await page.getByRole("button", { name: theme, exact: true }).click();
+    await page.getByRole("button", { name: "Share", exact: true }).click();
+    const map = page.getByRole("region", { name: "Hospital map" });
+    const controls = {
+      "search box": page.getByRole("searchbox"),
+      "insurance menu": page.getByRole("combobox", { name: "Insurance", exact: true }),
+      "procedure menu": page
+        .getByRole("combobox", { name: "Procedure", exact: true })
+        .locator(".."),
+      "link field": page.getByRole("textbox", { name: "Comparison link" }),
+      "radio outline": page
+        .getByRole("radio", { checked: false })
+        .first()
+        .locator("> span")
+        .first(),
+      "Save button": page.getByRole("button", { name: "Save", exact: true }),
+      "Retry map button": map.getByRole("button", { name: "Retry map" }),
+      "hospital button by the map": map.getByRole("listitem").getByRole("button").first(),
+      "theme switch": page.getByRole("group", { name: "Color theme" }),
+    };
+    const ratios: Record<string, number[]> = {};
+    for (const [name, control] of Object.entries(controls)) {
+      ratios[name] = await control.evaluate((el) => {
+        const canvas = document.createElement("canvas").getContext("2d", {
+          willReadFrequently: true,
+        });
+        if (!canvas) throw new Error("Missing canvas");
+        const luminance = (colors: string[]) => {
+          canvas.clearRect(0, 0, 1, 1);
+          for (const color of colors) {
+            canvas.fillStyle = color;
+            canvas.fillRect(0, 0, 1, 1);
+          }
+          const [r = 0, g = 0, b = 0] = [...canvas.getImageData(0, 0, 1, 1).data]
+            .slice(0, 3)
+            .map((v) => v / 255)
+            .map((v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
+          return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        };
+        const behind: string[] = [];
+        for (let e = el.parentElement; e; e = e.parentElement)
+          behind.unshift(getComputedStyle(e).backgroundColor);
+        const style = getComputedStyle(el);
+        const edge = luminance([...behind, style.borderTopColor]);
+        // Against what the control sits on, and against its own fill.
+        return [luminance(behind), luminance([...behind, style.backgroundColor])].map((fill) => {
+          const ratio = (Math.max(edge, fill) + 0.05) / (Math.min(edge, fill) + 0.05);
+          return Math.floor(ratio * 100) / 100;
+        });
+      });
+    }
+    testInfo.annotations.push({ type: "edge contrast", description: JSON.stringify(ratios) });
+    const faint = Object.entries(ratios).filter(([, pair]) => Math.min(...pair) < 3);
+    expect(faint, JSON.stringify(ratios)).toEqual([]);
+  });
+}
+
 test("a reload keeps this tab's choices, and an opened link wins over them", async ({ page }) => {
   await page.goto("/");
   const insurance = page.getByRole("combobox", { name: "Insurance" });
