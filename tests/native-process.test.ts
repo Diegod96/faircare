@@ -35,6 +35,9 @@ import { CORPUS } from "./recorded.js";
 
 const TIMEOUT = 60_000;
 const BLOCK = [
+  // Node 26 calls the trap's own register() deprecated. Its successor needs Node 22.15, and
+  // package.json allows 22.12.
+  "--disable-warning=DEP0205",
   "--import",
   pathToFileURL(join(import.meta.dirname, "native-block-duckdb.mjs")).href,
 ];
