@@ -1,10 +1,20 @@
 // Imported at runtime by the browser app: keep this module free of dependencies (especially zod).
 
 export function isDrugHcpcs(code: { code_type: string; billing_code: string }) {
-  return code.code_type === "HCPCS" && /^[JQC]\d{4}$/.test(code.billing_code);
+  return code.code_type === "HCPCS" && /^[JQC]\d{4}$/i.test(code.billing_code);
 }
 
-/** A code that names a drug, whose amounts mean nothing without a unit. */
+/** FDA NDCs are 10 or 11 digits once hyphens are removed; shorter "NDC" values are chargemaster IDs. */
+export function isFdaNdc(code: { code_type: string; billing_code: string }) {
+  return code.code_type === "NDC" && /^\d{10,11}$/.test(code.billing_code.replace(/-/g, ""));
+}
+
+/** Whether the code itself says which drug it is. */
+export function namesDrug(code: { code_type: string; billing_code: string }) {
+  return isFdaNdc(code) || isDrugHcpcs(code);
+}
+
+/** Whether amounts for the code mean nothing without a unit: any NDC, even one that names no drug. */
 export function isDrugCode(code: { code_type: string; billing_code: string }) {
   return code.code_type === "NDC" || isDrugHcpcs(code);
 }

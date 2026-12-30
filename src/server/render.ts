@@ -4,7 +4,7 @@
  */
 import { compareText } from "../shared/compare-text.js";
 import { computeParetoFrontier } from "../shared/pareto.js";
-import { isDrugCode } from "../shared/policy.js";
+import { isDrugCode, namesDrug } from "../shared/policy.js";
 import {
   type CatalogResult,
   CatalogResultSchema,
@@ -84,7 +84,10 @@ export type ComparisonRows = {
   prices: PriceRow[];
   /** Counts over every payer, ordered by reason. */
   excluded: { reason: string; count: bigint }[];
-  /** Distinct values of the relaxed dimensions among eligible rates, in any order. */
+  /**
+   * Distinct values of the relaxed dimensions among eligible rates, in any order. For the code set
+   * signature and the drug fields, values that match the request are included.
+   */
   badges: { mrf_id: string; dim: string; value: string | null }[];
   quality: unknown[];
   aidInputs: FinancialAidInputs;
@@ -123,17 +126,31 @@ export function rejectOtherSnapshot(snapshot: SnapshotIdentity, read: object) {
   }
 }
 
-/** The drug codes in each signature that names any. Only a relaxed signature has badges. */
-const matchedDrugs = (badges: ComparisonRows["badges"]) =>
-  badges
-    .filter((b) => b.dim === "code_set_signature")
-    .map((b) =>
-      (b.value ?? "").split("|").filter((part) => {
-        const [code_type = "", ...code] = part.split(":");
-        return isDrugCode({ code_type, billing_code: code.join(":") });
-      }),
-    )
-    .filter((codes) => codes.length > 0);
+/** The drug codes in a signature, whose codes are separated by "|". */
+const drugsIn = (signature: string | null) =>
+  (signature ?? "").split("|").flatMap((part) => {
+    const colon = part.indexOf(":");
+    const code = { code_type: part.slice(0, colon), billing_code: part.slice(colon + 1) };
+    return namesDrug(code) ? [part.toUpperCase()] : [];
+  });
+
+/**
+ * The drug that every matched signature names: none if no signature names one, null if they
+ * differ or only some do. One drug may go by an NDC and a HCPCS code, so sharing either is enough.
+ */
+function matchedDrug(badges: ComparisonRows["badges"]) {
+  let shared: string[] | undefined;
+  let isNamed = false;
+  for (const { dim, value } of badges) {
+    if (dim !== "code_set_signature") continue;
+    const drugs = drugsIn(value);
+    isNamed ||= drugs.length > 0;
+    shared = shared ? shared.filter((code) => drugs.includes(code)) : drugs;
+    // A revenue code can match thousands of signatures, and most differ early.
+    if (isNamed && !shared.length) return null;
+  }
+  return shared ?? [];
+}
 
 /** Turns one release's rows into the response. Every reader shares this step. */
 export function renderComparison(
@@ -156,14 +173,13 @@ export function renderComparison(
   const units = values("drug_unit");
   const types = values("drug_type");
   const oneUnit = units.size === 1 && types.size === 1;
-  // A revenue code can match thousands of signatures, so they are read only when they can matter.
-  const drugs = oneUnit && !isDrugCode(query) ? matchedDrugs(badges) : [];
+  // Read only when it can matter.
+  const drug = oneUnit && !namesDrug(query) ? matchedDrug(badges) : [];
   const comparable =
     oneUnit &&
-    // One drug may go by an NDC and a HCPCS code, so all its items must share either.
-    (!drugs[0] || drugs[0].some((code) => drugs.every((codes) => codes.includes(code)))) &&
+    drug !== null &&
     ((!units.has(null) && !types.has(null)) ||
-      (!isDrugCode(query) && !drugs.length && units.has(null) && types.has(null)));
+      (!isDrugCode(query) && !drug.length && units.has(null) && types.has(null)));
 
   const badgesByMrf = new Map<string, string[]>();
   for (const b of badges) {
@@ -176,6 +192,10 @@ export function renderComparison(
   const qualityByCcn = new Map(
     quality.map((r) => QualityMeasureSchema.parse(r)).map((q) => [q.facility_id, q]),
   );
+  // They are all for one measure and period, so a second row would silently replace the first.
+  if (qualityByCcn.size !== quality.length) {
+    throw new ReleaseUnavailableError("A hospital has more than one rating for a measure");
+  }
   const resolveAid = createFinancialAidResolver(
     aidInputs,
     verifiedFinancialAid,

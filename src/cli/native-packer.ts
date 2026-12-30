@@ -84,6 +84,8 @@ const FAULTS = {
   // JSON would turn it into a missing rating.
   "quality numbers that are not finite":
     "quality_measures WHERE NOT (isfinite(score_numeric) AND isfinite(lower_estimate) AND isfinite(higher_estimate))",
+  "more than one rating for a hospital, measure and period":
+    "(SELECT facility_id FROM quality_measures GROUP BY facility_id, measure_id, reporting_period HAVING count(*) > 1)",
   "mappings without a hospital number": "mrf_to_ccn WHERE ccn IS NULL",
   // Postgres text cannot hold it.
   "codes with a NUL character":

@@ -17,7 +17,7 @@ import {
   type RateRow,
   type Setting,
 } from "../shared/ingest-schemas.js";
-import { isDrugHcpcs } from "../shared/policy.js";
+import { isFdaNdc, namesDrug } from "../shared/policy.js";
 
 // ---------------------------------------------------------------------------
 // Schema version
@@ -291,11 +291,6 @@ export const MRF_CODE_LICENSE_RIGHTS = "public_hospital_mrf_code_only";
 
 const NON_CLINICAL_CODE_TYPES: ReadonlySet<string> = new Set(["CDM", "LOCAL", "RC"]);
 
-/** FDA NDCs are 10 or 11 digits once hyphens are removed; shorter "NDC" values are chargemaster IDs. */
-function isFdaNdc(billingCode: string): boolean {
-  return /^\d{10,11}$/.test(billingCode.replace(/-/g, ""));
-}
-
 function normalizeCodeType(raw: string): string {
   return raw
     .trim()
@@ -334,7 +329,7 @@ export function normalizeItemCodes(
 
   const clinical = codes.filter((c) => !NON_CLINICAL_CODE_TYPES.has(c.code_type));
   // A non-FDA "NDC" (e.g. an 8-digit chargemaster ID) only counts when no other clinical code exists.
-  const strictClinical = clinical.filter((c) => c.code_type !== "NDC" || isFdaNdc(c.billing_code));
+  const strictClinical = clinical.filter((c) => c.code_type !== "NDC" || isFdaNdc(c));
   const revenue = codes.filter((c) => c.code_type === "RC");
   const comparable = (
     strictClinical.length > 0
@@ -776,9 +771,7 @@ export class MrfRowEmitter {
     if (
       (drugUnit === "1" || drugUnit === "1.0") &&
       drugType?.toUpperCase() === "EA" &&
-      !codes.codes.some(
-        (c) => (c.code_type === "NDC" && isFdaNdc(c.billing_code)) || isDrugHcpcs(c),
-      )
+      !codes.codes.some(namesDrug)
     ) {
       drugUnit = null;
       drugType = null;

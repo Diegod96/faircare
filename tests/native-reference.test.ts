@@ -22,11 +22,13 @@ import {
   COMPARABILITY_POLICY_V1 as POLICY,
   SETTINGS,
 } from "../src/shared/policy.js";
-import type {
-  BriefResponse,
-  CatalogResult,
-  CompareQuery,
-  ComparisonResult,
+import {
+  type BriefResponse,
+  type CatalogResult,
+  type CompareQuery,
+  CompareQuerySchema,
+  type ComparisonResult,
+  ProvenanceQuerySchema,
 } from "../src/shared/schemas.js";
 import { buildWorkedFixture } from "./fixtures/worked-comparison/build-fixture.js";
 import { memoryCatalog } from "./native-catalog.js";
@@ -461,8 +463,12 @@ describe("prices that a brief could describe wrongly", () => {
     } as Partial<Tables>;
   }
 
-  /** The comparison and the brief, which both readers must give in the same bytes. */
-  async function answers(tables: Partial<Tables>, query: CompareQuery) {
+  type Answer = Awaited<ReturnType<typeof answerCase>>;
+  /** Asks both readers over a snapshot. They must give the same bytes. */
+  async function withReaders<T>(
+    tables: Partial<Tables>,
+    use: (ask: (request: ParityCase) => Promise<Answer>) => Promise<T>,
+  ) {
     const dir = mkdtempSync(join(tmpdir(), "faircare-native-brief-"));
     const db = await createDb();
     try {
@@ -475,39 +481,36 @@ describe("prices that a brief could describe wrongly", () => {
       const root = join(dir, "releases");
       const catalog = memoryCatalog();
       await admitNative(catalog, root, await packSmall(snapshot, root), null);
-      const requests: ParityCase[] = [
-        { name: "compare", path: comparePath(query) },
-        {
-          name: "brief",
-          path: "/api/brief",
-          body: JSON.stringify({
-            snapshot_id: PARITY_SNAPSHOT_ID,
-            comparison_params: query,
-            insurance_mode: "insured",
-          }),
-        },
-      ];
-      const [expected, actual] = await Promise.all(
-        [duckDbReader(db, snapshot), nativeReader(catalog, root)].map((reader) =>
-          Promise.all(requests.map((request) => answerCase({ reader }, request))),
-        ),
-      );
-      expect(JSON.stringify(actual)).toBe(JSON.stringify(expected));
-      expect(expected?.map((r) => r.status)).toEqual([200, 200]);
-      const [comparison, brief] = (expected ?? []).map((r) => r.body) as [
-        ComparisonResult,
-        BriefResponse,
-      ];
-      const { claims } = brief;
-      const ids = new Set(claims.map((c) => c.id));
-      expect(claims.flatMap((c) => c.requires).filter((id) => !ids.has(id))).toEqual([]);
-      const text = (id: string) => claims.find((c) => c.id === `claim:${id}`)?.text;
-      return { comparison, claims, text };
+      const readers = [duckDbReader(db, snapshot), nativeReader(catalog, root)];
+      return await use(async (request) => {
+        const [expected, actual] = await Promise.all(
+          readers.map((reader) => answerCase({ reader }, request)),
+        );
+        expect(JSON.stringify(actual)).toBe(JSON.stringify(expected));
+        return expected as Answer;
+      });
     } finally {
       db.closeSync();
       rmSync(dir, { recursive: true, force: true });
     }
   }
+  const briefOf = (query: CompareQuery, snapshot_id = PARITY_SNAPSHOT_ID): ParityCase => ({
+    name: "brief",
+    path: "/api/brief",
+    body: JSON.stringify({ snapshot_id, comparison_params: query, insurance_mode: "insured" }),
+  });
+  const answers = (tables: Partial<Tables>, query: CompareQuery) =>
+    withReaders(tables, async (ask) => {
+      const compared = await ask({ name: "compare", path: comparePath(query) });
+      const brief = await ask(briefOf(query));
+      expect([compared.status, brief.status]).toEqual([200, 200]);
+      const comparison = compared.body as ComparisonResult;
+      const { claims } = brief.body as BriefResponse;
+      const ids = new Set(claims.map((c) => c.id));
+      expect(claims.flatMap((c) => c.requires).filter((id) => !ids.has(id))).toEqual([]);
+      const text = (id: string) => claims.find((c) => c.id === `claim:${id}`)?.text;
+      return { comparison, claims, text };
+    });
   const { mrf_to_ccn } = PARITY_TABLES;
   const relaxed = (
     query: CompareQuery,
@@ -585,24 +588,92 @@ describe("prices that a brief could describe wrongly", () => {
       expect(text("caveat:unmatched_files")).toBe(
         "1 price file isn't matched to a hospital. It isn't shown.",
       );
+      const none = { mrf_to_ccn: { ...mrf_to_ccn, rows: [] } };
+      expect(
+        (await answers(none, relaxed(CPT_00300, "drug_type"))).text("notice:no_matched_hospital"),
+      ).toBe(
+        "3 hospital price files had a negotiated rate for CPT 00300 that matched the chosen filters, but none is matched to a hospital, so no prices can be shown.",
+      );
+    },
+    TIMEOUT,
+  );
+
+  it.each([
+    [[["100.00"], ["100.00", "100.01"]], "$100.00", "$100.01", "$0.01"],
+    // Both would be $100.01.
+    [[["100.00", "100.01"], ["100.01"]], "$100.005", "$100.010", "$0.005"],
+    [[["100.00", "100.01"], ["200.00"]], "$100.01", "$200.00", "$99.99"],
+  ])(
+    "shows amounts and a spread that fit each other: %j",
+    async ([one, two], low, high, spread) => {
+      const codes = [{ type: "CPT", code: "00777" }];
+      const { claims, text } = await answers(
+        withItems([
+          { mrf: "M1", codes, amounts: one ?? [] },
+          { mrf: "M3", codes, amounts: two ?? [] },
+        ]),
+        { ...CPT_00200, billing_code: "00777" },
+      );
+      expect(text("price_low")).toContain(` at ${low}.`);
+      expect(text("price_high")).toContain(
+        ` at ${high}, a spread of ${spread} from the lowest (${low}).`,
+      );
+      const summaries = claims.filter((c) => c.kind === "hospital_summary").map((c) => c.text);
+      for (const amount of [low, high]) {
+        expect(summaries.some((t) => t.includes(`median negotiated rate ${amount} `))).toBe(true);
+      }
     },
     TIMEOUT,
   );
 
   it(
-    "subtracts half cents exactly",
+    "refuses malformed text alike",
     async () => {
-      const codes = [{ type: "CPT", code: "00777" }];
-      const { text } = await answers(
-        withItems([
-          { mrf: "M1", codes, amounts: ["100.00"] },
-          { mrf: "M3", codes, amounts: ["100.00", "100.01"] },
-        ]),
-        { ...CPT_00200, billing_code: "00777" },
-      );
-      expect(text("price_high")).toContain(
-        "at $100.01, a spread of $0.01 from the lowest ($100.00).",
-      );
+      const bad = "0020\ud800";
+      await withReaders({}, async (ask) => {
+        const interpret = { name: "interpret", path: "/api/query/interpret" };
+        const statuses = [];
+        for (const request of [
+          briefOf({ ...CPT_00200, billing_code: bad }),
+          briefOf({ ...CPT_00200, modifiers: bad }),
+          briefOf(CPT_00200, `${PARITY_SNAPSHOT_ID}\udc00`),
+          { ...interpret, body: JSON.stringify({ query: `scan ${bad}` }) },
+          // A pair is one character.
+          briefOf({ ...CPT_00200, billing_code: "0020\u{1f3e5}" }),
+          { ...interpret, body: JSON.stringify({ query: "scan \u{1f3e5}" }) },
+        ]) {
+          statuses.push((await ask(request)).status);
+        }
+        expect(statuses).toEqual([400, 400, 400, 400, 200, 200]);
+      });
+      // A GET can't carry one, but these schemas have the same rule.
+      const compare = { ...CPT_00200, payer_canonical: bad };
+      expect(CompareQuerySchema.safeParse(compare).success).toBe(false);
+      const ids = { snapshot_id: PARITY_SNAPSHOT_ID, mrf_id: "M1" };
+      expect(ProvenanceQuerySchema.safeParse(ids).success).toBe(true);
+      expect(ProvenanceQuerySchema.safeParse({ ...ids, mrf_id: bad }).success).toBe(false);
+    },
+    TIMEOUT,
+  );
+
+  it(
+    "answers nothing from two ratings of one hospital",
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "faircare-native-ratings-"));
+      const db = await createDb();
+      try {
+        const { quality_measures } = PARITY_TABLES;
+        const repeated = more(quality_measures, quality_measures.rows);
+        await buildWorkedFixture(dir, {
+          tableOverrides: { ...PARITY_TABLES, quality_measures: repeated } as Tables,
+        });
+        const reader = duckDbReader(db, loadManifest(dir));
+        const request = { name: "compare", path: comparePath(CPT_00200) };
+        expect((await answerCase({ reader }, request)).status).toBe(503);
+      } finally {
+        db.closeSync();
+        rmSync(dir, { recursive: true, force: true });
+      }
     },
     TIMEOUT,
   );
@@ -610,6 +681,7 @@ describe("prices that a brief could describe wrongly", () => {
   const ndc = (n: number) => ({ type: "NDC", code: `0000${n}-0800-01` });
   const J = { type: "HCPCS", code: "J0002" };
   const ml = { unit: "10", type: "ML" };
+  const lowerJ = (n: number) => ({ type: "HCPCS", code: `j000${n}` });
   it.each([
     ["three drugs without units", [[ndc(1)], [ndc(2)], [ndc(3)]], {}, false],
     ["one drug without units", [[ndc(1)], [ndc(1)], [ndc(1)]], {}, false],
@@ -617,39 +689,62 @@ describe("prices that a brief could describe wrongly", () => {
     ["two HCPCS drugs in the same unit", [[J], [{ ...J, code: "J0003" }]], ml, false],
     ["one drug in one unit", [[ndc(1)], [ndc(1)], [ndc(1)]], ml, true],
     ["one drug under two code systems", [[J, ndc(1)], [J], [J, ndc(2)]], ml, true],
+    ["a drug and no drug", [[ndc(1)], []], ml, false],
+    ["a drug and a procedure", [[ndc(1)], [{ type: "CPT", code: "00701" }]], ml, false],
+    ["two drugs in lower case", [[lowerJ(1)], [lowerJ(2)]], ml, false],
+    ["one drug in either case", [[J], [lowerJ(2)]], ml, true],
     ["no drug", [[{ type: "CPT", code: "00701" }], [{ type: "CPT", code: "00702" }]], {}, true],
   ] as const)(
     "ranks revenue code 250 only for one drug and unit: %s",
-    async (_, sets, units, ranked) => {
-      const added = sets.map((codes, n) => ({
-        mrf: ["M1", "M3", "M4"][n] ?? "",
-        codes: [{ type: "RC", code: "250" }, ...codes],
-        amounts: [`${n + 1}0.00`],
-        ...units,
-      }));
-      const { unit: drug_unit = null, type: drug_type = null } = units as Partial<typeof ml>;
-      const query = { ...CPT_00200, code_type: "RC", billing_code: "250", drug_unit, drug_type };
-      const { comparison, claims, text } = await answers(
-        withItems(added),
-        relaxed(query, "code_set_signature"),
-      );
-      const { hospitals, unrated_hospitals, cohort_p25, cohort_p50, cohort_p75 } = comparison;
-      expect(comparison.price_cohort_n).toBe(sets.length);
-      const ranks = [...hospitals, ...unrated_hospitals].map((h) => h.price_percentile_rank);
-      for (const value of [...ranks, cohort_p25, cohort_p50, cohort_p75]) {
-        expect(value !== null).toBe(ranked);
-      }
-      expect(claims.some((c) => c.kind === "price_low" || c.kind === "price_high")).toBe(ranked);
-      expect(text("caveat:drug_units")).toBe(
-        ranked
-          ? undefined
-          : "Drugs, drug quantities or unit types differ or are missing. No unit conversion was made. File ranges may cover different drugs or units and cannot be ranked.",
-      );
-      const summaries = claims.filter((c) => c.kind === "hospital_summary");
-      expect(summaries.every((c) => c.text.includes("unconfirmed drugs or units"))).toBe(!ranked);
+    (_, sets, units, ranked) => widened({ type: "RC", code: "250" }, sets, units, ranked),
+    TIMEOUT,
+  );
+
+  it(
+    "ranks a short NDC, which can be any local code, only for one drug",
+    async () => {
+      const short = { type: "NDC", code: "12345678" };
+      await widened(short, [[{ ...J, code: "J0001" }], [J]], ml, false);
+      await widened(short, [[J], [J]], ml, true);
     },
     TIMEOUT,
   );
+
+  /** Compares one file per set of codes, all with `requested`, in any code set. */
+  async function widened(
+    requested: Codes[number],
+    sets: readonly (readonly Codes[number][])[],
+    units: Partial<typeof ml>,
+    ranked: boolean,
+  ) {
+    const added = sets.map((codes, n) => ({
+      mrf: ["M1", "M3", "M4"][n] ?? "",
+      codes: [requested, ...codes],
+      amounts: [`${n + 1}0.00`],
+      ...units,
+    }));
+    const { unit: drug_unit = null, type: drug_type = null } = units;
+    const { type: code_type, code: billing_code } = requested;
+    const query = { ...CPT_00200, code_type, billing_code, drug_unit, drug_type };
+    const { comparison, claims, text } = await answers(
+      withItems(added),
+      relaxed(query, "code_set_signature"),
+    );
+    const { hospitals, unrated_hospitals, cohort_p25, cohort_p50, cohort_p75 } = comparison;
+    expect(comparison.price_cohort_n).toBe(sets.length);
+    const ranks = [...hospitals, ...unrated_hospitals].map((h) => h.price_percentile_rank);
+    for (const value of [...ranks, cohort_p25, cohort_p50, cohort_p75]) {
+      expect(value !== null).toBe(ranked);
+    }
+    expect(claims.some((c) => c.kind === "price_low" || c.kind === "price_high")).toBe(ranked);
+    expect(text("caveat:drug_units")).toBe(
+      ranked
+        ? undefined
+        : "Drugs, drug quantities or unit types differ or are missing. No unit conversion was made. File ranges may cover different drugs or units and cannot be ranked.",
+    );
+    const summaries = claims.filter((c) => c.kind === "hospital_summary");
+    expect(summaries.every((c) => c.text.includes("unconfirmed drugs or units"))).toBe(!ranked);
+  }
 });
 
 describe("a cohort with repeated prices", () => {

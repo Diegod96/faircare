@@ -151,13 +151,14 @@ ORDER BY ranked.mrf_median_usd, ccns.ccn, ranked.mrf_id`;
 const EXCLUDED_SQL = `
 SELECT reason, n AS count FROM candidates WHERE reason IS NOT NULL ORDER BY reason`;
 
-// For relaxed drug fields keep matching values too. Mismatch badges alone cannot distinguish
-// a homogeneous alternative from a file that also contains the requested quantity.
+// For relaxed drug fields and signatures keep matching values too. Mismatch badges alone cannot
+// distinguish a homogeneous alternative from a file that also contains the requested quantity.
+const KEEPS_MATCHES = ["drug_unit", "drug_type", "code_set_signature"];
 const badgesSql = (dims: readonly string[]) =>
   dims
     .map(
       (d) =>
-        `SELECT DISTINCT mrf_id, '${d}' AS dim, ${d}::VARCHAR AS value FROM candidates WHERE reason IS NULL${d === "drug_unit" || d === "drug_type" ? "" : ` AND ${d} IS DISTINCT FROM $${d}`}`,
+        `SELECT DISTINCT mrf_id, '${d}' AS dim, ${d}::VARCHAR AS value FROM candidates WHERE reason IS NULL${KEEPS_MATCHES.includes(d) ? "" : ` AND ${d} IS DISTINCT FROM $${d}`}`,
     )
     .join("\nUNION ALL\n");
 
