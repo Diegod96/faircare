@@ -1,3 +1,5 @@
+import type { Page } from "@playwright/test";
+import type { ComparisonResult } from "../src/shared/schemas.js";
 import { OPENFREEMAP_POSITRON_STYLE } from "../src/web/components/HospitalMap";
 import { expect, test } from "./fixtures/faircare";
 
@@ -116,4 +118,109 @@ mapTest("loads the map at once where the browser can't tell what is in view", as
   await page.reload();
   const map = page.getByRole("region", { name: "Hospital map" });
   await expect(map.locator(".maplibregl-marker")).toHaveCount(6);
+});
+
+const riverside = "Synthetic Riverside Medical Center";
+const main = `${riverside} (Riverside Main Campus)`;
+const south = `${riverside} (Riverside South Campus)`;
+
+/** Harbor's price file ($1,600) becomes a second one of Riverside ($1,100). */
+async function mergeHarborIntoRiverside(
+  page: Page,
+  baseURL: string | undefined,
+  fetchFixtureJson: <T>(url: string) => Promise<T>,
+) {
+  await page.route(
+    (url) => url.origin === baseURL && url.pathname === "/api/compare",
+    async (route) => {
+      const result = await fetchFixtureJson<ComparisonResult>(route.request().url());
+      const first = result.hospitals.find((h) => h.hospital_name === riverside);
+      if (!first) throw new Error("Riverside is missing");
+      const { ccn, hospital_name, health_system, quality, latitude, longitude } = first;
+      const shared = { ccn, hospital_name, health_system, quality, latitude, longitude };
+      result.hospitals = result.hospitals.map((h) => {
+        if (h === first) return { ...h, campus_names: ["Riverside Main Campus"] };
+        return h.hospital_name.includes("Harbor")
+          ? { ...h, ...shared, campus_names: ["Riverside South Campus"] }
+          : h;
+      });
+      result.rated_ccn_count -= 1;
+      await route.fulfill({ json: result });
+    },
+  );
+  await page.reload();
+}
+
+mapTest(
+  "one pin offers every price file of a hospital, in step with the list and chart",
+  async ({ page, baseURL, fetchFixtureJson }) => {
+    await mergeHarborIntoRiverside(page, baseURL, fetchFixtureJson);
+    const map = page.getByRole("region", { name: "Hospital map" });
+    const chart = page.getByRole("region", { name: "Price vs. quality" });
+    const radio = (campus: string) => page.getByRole("radio", { name: new RegExp(campus) });
+    await map.scrollIntoViewIfNeeded();
+    const pins = map.locator(".maplibregl-marker button, button.maplibregl-marker");
+    await expect(pins).toHaveCount(5);
+    const pin = map.getByRole("button", { name: `${riverside}, 2 price files`, exact: true });
+    await expect(pin).toHaveAttribute("aria-pressed", "false");
+
+    await pin.click();
+    const files = map.getByRole("group", { name: `${riverside}, 2 price files` });
+    const file = (name: string) => files.getByRole("button", { name });
+    await expect(files.getByRole("button")).toHaveText([
+      `${main}, Median published rate: $1,100.00`,
+      `${south}, Only published rate: $1,600.00`,
+    ]);
+    // Both can be reached by a real click, whatever the size of the map.
+    for (const [name, campus, price] of [
+      [main, "Main Campus", "$1,100.00"],
+      [south, "South Campus", "$1,600.00"],
+    ] as const) {
+      await file(name).click();
+      await expect(file(name)).toHaveAttribute("aria-pressed", "true");
+      await expect(files.locator('[aria-pressed="true"]')).toHaveCount(1);
+      await expect(pin).toHaveAttribute("aria-pressed", "true");
+      await expect(radio(campus)).toBeChecked();
+      await expect(chart.getByRole("button", { name: `${name}: median ${price}` })).toHaveAttribute(
+        "aria-pressed",
+        "true",
+      );
+      await expect(map.locator('[aria-live="polite"]')).toContainText(name);
+    }
+
+    // From the list and from the chart to the map.
+    await radio("Main Campus").click();
+    await expect(file(main)).toHaveAttribute("aria-pressed", "true");
+    await chart.getByRole("button", { name: `${south}: median` }).press("Enter");
+    await expect(file(south)).toHaveAttribute("aria-pressed", "true");
+
+    // Any other hospital still has its own pin and card.
+    await map.getByRole("button", { name: /Summit.*Median published rate/ }).click();
+    await expect(radio("Summit Regional")).toBeChecked();
+    await expect(pin).toHaveAttribute("aria-pressed", "false");
+    await expect(files).toHaveCount(0);
+    await expect(map.locator(".maplibregl-popup")).toContainText("Summit");
+  },
+);
+
+test("the hospital list without a map tells the price files of one hospital apart", async ({
+  page,
+  baseURL,
+  fetchFixtureJson,
+}) => {
+  await page.addInitScript(() => {
+    HTMLCanvasElement.prototype.getContext = () => null;
+  });
+  await mergeHarborIntoRiverside(page, baseURL, fetchFixtureJson);
+  const map = page.getByRole("region", { name: "Hospital map" });
+  await expect(map).toHaveAttribute("data-map-status", "offline");
+  const options = map.getByRole("list", { name: "Hospitals in this comparison" });
+  await expect(options.getByRole("button")).toHaveCount(6);
+  const names = await options.getByRole("button").allTextContents();
+  expect(new Set(names).size).toBe(6);
+  expect(names).toEqual(expect.arrayContaining([main, south]));
+  await options.getByRole("button", { name: south }).click();
+  await expect(page.getByRole("radio", { name: /South Campus/ })).toBeChecked();
+  await expect(map.locator('[aria-live="polite"]')).toContainText(south);
+  await expect(map.locator('[aria-live="polite"]')).toContainText("$1,600.00");
 });
