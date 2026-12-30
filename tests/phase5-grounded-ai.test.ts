@@ -51,6 +51,7 @@ const ANTHROPIC_ENV = { FAIRCARE_AI_MODEL: "anthropic:claude-haiku-5-5" };
 const OPENAI_ENV = { FAIRCARE_AI_MODEL: "openai:gpt-5-mini" };
 const INTERNALS = /Fiber|AsyncResult|TaggedError|claim:/;
 const noop = () => {};
+type Payer = CatalogResult["payers"][number];
 
 // ---------------------------------------------------------------------------------------------
 // Mock transports: replies are shaped like each vendor's real API and served in order.
@@ -357,6 +358,25 @@ describe("AI config", () => {
     ];
     expect(matchPayer("Aetna Medicare Advantage", payers)).toEqual(payers[1]);
     expect(matchPayer("Aetna Commercial", payers)).toEqual(payers[0]);
+    expect(matchPayer("Aetna", payers)).toEqual(payers[0]);
+  });
+
+  it("matchPayer breaks ties by short words, and suggests no one of equal payers", () => {
+    const [a, b, blue, bluer] = ["plan_a", "plan_b", "blue_cross", "blue_shield_of_x"].map(
+      (payer_canonical, i) => ({
+        payer_canonical,
+        line_of_business: "commercial",
+        mrf_count: 9 - i,
+      }),
+    ) as [Payer, Payer, Payer, Payer];
+    const medicareB = { ...b, line_of_business: "medicare" };
+    expect(matchPayer("my plan b", [a, b])).toEqual(b);
+    expect(matchPayer("my plan a", [a, b])).toEqual(a);
+    expect(matchPayer("my plan", [a, b])).toBeNull();
+    expect(matchPayer("my plan", [a, medicareB, b])).toBeNull();
+    // A better match later settles an earlier tie, and short words never outweigh long ones.
+    expect(matchPayer("my plan medicare", [a, b, medicareB])).toEqual(medicareB);
+    expect(matchPayer("blue cross of x", [bluer, blue])).toEqual(blue);
   });
 
   it("forces all four tracing vars to 'false' when server AI modules load", async () => {

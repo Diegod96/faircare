@@ -26,19 +26,28 @@ const words = (s: string) =>
     .filter(Boolean);
 const NON_PLAN_PAYERS = new Set(["self_pay", "hospital_standard"]);
 
-/** Plan payer whose canonical name shares the most (3+ letter) words with `hint`; null if none. */
+/**
+ * Plan payer whose canonical name shares the most (3+ letter) words with `hint`. Shorter words only
+ * break a tie. Null if there is none, or if different payers are still equal.
+ */
 export function matchPayer(hint: string, payers: readonly Payer[]): Payer | null {
   const said = new Set(words(hint));
   let best: Payer | null = null;
   let bestScore = 0;
+  let bestNamed = 0;
+  let isTied = false;
   for (const p of payers) {
     if (NON_PLAN_PAYERS.has(p.payer_canonical)) continue;
-    const hits = words(p.payer_canonical).filter((w) => w.length >= 3 && said.has(w)).length;
+    const named = words(p.payer_canonical).filter((w) => said.has(w));
+    const hits = named.filter((w) => w.length >= 3).length;
     const lobHits = words(p.line_of_business).filter((w) => w.length >= 3 && said.has(w)).length;
-    const score = hits === 0 ? 0 : hits * 2 + lobHits;
-    if (score > bestScore) [best, bestScore] = [p, score];
+    if (hits === 0) continue;
+    const score = hits * 2 + lobHits;
+    const better = score - bestScore || named.length - bestNamed;
+    if (better > 0) [best, bestScore, bestNamed, isTied] = [p, score, named.length, false];
+    else if (better === 0 && p.payer_canonical !== best?.payer_canonical) isTied = true;
   }
-  return best;
+  return isTied ? null : best;
 }
 
 function candidatesFor(

@@ -68,6 +68,10 @@ const NATIVE_FAULTS = {
   "items without a file": "items WHERE mrf_id IS NULL",
   "missing or repeated file IDs":
     "(SELECT mrf_id FROM mrf_sources GROUP BY mrf_id HAVING count(*) > 1 OR mrf_id IS NULL)",
+  "items without a source record": "items ANTI JOIN mrf_sources USING (mrf_id)",
+  // JSON would turn it into a missing rating.
+  "quality numbers that are not finite":
+    "quality_measures WHERE NOT (isfinite(score_numeric) AND isfinite(lower_estimate) AND isfinite(higher_estimate))",
   "mappings without a hospital number": "mrf_to_ccn WHERE ccn IS NULL",
   // Postgres text cannot hold it.
   "codes with a NUL character":

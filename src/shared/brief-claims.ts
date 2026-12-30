@@ -1,6 +1,11 @@
 import { compareText } from "./compare-text.js";
 import type { AmountBasis } from "./ingest-schemas.js";
-import { billingScopeNote, COMPARABILITY_POLICY_V1 as POLICY, unrankedPrices } from "./policy.js";
+import {
+  billingScopeNote,
+  isDrugCode,
+  COMPARABILITY_POLICY_V1 as POLICY,
+  unrankedPrices,
+} from "./policy.js";
 import type {
   ApprovedScriptPrompt,
   BriefClaim,
@@ -112,6 +117,10 @@ export const rankTied = (h: HospitalResult, all: readonly HospitalResult[]) =>
 const usdFormat = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
 const usd = (n: number) => usdFormat.format(n);
 
+/** Medians are exact to a tenth of a cent, but their difference as floats is not. */
+const spreadUsd = (low: HospitalResult, high: HospitalResult) =>
+  (Math.round(high.mrf_median_usd * 1000) - Math.round(low.mrf_median_usd * 1000)) / 1000;
+
 const ID = {
   priceLow: "claim:price_low",
   priceHigh: "claim:price_high",
@@ -123,7 +132,10 @@ const ID = {
   smallCohort: "claim:caveat:small_cohort",
   relaxedTier: "claim:caveat:relaxed_tier",
   syntheticDemo: "claim:caveat:synthetic_demo",
+  unmatchedFiles: "claim:caveat:unmatched_files",
   zeroResults: "claim:notice:zero_results",
+  noMatchedHospital: "claim:notice:no_matched_hospital",
+  singleMatchedFile: "claim:notice:single_matched_file",
   singlePriceSource: "claim:notice:single_price_source",
   singleRatedHospital: "claim:notice:single_rated_hospital",
   noRatedHospitals: "claim:notice:no_rated_hospitals",
@@ -165,6 +177,18 @@ export function buildBriefClaims(
 ): BriefClaim[] {
   const n = comparison.price_cohort_n;
   const unranked = unrankedPrices(comparison);
+  const all = [...comparison.hospitals, ...comparison.unrated_hospitals].sort(
+    (a, b) =>
+      (unranked
+        ? compareText(a.hospital_name, b.hospital_name) || compareText(a.mrf_id, b.mrf_id)
+        : a.mrf_median_usd - b.mrf_median_usd) || compareText(a.ccn, b.ccn),
+  );
+  // The cohort also counts price files matched to no hospital, which the comparison can't show.
+  const matched = new Set(all.map((h) => h.mrf_id)).size;
+  const unmatched = n - matched;
+  // With any code set accepted, a code that is no drug itself can cover several.
+  const mixesDrugs =
+    comparison.relaxed_dimensions.includes("code_set_signature") && !isDrugCode(query);
   const basis = BASIS_LABEL[query.amount_basis];
   const code = `${query.code_type} ${query.billing_code}`;
   type ClaimInput = Omit<BriefClaim, "source" | "ccn" | "mrf_id" | "requires"> &
@@ -211,7 +235,9 @@ export function buildBriefClaims(
       pinned(
         "claim:caveat:drug_units",
         "caveat",
-        "Drug quantities or unit types differ or are missing. No unit conversion was made. File ranges may cover different units and cannot be ranked.",
+        mixesDrugs
+          ? "Drugs, drug quantities or unit types differ or are missing. No unit conversion was made. File ranges may cover different drugs or units and cannot be ranked."
+          : "Drug quantities or unit types differ or are missing. No unit conversion was made. File ranges may cover different units and cannot be ranked.",
       ),
     );
   } else if (n === 2) {
@@ -221,6 +247,18 @@ export function buildBriefClaims(
         "caveat",
         `Only ${n} comparable price files matched this policy, too few for ` +
           "spreads to describe the wider market.",
+      ),
+    );
+  }
+  if (unmatched > 0 && matched > 0) {
+    const [files, are, they] =
+      unmatched === 1 ? ["file", "isn't", "It isn't"] : ["files", "aren't", "They aren't"];
+    caveats.push(
+      pinned(
+        ID.unmatchedFiles,
+        "caveat",
+        `${unmatched} ${unranked ? "" : "comparable "}price ${files} ${are} matched to a hospital. ${they} shown` +
+          `${unranked ? "" : `, but still count${unmatched === 1 ? "s" : ""} in price ranks`}.`,
       ),
     );
   }
@@ -245,13 +283,19 @@ export function buildBriefClaims(
   }
   const caveatIds = caveats.map((c) => c.id);
 
-  const all = [...comparison.hospitals, ...comparison.unrated_hospitals].sort(
-    (a, b) =>
-      (unranked
-        ? compareText(a.hospital_name, b.hospital_name) || compareText(a.mrf_id, b.mrf_id)
-        : a.mrf_median_usd - b.mrf_median_usd) || compareText(a.ccn, b.ccn),
-  );
-  if (n === 0 || all.length === 0) {
+  if (n > 0 && matched === 0) {
+    return [
+      pinned(
+        ID.noMatchedHospital,
+        "cohort_notice",
+        `${n} hospital price file${n === 1 ? "" : "s"} had a ${basis} for ${code} that met every ` +
+          `comparability rule, but ${n === 1 ? "it isn't" : "none is"} matched to a hospital, so ` +
+          "no prices can be shown.",
+      ),
+      ...caveats,
+    ];
+  }
+  if (n === 0) {
     return [
       pinned(
         ID.zeroResults,
@@ -283,31 +327,46 @@ export function buildBriefClaims(
       ),
     );
   } else if (!unranked) {
-    facts.push(
-      claim({
-        id: ID.priceLow,
-        kind: "price_low",
-        text: `Lowest median ${basis} among ${n} comparable price files: ${joinNames(lowest)} at ${usd(first.mrf_median_usd)}.`,
-        ccn: single(lowest.map((h) => h.ccn)),
-        mrf_id: single(lowest.map((h) => h.mrf_id)),
-        required_comparison_fact: true,
-        pinned: false,
-        requires: [ID.priceHigh, ...caveatIds],
-      }),
-      claim({
-        id: ID.priceHigh,
-        kind: "price_high",
-        text:
-          `Highest median ${basis} among ${n} comparable price files: ${joinNames(highest)} at ` +
-          `${usd(last.mrf_median_usd)}, a spread of ${usd(last.mrf_median_usd - first.mrf_median_usd)} ` +
-          `from the lowest (${usd(first.mrf_median_usd)}).`,
-        ccn: single(highest.map((h) => h.ccn)),
-        mrf_id: single(highest.map((h) => h.mrf_id)),
-        required_comparison_fact: true,
-        pinned: false,
-        requires: [ID.priceLow, ...caveatIds],
-      }),
-    );
+    const files =
+      unmatched > 0
+        ? `the ${matched} comparable price files matched to a hospital`
+        : `${n} comparable price files`;
+    if (matched === 1) {
+      notices.push(
+        pinned(
+          ID.singleMatchedFile,
+          "cohort_notice",
+          `Only one of the ${n} comparable price files is matched to a hospital, so there is no ` +
+            "lowest or highest price to show.",
+        ),
+      );
+    } else {
+      facts.push(
+        claim({
+          id: ID.priceLow,
+          kind: "price_low",
+          text: `Lowest median ${basis} among ${files}: ${joinNames(lowest)} at ${usd(first.mrf_median_usd)}.`,
+          ccn: single(lowest.map((h) => h.ccn)),
+          mrf_id: single(lowest.map((h) => h.mrf_id)),
+          required_comparison_fact: true,
+          pinned: false,
+          requires: [ID.priceHigh, ...caveatIds],
+        }),
+        claim({
+          id: ID.priceHigh,
+          kind: "price_high",
+          text:
+            `Highest median ${basis} among ${files}: ${joinNames(highest)} at ` +
+            `${usd(last.mrf_median_usd)}, a spread of ${usd(spreadUsd(first, last))} ` +
+            `from the lowest (${usd(first.mrf_median_usd)}).`,
+          ccn: single(highest.map((h) => h.ccn)),
+          mrf_id: single(highest.map((h) => h.mrf_id)),
+          required_comparison_fact: true,
+          pinned: false,
+          requires: [ID.priceLow, ...caveatIds],
+        }),
+      );
+    }
 
     const rated = comparison.hospitals.filter((h) => h.quality?.score_numeric != null);
     const scope = rated[0]?.quality?.scope;
@@ -408,7 +467,7 @@ export function buildBriefClaims(
       ? all.filter((o) => o.mrf_id === h.mrf_id && o.ccn !== h.ccn)
       : [];
     const counterpartId =
-      n < 2 || unranked
+      matched < 2 || unranked
         ? []
         : [h.mrf_median_usd === first.mrf_median_usd ? ID.priceHigh : ID.priceLow];
     return [
@@ -421,7 +480,7 @@ export function buildBriefClaims(
           label,
           siblings,
           query.reporting_period,
-          unranked,
+          unranked ? (mixesDrugs ? "drugs or units" : "units") : null,
           comparison,
           all,
         ),
@@ -445,13 +504,14 @@ function describeHospital(
   measureLabel: string,
   siblings: readonly HospitalResult[],
   period: string,
-  unranked: boolean,
+  unconfirmed: string | null,
   comparison: ComparisonResult,
   all: readonly HospitalResult[],
 ): string {
+  const unranked = unconfirmed !== null;
   const parts = [
     (unranked
-      ? `${h.hospital_name}: published ${basis} amounts across unconfirmed units `
+      ? `${h.hospital_name}: published ${basis} amounts across unconfirmed ${unconfirmed} `
       : `${h.hospital_name}: median ${basis} ${usd(h.mrf_median_usd)} `) +
       `(range ${usd(h.mrf_min_usd)}–${usd(h.mrf_max_usd)} across ${h.eligible_row_count} eligible rate${h.eligible_row_count === 1 ? "" : "s"})`,
   ];

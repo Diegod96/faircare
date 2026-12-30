@@ -146,7 +146,12 @@ describe("pack", () => {
 
   const { mrf_sources, mrf_to_ccn, item_codes } = PARITY_TABLES;
   const [source = [], ...sources] = mrf_sources.rows;
-  it.each([
+  const withQuality = (name: string, value: string) => {
+    const { columns, rows } = PARITY_TABLES.quality_measures;
+    const [first = [], ...rest] = rows;
+    return { columns, rows: [first.with(Object.keys(columns).indexOf(name), value), ...rest] };
+  };
+  it.each<[string, object]>([
     ["repeated file IDs", { mrf_sources: { ...mrf_sources, rows: [source, source, ...sources] } }],
     [
       "is BIGINT, not VARCHAR",
@@ -172,6 +177,16 @@ describe("pack", () => {
         },
       },
     ],
+    [
+      "items without a source record",
+      { mrf_sources: { ...mrf_sources, rows: [source, ...sources].filter(([id]) => id !== "M1") } },
+    ],
+    ...["score_numeric", "lower_estimate", "higher_estimate"].flatMap((name) =>
+      ["NaN", "-Infinity"].map((value): [string, object] => [
+        "quality numbers that are not finite: 1",
+        { quality_measures: withQuality(name, value) },
+      ]),
+    ),
   ])("refuses a snapshot with %s", async (message, tableOverrides) => {
     const dir = mkdtempSync(join(packed, "faulty-"));
     await buildWorkedFixture(dir, { tableOverrides: { ...PARITY_TABLES, ...tableOverrides } });

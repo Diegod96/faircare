@@ -306,22 +306,19 @@ describe("evals on both readers", () => {
     expect(actual.score.systems).toMatchObject([
       {
         task_success: { value: 0.5, cases: 4, groups: 3 },
-        failures: [
-          failure("payer-b", "ai_off", "code", "insurer"),
-          failure("payer-a", "ai_off", "code"),
-        ],
+        failures: [failure("payer-b", "ai_off", "code"), failure("payer-a", "ai_off", "code")],
         guard: [{ outcome: "passed" }],
       },
       {
-        task_success: { value: 0.75, cases: 4, groups: 3 },
-        failures: [failure("payer-b", "insurer_matching", "insurer")],
+        task_success: { value: 1, cases: 4, groups: 3 },
+        failures: [],
         guard: [],
       },
       {
         task_success: { value: 0.5, cases: 4, groups: 3 },
         fallbacks: { timeout: 1, invalid_output: 1, unexplained: 0 },
         failures: [
-          failure("payer-b", "timeout", "code", "insurer"),
+          failure("payer-b", "timeout", "code"),
           failure("payer-a", "model_fields", "code"),
         ],
         guard: [
