@@ -174,6 +174,21 @@ export function shortHospitalLabels(names: readonly string[]): string[] {
   });
 }
 
+/** Each row's hospital, with its campuses when it has several rows, so no two read the same. */
+export function hospitalNames(
+  rows: readonly Pick<HospitalResult, "ccn" | "hospital_name" | "campus_names">[],
+): string[] {
+  const seen = new Map<string, number>();
+  return rows.map((h) => {
+    if (rows.filter((other) => other.ccn === h.ccn).length === 1) return h.hospital_name;
+    const campuses = h.campus_names.join(", ");
+    const name = campuses ? `${h.hospital_name} (${campuses})` : h.hospital_name;
+    const n = (seen.get(`${h.ccn} ${name}`) ?? 0) + 1;
+    seen.set(`${h.ccn} ${name}`, n);
+    return n === 1 ? name : `${name}, price file ${n}`;
+  });
+}
+
 type Box = { x0: number; y0: number; x1: number; y1: number };
 const overlaps = (a: Box, b: Box) => a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1;
 const distanceToBox = ({ cx, cy }: { cx: number; cy: number }, box: Box) =>
@@ -361,6 +376,8 @@ export function ParetoChart(props: {
     })
     .join("");
 
+  const names = hospitalNames(rated);
+  const nameOf = (h: Rated) => names[rated.indexOf(h)] as string;
   const shortNames = shortHospitalLabels(rated.map((h) => h.hospital_name));
   const pointerKey = hoveredKey ?? focusedKey;
   const activeKey = [pointerKey, selectedKey].find((k) => k !== null && keys.includes(k)) ?? null;
@@ -392,7 +409,7 @@ export function ParetoChart(props: {
       key,
       index: i,
       name: shortNames[i] as string,
-      fullName: h.hospital_name,
+      fullName: nameOf(h),
       color: key === selectedKey ? SELECTED_DOT : DOT,
       onFrontier,
       active,
@@ -455,7 +472,8 @@ export function ParetoChart(props: {
   const labels = groups.flatMap((group) => {
     const p = group[0] as (typeof points)[number];
     const samePrice = group.every((o) => o.h.mrf_median_usd === p.h.mrf_median_usd);
-    const together = `${group.length} hospitals${samePrice ? ` at ${formatUsd(p.h.mrf_median_usd)}` : ""}`;
+    const hospitals = new Set(group.map((o) => o.h.ccn)).size;
+    const together = `${hospitals} hospital${hospitals === 1 ? "" : "s"}${samePrice ? ` at ${formatUsd(p.h.mrf_median_usd)}` : ""}`;
     // A cut name is tried in full first, in case there is room for it.
     const texts =
       group.length > 1 ? [together] : p.name.includes("…") ? [p.fullName, p.name] : [p.name];
@@ -510,7 +528,7 @@ export function ParetoChart(props: {
   }
 
   const details = (h: Rated) =>
-    `${h.hospital_name}: median published rate ${formatUsd(h.mrf_median_usd)} (range ${formatUsd(h.mrf_min_usd)}–${formatUsd(h.mrf_max_usd)}). ${h.quality.measure_label} ${formatQualityScore(h.quality)}, ${formatDirection(h.quality)}.`;
+    `${nameOf(h)}: median published rate ${formatUsd(h.mrf_median_usd)} (range ${formatUsd(h.mrf_min_usd)}–${formatUsd(h.mrf_max_usd)}). ${h.quality.measure_label} ${formatQualityScore(h.quality)}, ${formatDirection(h.quality)}.`;
 
   const captionParts = [
     canGuide && showGuide
@@ -573,8 +591,8 @@ export function ParetoChart(props: {
         <p className="text-sm">Use arrow keys to preview hospitals and Enter to select.</p>
       )}
       <svg viewBox={`0 0 ${W} ${H}`} className="h-auto w-full text-slate-600 dark:text-slate-300">
-        <title>{`Price versus ${q0.measure_label} for ${rated.length} rated hospitals`}</title>
-        {yAxisTicks(y0, y1, q0.score_unit).map((t) => (
+        <title>{`Price versus ${q0.measure_label} for ${c.rated_ccn_count} rated hospitals`}</title>
+        {yTicks.map((t) => (
           <g key={`y${t}`}>
             <line
               x1={left}
@@ -668,7 +686,7 @@ export function ParetoChart(props: {
               role="button"
               tabIndex={markerNav(key).tabIndex ?? 0}
               aria-pressed={selected}
-              aria-label={`${h.hospital_name}: median ${formatUsd(h.mrf_median_usd)}, quality ${formatQualityScore(h.quality)}, ${formatDirection(h.quality)}`}
+              aria-label={`${nameOf(h)}: median ${formatUsd(h.mrf_median_usd)}, quality ${formatQualityScore(h.quality)}, ${formatDirection(h.quality)}`}
               data-frontier={
                 h.pareto_nondominated === true
                   ? distinguishable
@@ -794,7 +812,7 @@ export function ParetoChart(props: {
               className="btn-secondary w-full text-left"
               onClick={() => closeChoice(key)}
             >
-              {h.hospital_name}, {formatUsd(h.mrf_median_usd)}, {formatQualityScore(h.quality)}
+              {nameOf(h)}, {formatUsd(h.mrf_median_usd)}, {formatQualityScore(h.quality)}
             </button>
           ))}
           <button type="button" className="btn-secondary" onClick={() => closeChoice()}>

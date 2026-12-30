@@ -1257,6 +1257,44 @@ describe("ParetoChart", () => {
     }
   });
 
+  it("counts hospitals, not price files, and tells one hospital's points apart", () => {
+    const main = quality(0.8, null, null);
+    const point = (mrf_id: string, campus_names: string[], median = 1000) =>
+      hospital("990101", median, { mrf_id, campus_names, quality: main });
+    const c = comparison({
+      hospitals: [
+        point("A", ["North", "South"]),
+        point("B", ["East"]),
+        point("C", ["East"]),
+        hospital("990102", 1000, { quality: main }),
+        hospital("990103", 5000, { quality: quality(0.2, null, null) }),
+      ],
+      price_cohort_n: 5,
+      cohort_p50: 1000,
+      rated_ccn_count: 3,
+      rated_distinct_mrf_count: 5,
+      quality_distinguishable: false,
+    });
+    const out = chart(c);
+    expect(out).toContain("for 3 rated hospitals</title>");
+    expect(out).toContain(">2 hospitals at $1,000.00</text>");
+    const names = Array.from(out.matchAll(/aria-label="([^"]+): median/g), (match) => match[1]);
+    expect(names.sort()).toEqual([
+      "Synthetic Hospital 990101 (East)",
+      "Synthetic Hospital 990101 (East), price file 2",
+      "Synthetic Hospital 990101 (North, South)",
+      "Synthetic Hospital 990102",
+      "Synthetic Hospital 990103",
+    ]);
+    // The details say it too, and the keys stay as they are.
+    expect(text(chart(c, "B:990101"))).toContain(
+      "Synthetic Hospital 990101 (East): median published rate $1,000.00",
+    );
+    // All the points of one hospital on one another are one hospital.
+    const alone = { ...c, hospitals: c.hospitals.filter((h) => h.ccn !== "990102") };
+    expect(chart({ ...alone, rated_ccn_count: 2 })).toContain(">1 hospital at $1,000.00</text>");
+  });
+
   it("dims dominated hospitals only when quality is distinguishable", () => {
     const out = chart(ratedComparison(false));
     expect(count(out, 'r="6" opacity="1"')).toBe(2);

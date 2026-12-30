@@ -140,7 +140,8 @@ export function HospitalMap({
   const navigate = useHospitalNavigation(all.map(hospitalKey), selectedKey);
   const plottable = getPlottableHospitals(comparison);
   const bounds = computeMapBounds(plottable);
-  const unlocated = all.length - plottable.length;
+  const located = new Set(plottable.map((h) => h.ccn));
+  const unlocated = new Set(all.filter((h) => !located.has(h.ccn)).map((h) => h.ccn)).size;
   const selected = all.find((h) => hospitalKey(h) === selectedKey);
   const selectedPoint = plottable.find((h) => hospitalKey(h) === selectedKey);
   const goOffline = () => setStatus("offline");
