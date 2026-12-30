@@ -126,24 +126,24 @@ export function rejectOtherSnapshot(snapshot: SnapshotIdentity, read: object) {
   }
 }
 
-/** The drug codes in a signature, whose codes are separated by "|". */
-const drugsIn = (signature: string | null) =>
+/** The codes in a signature that name a drug. They are separated by "|". */
+const drugsIn = (signature: string | null, isName: typeof namesDrug) =>
   (signature ?? "").split("|").flatMap((part) => {
     const colon = part.indexOf(":");
     const code = { code_type: part.slice(0, colon), billing_code: part.slice(colon + 1) };
-    return namesDrug(code) ? [part.toUpperCase()] : [];
+    return isName(code) ? [part.toUpperCase()] : [];
   });
 
 /**
  * The drug that every matched signature names: none if no signature names one, null if they
  * differ or only some do. One drug may go by an NDC and a HCPCS code, so sharing either is enough.
  */
-function matchedDrug(badges: ComparisonRows["badges"]) {
+function matchedDrug(badges: ComparisonRows["badges"], isName: typeof namesDrug) {
   let shared: string[] | undefined;
   let isNamed = false;
   for (const { dim, value } of badges) {
     if (dim !== "code_set_signature") continue;
-    const drugs = drugsIn(value);
+    const drugs = drugsIn(value, isName);
     isNamed ||= drugs.length > 0;
     shared = shared ? shared.filter((code) => drugs.includes(code)) : drugs;
     // A revenue code can match thousands of signatures, and most differ early.
@@ -173,8 +173,13 @@ export function renderComparison(
   const units = values("drug_unit");
   const types = values("drug_type");
   const oneUnit = units.size === 1 && types.size === 1;
+  let drug: string[] | null = [];
   // Read only when it can matter.
-  const drug = oneUnit && !namesDrug(query) ? matchedDrug(badges) : [];
+  if (oneUnit && !namesDrug(query)) {
+    drug = matchedDrug(badges, namesDrug);
+    // With a unit these are drugs. If no code names one, hospitals' own item numbers must agree.
+    if (drug?.length === 0 && !units.has(null)) drug = matchedDrug(badges, isDrugCode);
+  }
   const comparable =
     oneUnit &&
     drug !== null &&

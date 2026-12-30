@@ -721,6 +721,8 @@ describe("prices that a brief could describe wrongly", () => {
   const J = { type: "HCPCS", code: "J0002" };
   const ml = { unit: "10", type: "ML" };
   const lowerJ = (n: number) => ({ type: "HCPCS", code: `j000${n}` });
+  /** A hospital's own number in the NDC column, which is too short to be an NDC. */
+  const item = (n: number) => ({ type: "NDC", code: `6110000${n}` });
   it.each([
     ["three drugs without units", [[ndc(1)], [ndc(2)], [ndc(3)]], {}, false],
     ["one drug without units", [[ndc(1)], [ndc(1)], [ndc(1)]], {}, false],
@@ -732,6 +734,19 @@ describe("prices that a brief could describe wrongly", () => {
     ["a drug and a procedure", [[ndc(1)], [{ type: "CPT", code: "00701" }]], ml, false],
     ["two drugs in lower case", [[lowerJ(1)], [lowerJ(2)]], ml, false],
     ["one drug in either case", [[J], [lowerJ(2)]], ml, true],
+    ["two item numbers in one unit", [[item(1)], [item(2)]], ml, false],
+    ["an item number and none, in one unit", [[item(1)], []], ml, false],
+    ["one item number in one unit", [[item(1)], [item(1)]], ml, true],
+    [
+      "one drug with two item numbers",
+      [
+        [J, item(1)],
+        [J, item(2)],
+      ],
+      ml,
+      true,
+    ],
+    ["two item numbers without units", [[item(1)], [item(2)]], {}, true],
     ["no drug", [[{ type: "CPT", code: "00701" }], [{ type: "CPT", code: "00702" }]], {}, true],
   ] as const)(
     "ranks revenue code 250 only for one drug and unit: %s",
