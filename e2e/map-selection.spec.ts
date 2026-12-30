@@ -27,6 +27,11 @@ mapTest(
     await expect(pins.first()).toBeVisible();
     await expect(map.getByRole("list", { name: "Hospitals in this comparison" })).toHaveCount(0);
 
+    // The fixture places all six hospitals on the map, and the five rated ones on the chart.
+    const dots = page.locator("[data-hospital-option]");
+    await expect(pins).toHaveCount(6);
+    await expect(dots).toHaveCount(5);
+
     let pinned = 0;
     let dotted = 0;
     await page.getByRole("combobox", { name: "Sort each hospital group by" }).focus();
@@ -60,8 +65,7 @@ mapTest(
         }
       }
     }
-    expect(pinned).toBe(await pins.count());
-    expect(dotted).toBe(await page.locator("[data-hospital-option]").count());
-    expect(pinned).toBeGreaterThan(1);
+    expect(pinned).toBe(6);
+    expect(dotted).toBe(5);
   },
 );

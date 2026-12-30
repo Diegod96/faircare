@@ -821,6 +821,168 @@ test("keeps the price axis readable when the chart narrows", async ({ page }) =>
   await checkAxis();
 });
 
+for (const { range, price, step } of [
+  { range: "$10 around $10,000", price: 10_000, step: 5 },
+  { range: "$10 around $1,000,000", price: 1_000_000, step: 5 },
+  { range: "a cent around $12", price: 12, step: 0.005 },
+  { range: "$40,000", price: 20_000, step: 20_000 },
+]) {
+  test(`gives close values their own axis labels: prices within ${range}`, async ({
+    page,
+    baseURL,
+    fetchFixtureJson,
+  }) => {
+    await page.route(
+      (url) => url.origin === baseURL && url.pathname === "/api/compare",
+      async (route) => {
+        const result = await fetchFixtureJson<ComparisonResult>(route.request().url());
+        result.hospitals = result.hospitals.slice(0, 3).map((h, i) => ({
+          ...h,
+          mrf_median_usd: price + i * step,
+          mrf_min_usd: price + i * step,
+          mrf_max_usd: price + i * step,
+          quality: h.quality && {
+            ...h.quality,
+            score_raw: null,
+            score_numeric: 1.001 + i * 0.0015,
+            lower_estimate: null,
+            higher_estimate: null,
+          },
+        }));
+        await route.fulfill({ json: result });
+      },
+    );
+    await page.setViewportSize({ width: 320, height: 800 });
+    await page.reload();
+    const chart = page.getByRole("region", { name: "Price vs. quality" });
+    const plot = chart.locator("svg");
+    const checkLabels = async () => {
+      await expect(plot).toBeVisible();
+      // The plot takes its container's width once it is on the page.
+      await expect
+        .poll(() =>
+          plot.evaluate((svg: SVGSVGElement) => {
+            const width = svg.parentElement?.getBoundingClientRect().width ?? 0;
+            return Math.abs(svg.viewBox.baseVal.width - Math.min(640, Math.floor(width)));
+          }),
+        )
+        .toBe(0);
+      const { prices, scores, clipped, touching } = await plot.evaluate((svg) => {
+        const labels = [...svg.querySelectorAll("text:not([data-label])")];
+        const x = labels.filter((label) => label.textContent?.startsWith("$"));
+        const frame = svg.getBoundingClientRect();
+        const boxes = x.map((label) => label.getBoundingClientRect());
+        const read = (all: Element[]) => all.map((label) => label.textContent);
+        return {
+          prices: read(x),
+          scores: read(labels.filter((label) => !x.includes(label))),
+          clipped: read(
+            labels.filter((label) => {
+              const box = label.getBoundingClientRect();
+              return box.left < frame.left || box.right > frame.right;
+            }),
+          ),
+          touching: read(
+            x.filter((_, i) => i > 0 && (boxes[i]?.left ?? 0) - (boxes[i - 1]?.right ?? 0) < 3),
+          ),
+        };
+      });
+      for (const axis of [prices, scores]) {
+        expect(axis.length).toBeGreaterThan(1);
+        expect(new Set(axis).size, axis.join()).toBe(axis.length);
+      }
+      expect({ clipped, touching }, prices.join()).toEqual({ clipped: [], touching: [] });
+    };
+    await checkLabels();
+    await chart.getByText("Chart options").click();
+    await chart.getByRole("button", { name: "Log", exact: true }).click();
+    await checkLabels();
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await checkLabels();
+    await chart.getByRole("button", { name: "Linear", exact: true }).click();
+    await checkLabels();
+  });
+}
+
+test("announces the number of matches and returns from them to the search box on Escape", async ({
+  page,
+}) => {
+  const filters = page.getByRole("region", { name: "Find a procedure" });
+  const search = filters.getByRole("searchbox");
+  const status = filters.getByRole("status");
+  await search.fill("inpatient stay group");
+  const match = filters.getByRole("button", { name: /MS-DRG 001/ });
+  await expect(match).toBeVisible();
+  await expect(status).toHaveText("1 match.");
+  await search.press("Tab");
+  await expect(match).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(match).toHaveCount(0);
+  await expect(search).toBeFocused();
+  await expect(search).toHaveValue("inpatient stay group");
+  await search.fill("synthetic");
+  await expect(status).toHaveText(/^\d+ matches\. See more in the Procedure menu\.$/);
+});
+
+for (const theme of ["light", "dark"] as const) {
+  test(`draws the edges of ${theme} controls at 3 to 1 or more`, async ({ page }, testInfo) => {
+    await page.getByRole("button", { name: theme, exact: true }).click();
+    await page.getByRole("button", { name: "Share", exact: true }).click();
+    const map = page.getByRole("region", { name: "Hospital map" });
+    const controls = {
+      "search box": page.getByRole("searchbox"),
+      "insurance menu": page.getByRole("combobox", { name: "Insurance", exact: true }),
+      "procedure menu": page
+        .getByRole("combobox", { name: "Procedure", exact: true })
+        .locator(".."),
+      "link field": page.getByRole("textbox", { name: "Comparison link" }),
+      "radio outline": page
+        .getByRole("radio", { checked: false })
+        .first()
+        .locator("> span")
+        .first(),
+      "Save button": page.getByRole("button", { name: "Save", exact: true }),
+      "Retry map button": map.getByRole("button", { name: "Retry map" }),
+      "hospital button by the map": map.getByRole("listitem").getByRole("button").first(),
+      "theme switch": page.getByRole("group", { name: "Color theme" }),
+    };
+    const ratios: Record<string, number[]> = {};
+    for (const [name, control] of Object.entries(controls)) {
+      ratios[name] = await control.evaluate((el) => {
+        const canvas = document.createElement("canvas").getContext("2d", {
+          willReadFrequently: true,
+        });
+        if (!canvas) throw new Error("Missing canvas");
+        const luminance = (colors: string[]) => {
+          canvas.clearRect(0, 0, 1, 1);
+          for (const color of colors) {
+            canvas.fillStyle = color;
+            canvas.fillRect(0, 0, 1, 1);
+          }
+          const [r = 0, g = 0, b = 0] = [...canvas.getImageData(0, 0, 1, 1).data]
+            .slice(0, 3)
+            .map((v) => v / 255)
+            .map((v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
+          return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        };
+        const behind: string[] = [];
+        for (let e = el.parentElement; e; e = e.parentElement)
+          behind.unshift(getComputedStyle(e).backgroundColor);
+        const style = getComputedStyle(el);
+        const edge = luminance([...behind, style.borderTopColor]);
+        // Against what the control sits on, and against its own fill.
+        return [luminance(behind), luminance([...behind, style.backgroundColor])].map((fill) => {
+          const ratio = (Math.max(edge, fill) + 0.05) / (Math.min(edge, fill) + 0.05);
+          return Math.floor(ratio * 100) / 100;
+        });
+      });
+    }
+    testInfo.annotations.push({ type: "edge contrast", description: JSON.stringify(ratios) });
+    const faint = Object.entries(ratios).filter(([, pair]) => Math.min(...pair) < 3);
+    expect(faint, JSON.stringify(ratios)).toEqual([]);
+  });
+}
+
 test("a reload keeps this tab's choices, and an opened link wins over them", async ({ page }) => {
   await page.goto("/");
   const insurance = page.getByRole("combobox", { name: "Insurance" });

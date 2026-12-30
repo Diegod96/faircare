@@ -7,6 +7,7 @@ import {
   formatUsdAxis,
   qualityContext,
   qualityUnits,
+  UNRANKED_REASON,
   unrankedPrices,
 } from "../format.js";
 
@@ -181,6 +182,9 @@ const touching = (a: { cx: number; cy: number }, b: { cx: number; cy: number }) 
 const LABEL_H = 12;
 const LABEL_HALO = 2;
 const labelWidth = (s: string) => s.length * 7.5;
+const AXIS_LABEL_GAP = 5;
+/** Amounts are digits with narrow commas and points in between. */
+const amountWidth = (s: string) => s.length * 7.5 - (s.match(/[,.]/g)?.length ?? 0) * 3.5;
 
 function Notice({ children }: { children: ReactNode }) {
   return (
@@ -249,8 +253,7 @@ export function ParetoChart(props: {
   if (unrankedPrices(c))
     return (
       <Notice>
-        Drug quantities or unit types differ or are missing. See published amounts above. No price
-        ranking or conversion is available.
+        {UNRANKED_REASON} See published amounts above. No price ranking or conversion is available.
       </Notice>
     );
   if (c.price_cohort_n === 0) {
@@ -311,6 +314,21 @@ export function ParetoChart(props: {
     x = (v) => M.l + ((v - x0) / (x1 - x0)) * plotW;
     xTicks = stepTicks(x0, x1, step);
   }
+  const xTexts = formatUsdAxis(xTicks);
+  const xLabels = xTicks.map((value, i) => {
+    const text = xTexts[i] as string;
+    const half = amountWidth(text) / 2;
+    // A wide label at the right end stays inside the picture.
+    return { value, text, half, at: Math.min(x(value), W - half) };
+  });
+  // Amounts written in full can be too wide for every tick, so label every second one, or third.
+  const crowded = (all: typeof xLabels) =>
+    all.some((label, i) => {
+      const last = all[i - 1];
+      return last && label.at - label.half < last.at + last.half + AXIS_LABEL_GAP;
+    });
+  let shownX = xLabels;
+  for (let every = 2; crowded(shownX); every++) shownX = xLabels.filter((_, i) => i % every === 0);
   const minY = Math.min(...ys);
   const [y0Raw, y1] = pad(minY, Math.max(...ys));
   const y0 = minY >= 0 ? Math.max(0, y0Raw) : y0Raw;
@@ -557,7 +575,7 @@ export function ParetoChart(props: {
               className="stroke-slate-300 dark:stroke-slate-700"
             />
             <text x={M.l - 8} y={y(t) + 4} textAnchor="end" className="fill-current text-xs">
-              {Number(t.toPrecision(3))}
+              {t}
             </text>
           </g>
         ))}
@@ -569,17 +587,17 @@ export function ParetoChart(props: {
           strokeWidth={1.25}
           className="stroke-slate-500 dark:stroke-slate-400"
         />
-        {xTicks.map((t) => (
-          <g key={`x${t}`}>
+        {shownX.map(({ value, text, at }) => (
+          <g key={`x${value}`}>
             <line
-              x1={x(t)}
-              x2={x(t)}
+              x1={x(value)}
+              x2={x(value)}
               y1={H - M.b}
               y2={H - M.b + 4}
               className="stroke-slate-500 dark:stroke-slate-400"
             />
-            <text x={x(t)} y={H - M.b + 18} textAnchor="middle" className="fill-current text-xs">
-              {formatUsdAxis(t)}
+            <text x={at} y={H - M.b + 18} textAnchor="middle" className="fill-current text-xs">
+              {text}
             </text>
           </g>
         ))}

@@ -43,8 +43,10 @@ for (const endpoint of ["compare", "brief", "provenance"]) {
       await failNext();
       await procedure.selectOption("CPT|00100");
     }
-    const alert = page.getByRole("alert").filter({ hasText: "verify financial assistance" });
+    const alert = page.getByRole("alert").filter({ hasText: "couldn't confirm the data" });
     await expect(alert).toBeVisible();
+    // Missing price data gives the same status, so the message can't blame one of them.
+    await expect(alert).not.toContainText(/price|assistance|polic/i);
     await expect(excerpt).toHaveCount(0);
     await expect(link).toHaveCount(0);
     await alert.getByRole("button", { name: "Retry" }).click();
@@ -103,7 +105,7 @@ test("a successful source response with a revoked host invalidates the compariso
       .getByRole("button", { name: /Where this price comes from: Synthetic Riverside/ })
       .click();
     expect((await source).status()).toBe(200);
-    const alert = page.getByRole("alert").filter({ hasText: "verify financial assistance" });
+    const alert = page.getByRole("alert").filter({ hasText: "couldn't confirm the data" });
     await expect(alert).toBeVisible();
     const links = page.getByRole("link", { name: "Official financial assistance policy" });
     await expect(links).toHaveCount(0);

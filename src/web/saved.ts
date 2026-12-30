@@ -10,15 +10,13 @@ import {
   drugBillingKey,
   drugBillingOptions,
   formatAmountBasis,
-  formatBillingClass,
   formatDrugBilling,
   formatLob,
-  formatMethodology,
   formatPayer,
   formatRelaxableField,
   formatReportingPeriod,
-  formatSetting,
   type Procedure,
+  relaxableChoice,
   syncParamsForDrugBilling,
 } from "./format.js";
 
@@ -148,9 +146,9 @@ export function describeChoices(
     ["Insurance payer", formatPayer(p.payer_canonical)],
     ["Plan type", formatLob(p.line_of_business)],
     ["Price type", formatAmountBasis(p.amount_basis)],
-    ["Care setting", formatSetting(p.setting)],
-    ["Which fees are included", formatBillingClass(p.billing_class)],
-    ["How the rate was set", formatMethodology(p.methodology)],
+    ["Care setting", relaxableChoice(p, "setting")],
+    ["Which fees are included", relaxableChoice(p, "billing_class")],
+    ["How the rate was set", relaxableChoice(p, "methodology")],
     ["Billing modifiers", relaxed.includes("modifiers") ? "Any" : (p.modifiers ?? "None")],
     ...(p.code_type === "NDC" || p.drug_unit !== null || p.drug_type !== null
       ? [["Drug billing", formatDrugBilling(p, relaxed)] as [string, string]]

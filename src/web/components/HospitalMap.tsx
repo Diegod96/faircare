@@ -306,7 +306,7 @@ export function HospitalMap({
                     className={`flex min-h-11 max-w-full items-center font-semibold gap-1.5 rounded-full border px-2.5 py-1 text-left ${
                       isSelected
                         ? "border-teal-600 bg-teal-50 dark:bg-teal-950"
-                        : "border-slate-300 dark:border-slate-700"
+                        : "border-slate-500"
                     }`}
                   >
                     <span

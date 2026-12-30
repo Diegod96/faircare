@@ -12,12 +12,13 @@ import { createApp, loadFinancialAidConfig } from "../src/server/app.js";
 import { createDb } from "../src/server/db.js";
 import { loadManifest } from "../src/server/manifest.js";
 import { computeParetoFrontier } from "../src/shared/pareto.js";
-import type {
-  CatalogResult,
-  ComparisonResult,
-  FinancialAidExposure,
-  HospitalResult,
-  QualityMeasure,
+import {
+  CatalogQuerySchema,
+  type CatalogResult,
+  type ComparisonResult,
+  type FinancialAidExposure,
+  type HospitalResult,
+  type QualityMeasure,
 } from "../src/shared/schemas.js";
 import { App, ComparisonView, PayerSwitchBanner } from "../src/web/App.js";
 import {
@@ -48,8 +49,10 @@ import {
   formatPayer,
   formatQualityScore,
   formatReportingPeriod,
+  formatUsdAxis,
   isReadyToCompare,
   priceRankText,
+  publishedAmount,
   rankTied,
   type SearchParams,
   syncParamsForAmountBasis,
@@ -679,6 +682,30 @@ describe("frozen consumer states", () => {
     expect(text(out)).not.toContain("0 price files");
   });
 
+  it("State 1: tells excluded rates from rates nobody published", () => {
+    const empty = (excluded_counts: ComparisonResult["excluded_counts"]) =>
+      text(view(comparison({ price_cohort_n: 0, excluded_counts })));
+    const none = "No hospital price file published a rate";
+    const widen = "Include prices that don't match exactly";
+
+    expect(empty([])).toContain(none);
+
+    const excluded = empty([
+      { reason: "package_item", count: 1 },
+      { reason: "setting_mismatch", count: 2 },
+    ]);
+    expect(excluded).toContain("No published rates met the comparison rules");
+    expect(excluded).toContain(widen);
+    expect(excluded).not.toContain(none);
+
+    // Nothing the wider match lets differ can bring a package price in.
+    const packaged = empty([{ reason: "package_item", count: 1 }]);
+    expect(packaged).toContain("only as part of a package");
+    expect(packaged).toContain("Reset search");
+    expect(packaged).not.toContain(none);
+    expect(packaged).not.toMatch(/widen the match|don't match exactly/);
+  });
+
   it("State 2: a single price source has percentile N/A and no comparative price claims", () => {
     const c = comparison({
       price_cohort_n: 1,
@@ -797,6 +824,40 @@ describe("Hospital evidence", () => {
     const control = ratedComparison(false, { relaxed_dimensions: ["drug_type"] });
     expect(renderMap(control)).toContain("Median published rate: $1,000.00");
     expect(list(control)).toContain("Lowest of 3 price files");
+  });
+
+  it("never says a measure of one kind of care is about the chosen procedure", () => {
+    const base = ratedComparison(false);
+    const c = {
+      ...base,
+      hospitals: base.hospitals.map((h) => ({
+        ...h,
+        quality: h.quality && { ...h.quality, scope: "procedure_specific" as const },
+      })),
+    };
+    const key = "M990101:990101";
+    const map = createElement(HospitalMap, {
+      comparison: c,
+      selectedKey: key,
+      initialStatus: "offline",
+      onSelect: noop,
+    });
+    const chart = createElement(ParetoChart, { comparison: c, selectedKey: key, onSelect: noop });
+    for (const out of [list(c), text(html(map)), text(html(chart))]) {
+      expect(out).toContain("one kind of care, which may not be the procedure you chose");
+      expect(out).not.toContain("this procedure only");
+    }
+  });
+
+  it("explains unranked prices without claiming that only the units differ", () => {
+    // The server also leaves prices unranked when one code covers different drugs.
+    const c = ratedComparison(false, { cohort_p50: null });
+    const reason = "The drugs or their units differ or are missing.";
+    expect(publishedAmount(hospital("990101", 1000), true)).toBe(
+      `Published amounts: $900.00–$1,100.00. ${reason} No unit conversion.`,
+    );
+    const chart = createElement(ParetoChart, { comparison: c, selectedKey: null, onSelect: noop });
+    expect(text(html(chart))).toContain(reason);
   });
 
   it("shows quality units once, plus scope and period in printable rows", () => {
@@ -948,6 +1009,44 @@ describe("ParetoChart", () => {
         expect(Number.isFinite(t) && t > 0).toBe(true);
         expect(Math.log10(t)).toBeGreaterThanOrEqual(lo - 1e-6);
         expect(Math.log10(t)).toBeLessThanOrEqual(hi + 1e-6);
+      }
+    }
+  });
+
+  it.each([
+    ["short when that is exact", [20_000, 30_000, 40_000], ["$20K", "$30K", "$40K"]],
+    ["one decimal", [10_000, 10_500, 11_000], ["$10K", "$10.5K", "$11K"]],
+    ["never rounder than the mark", [1e6, 1.5e6, 3e6], ["$1M", "$1.5M", "$3M"]],
+    ["in full when no shorter", [10_000, 10_005, 10_010], ["$10,000", "$10,005", "$10,010"]],
+    ["in full for millions", [1e6, 1_000_020], ["$1,000,000", "$1,000,020"]],
+    ["across $10,000", [9_500, 10_000, 10_500], ["$9,500", "$10K", "$10.5K"]],
+    ["cents", [0.5, 1, 1.5], ["$0.50", "$1", "$1.50"]],
+    ["parts of a cent", [10, 10.002, 10.004], ["$10", "$10.002", "$10.004"]],
+  ])("writes price axis labels %s", (_, ticks, labels) => {
+    expect(formatUsdAxis(ticks)).toEqual(labels);
+  });
+
+  it("gives every tick on both axes its own label when prices and scores are close", () => {
+    const close = (price: number, step: number) =>
+      ratedComparison(false, {
+        hospitals: [0, 1, 2].map((i) =>
+          hospital(`99010${i}`, price + i * step, {
+            mrf_min_usd: price + i * step,
+            mrf_max_usd: price + i * step,
+            quality: quality(1.001 + i * 0.0015, null, null),
+          }),
+        ),
+      });
+    for (const c of [close(10_000, 5), close(1_000_000, 5), close(12, 0.005), close(20_000, 9e3)]) {
+      const labels = Array.from(
+        chart(c).matchAll(/class="fill-current text-xs">([^<]+)</g),
+        (match) => match[1] as string,
+      );
+      const prices = labels.filter((label) => label.startsWith("$"));
+      const scores = labels.filter((label) => !label.startsWith("$"));
+      for (const axis of [prices, scores]) {
+        expect(axis.length, axis.join()).toBeGreaterThan(1);
+        expect(new Set(axis).size, axis.join()).toBe(axis.length);
       }
     }
   });
@@ -1278,6 +1377,34 @@ describe("patient-clean output", () => {
       const [beforeDrawer] = out.split('data-testid="diagnostics"');
       expect(beforeDrawer).not.toContain(catalog.snapshot_id);
     }
+  });
+
+  it("says how many procedures match, up to what one catalog answer holds", () => {
+    const catalog = phlCatalog();
+    const status = (n: number) =>
+      text(
+        html(
+          createElement(SearchControls, {
+            search: "",
+            onSearch: noop,
+            cms70Only: true,
+            onCms70Only: noop,
+            procedures: Array.from({ length: n }, (_, i) => phlProcedure(String(i))),
+            searching: false,
+            catalog,
+            selectedProc: catalog.procedures[0],
+            onSelectProc: noop,
+            params: deriveInitialParams(catalog) as CompareParams,
+            onChange: noop,
+          }),
+        ),
+      );
+    expect(status(1)).toContain(" 1 match. ");
+    expect(status(3)).toContain(" 3 matches. ");
+    expect(status(4)).toContain(" 4 matches. See more in the Procedure menu.");
+    const page = CatalogQuerySchema.parse({}).limit;
+    expect(status(page - 1)).toContain(` ${page - 1} matches.`);
+    expect(status(page)).toContain(` ${page} or more matches.`);
   });
 
   it("handles review edge cases: empty search notice, non-negative chart axis, billing caveat, SyntaxError", () => {

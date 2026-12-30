@@ -141,6 +141,31 @@ test("opens another link in the same tab, including one the first catalog page o
   await expect(notice).toHaveCount(0);
 });
 
+test("Back from an opened link returns to the tab's own choices and search", async ({ page }) => {
+  const { summary, procedure, insurance } = parts(page);
+  const search = page.getByRole("searchbox");
+  const common = page.getByRole("checkbox", { name: /Only common services/ });
+  await procedure.selectOption("MS-DRG|001");
+  await search.fill("stay");
+  await common.check();
+  await expect(summary).toContainText("$75,000.00 at Synthetic Summit Regional Hospital");
+  // Two links in a row, so the first Back stays inside a link.
+  await follow(page, linkTo(cash));
+  await expect(insurance).toHaveValue("self_pay|self_pay");
+  await expect(search).toHaveValue("");
+  await follow(page, linkTo(cpt));
+  await expect(summary).toContainText("Median $1,100.00");
+  await page.goBack();
+  await expect(insurance).toHaveValue("self_pay|self_pay");
+  await page.goBack();
+  await expect(procedure).toHaveValue("MS-DRG|001");
+  await expect(insurance).toHaveValue("synthetic_payer_a|commercial");
+  await expect(search).toHaveValue("stay");
+  await expect(common).toBeChecked();
+  await expect(summary).toContainText("$75,000.00 at Synthetic Summit Regional Hospital");
+  expect(await currentHash(page)).toBe("");
+});
+
 for (const [problem, hash] of [
   ["a cut-off link", linkTo(cpt).slice(0, 80)],
   ["an unknown payer", linkTo({ ...cpt, payer_canonical: "call_555_0100" })],
@@ -478,7 +503,8 @@ test("prints the comparison on screen with its sources, dates and caveats", asyn
     .getByText(/^\$[\d,.]+$/)
     .allInnerTexts();
   const amounts = medians.map((m) => Number(m.replace(/[$,]/g, "")));
-  expect(amounts).toEqual([...amounts].sort((a, b) => b - a));
+  // Every rated hospital of the fixture, highest first. Both Valley hospitals share one file.
+  expect(amounts).toEqual([1600, 1600, 1100, 900, 900]);
 
   const shownControls = page
     .locator("button:not([role=radio]), select, input, summary, canvas, .maplibregl-map, svg")

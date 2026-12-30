@@ -146,7 +146,7 @@ function HospitalRows(props: {
             >
               <span
                 aria-hidden="true"
-                className={`mt-1 size-4 shrink-0 rounded-full border print:hidden group-hover:border-teal-600 ${checked ? "border-5 border-teal-700 dark:border-teal-300" : "border-slate-400"}`}
+                className={`mt-1 size-4 shrink-0 rounded-full border print:hidden group-hover:border-teal-600 ${checked ? "border-5 border-teal-700 dark:border-teal-300" : "border-slate-500 dark:border-slate-400"}`}
               />
               <span className="min-w-0">
                 <span className="block font-semibold text-slate-900 group-hover:underline dark:text-slate-100">

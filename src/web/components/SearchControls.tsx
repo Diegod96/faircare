@@ -32,6 +32,7 @@ import {
   hasSupportedBasis,
   isReadyToCompare,
   type Procedure,
+  relaxableChoice,
   type SearchParams,
   syncParamsForAmountBasis,
   syncParamsForDrugBilling,
@@ -76,6 +77,9 @@ function WrappingSelect({ label, ...props }: ComponentProps<"select"> & { label:
     </div>
   );
 }
+
+/** The most procedures one catalog answer holds, so there may be more. */
+const CATALOG_LIMIT = 25;
 
 type ApplyInterpreted = (proc: Procedure | undefined, params: SearchParams) => void;
 
@@ -372,7 +376,6 @@ export function SearchControls(props: {
     }
   };
 
-  /** Null when the matches speak for themselves. */
   function searchMessage() {
     if (props.searchPaused)
       return "Search paused. Your search will resume when you’re back online.";
@@ -381,7 +384,10 @@ export function SearchControls(props: {
       const query = props.search.trim();
       return `No match${query ? ` for '${query}'` : ""}. Your procedure hasn't changed.`;
     }
-    return props.procedures.length > 3 ? "See more in the Procedure menu." : null;
+    const n = props.procedures.length;
+    const found =
+      n >= CATALOG_LIMIT ? `${n} or more matches.` : `${n} match${n === 1 ? "" : "es"}.`;
+    return n > 3 ? `${found} See more in the Procedure menu.` : found;
   }
 
   const [searchOpen, setSearchOpen] = useState(false);
@@ -424,7 +430,10 @@ export function SearchControls(props: {
               if (!e.currentTarget.contains(e.relatedTarget)) setSearchOpen(false);
             }}
             onKeyDown={(e) => {
-              if (e.key === "Escape") setSearchOpen(false);
+              if (e.key !== "Escape") return;
+              // Focus first: it opens the list, and the focused match is about to go.
+              searchRef.current?.focus();
+              setSearchOpen(false);
             }}
           >
             <Field label="Search procedures (name or code)">
@@ -468,7 +477,7 @@ export function SearchControls(props: {
                       : "space-y-1 pt-1 text-sm"
                   }
                 >
-                  <p role="status" className="text-slate-600 empty:sr-only dark:text-slate-300">
+                  <p role="status" className="text-slate-600 dark:text-slate-300">
                     {searchMessage()}
                   </p>
                   {!!props.search.trim() &&
@@ -770,8 +779,8 @@ export function SearchControls(props: {
           Billing and quality filters
           <span className="ml-2 font-normal text-slate-600 dark:text-slate-300">
             {[
-              formatBillingClass(p.billing_class),
-              p.methodology && formatMethodology(p.methodology),
+              relaxableChoice(p, "billing_class"),
+              p.methodology && relaxableChoice(p, "methodology"),
               measure && `${measure.measure_label} (${formatDirection(measure)})`,
             ]
               .filter(Boolean)

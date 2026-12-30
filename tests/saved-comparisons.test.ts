@@ -7,6 +7,7 @@ import type { CompareParams } from "../src/web/api.js";
 import { SavedComparisons } from "../src/web/components/SavedComparisons.js";
 import {
   compareContextLabel,
+  contextFacts,
   deriveInitialParams,
   drugBillingOptions,
   drugModifierOptions,
@@ -99,6 +100,44 @@ describe("comparison links", () => {
         ["Data snapshot", "synthetic-worked-v1"],
       ]),
     );
+  });
+
+  it("says a relaxed choice may vary, apart from what was asked for", () => {
+    const relaxed: CompareParams = {
+      ...strict,
+      tier: "relaxed",
+      relaxed_dimensions: ["setting", "billing_class", "methodology"],
+    };
+    const setting = "May vary (you asked for Outpatient)";
+    const fee = "May vary (you asked for Facility (hospital) fee)";
+    const methodology = "May vary (you asked for Fee Schedule)";
+    expect(describeChoices({ ...shared, params: relaxed })).toEqual(
+      expect.arrayContaining([
+        ["Care setting", setting],
+        ["Which fees are included", fee],
+        ["How the rate was set", methodology],
+      ]),
+    );
+    expect(contextFacts(relaxed)).toEqual(
+      expect.arrayContaining([
+        ["Setting", setting],
+        ["Fee", fee],
+        ["How the rate was set", methodology],
+      ]),
+    );
+    // A choice that was not relaxed still reads as it was asked for.
+    const one: CompareParams = { ...relaxed, relaxed_dimensions: ["setting"] };
+    expect(contextFacts(one)).toEqual(
+      expect.arrayContaining([
+        ["Setting", setting],
+        ["Fee", "Facility (hospital) fee"],
+      ]),
+    );
+    expect(contextFacts(one).map(([label]) => label)).not.toContain("How the rate was set");
+    // Nothing was asked for when the hospital's own price has no method.
+    expect(
+      describeChoices({ ...shared, params: { ...relaxed, methodology: null } }),
+    ).toContainEqual(["How the rate was set", "May vary"]);
   });
 
   it("only accepts choices the snapshot offers", () => {
