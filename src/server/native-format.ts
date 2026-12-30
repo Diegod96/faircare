@@ -454,8 +454,9 @@ export async function readBlocks(
         else batch.push({ offset, bytes });
       }
       const first = next;
-      for (const data of await all(batch.map(({ offset, bytes }) => read(offset, bytes)))) {
-        for (let at = 0; at < data.length; next++) {
+      const parts = await all(batch.map(({ offset, bytes }) => read(offset, bytes)));
+      for (const [i, data] of parts.entries()) {
+        for (let at = 0; at < (batch[i]?.bytes ?? 0); next++) {
           const [, bytes, sha256, rows] = blocks[next] as Block;
           // Parsing holds the thread, so others get a turn between blocks, as a read gives them.
           if (next > first) await setImmediate();

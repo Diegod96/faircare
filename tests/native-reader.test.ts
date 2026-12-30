@@ -1251,6 +1251,15 @@ describe("reads", () => {
       expect(seen.together).toBe(1);
     });
 
+    it("refuses an empty answer from another place that keeps releases", async () => {
+      const { blocks, files } = large();
+      const open: typeof readFrom = (location, name, acceptsSize, use) =>
+        readFrom(location, name, acceptsSize, (_, size) => use(async () => Buffer.alloc(0), size));
+      await expect(readBlocks({ ...files, open }, "lists", blocks, () => {})).rejects.toThrow(
+        "do not match their digest",
+      );
+    });
+
     it("refuses a block outside its file before memory is reserved for it", async () => {
       const { blocks, files } = large();
       const last = blocks[2] as (typeof blocks)[0];
