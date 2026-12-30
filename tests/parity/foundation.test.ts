@@ -459,7 +459,7 @@ describe("text order", () => {
     const expected = [...all].sort(
       (a, b) => byBytes(a.hospital_name, b.hospital_name) || byBytes(a.mrf_id, b.mrf_id),
     );
-    expect(summaries.map((c) => c.ccn)).toEqual([...new Set(expected.map((h) => h.ccn))]);
+    expect(summaries.map((c) => c.ccn)).toEqual(expected.map((h) => h.ccn));
   });
 });
 

@@ -159,7 +159,9 @@ const ID = {
   qualityLeader: "claim:quality_leader",
   qualityCounterpart: "claim:quality_counterpart",
   qualityIndistinguishable: "claim:quality_indistinguishable",
-  hospital: (ccn: string) => `claim:hospital:${ccn}`,
+  /** With the file only for a hospital that has several, each with its own summary. */
+  hospital: (h: HospitalResult, hasSeveral: boolean) =>
+    `claim:hospital:${h.ccn}${hasSeveral ? `:${h.mrf_id}` : ""}`,
   facilityScope: "claim:caveat:facility_scope",
   smallCohort: "claim:caveat:small_cohort",
   relaxedTier: "claim:caveat:relaxed_tier",
@@ -491,11 +493,11 @@ export function buildBriefClaims(
     }
   }
 
-  const seen = new Set<string>();
-  const hospitalClaims = all.flatMap((h) => {
-    // One summary per CCN. For incompatible units use stable file order, never price.
-    if (seen.has(h.ccn)) return [];
-    seen.add(h.ccn);
+  const filesOf = (h: HospitalResult) => all.filter((o) => o.ccn === h.ccn);
+  const hospitalId = (h: HospitalResult) => ID.hospital(h, filesOf(h).length > 1);
+  // One summary per hospital and price file. For incompatible units use stable file order, never
+  // price.
+  const hospitalClaims = all.map((h) => {
     const siblings = h.shared_mrf_sibling
       ? all.filter((o) => o.mrf_id === h.mrf_id && o.ccn !== h.ccn)
       : [];
@@ -503,32 +505,37 @@ export function buildBriefClaims(
       matched < 2 || unranked
         ? []
         : [h.mrf_median_usd === first.mrf_median_usd ? ID.priceHigh : ID.priceLow];
-    return [
-      claim({
-        id: ID.hospital(h.ccn),
-        kind: "hospital_summary",
-        text: describeHospital(
-          h,
-          basis,
-          label,
-          siblings,
-          query.reporting_period,
-          unranked ? (mixesDrugs ? "drugs or units" : "units") : null,
-          comparison,
-          all,
-        ),
-        ccn: h.ccn,
-        mrf_id: h.mrf_id,
-        required_comparison_fact: false,
-        pinned: false,
-        requires: [
-          ...new Set([...caveatIds, ...counterpartId, ...siblings.map((o) => ID.hospital(o.ccn))]),
-        ],
-      }),
-    ];
+    return claim({
+      id: hospitalId(h),
+      kind: "hospital_summary",
+      text: describeHospital(
+        h,
+        basis,
+        label,
+        siblings,
+        query.reporting_period,
+        unranked ? (mixesDrugs ? "drugs or units" : "units") : null,
+        comparison,
+        all,
+      ),
+      ccn: h.ccn,
+      mrf_id: h.mrf_id,
+      required_comparison_fact: false,
+      pinned: false,
+      requires: [...new Set([...caveatIds, ...counterpartId, ...siblings.map(hospitalId)])],
+    });
   });
 
   return [...notices, ...facts, ...hospitalClaims, ...caveats];
+}
+
+/** Tells one hospital's price files apart by campus, or by file ID where the campuses don't. */
+function whichFile(h: HospitalResult, all: readonly HospitalResult[]): string {
+  const others = all.filter((o) => o.ccn === h.ccn && o.mrf_id !== h.mrf_id);
+  if (others.length === 0) return "";
+  const campuses = h.campus_names.join(", ");
+  const isClear = campuses !== "" && others.every((o) => o.campus_names.join(", ") !== campuses);
+  return isClear ? ` (${campuses})` : ` (price file ${h.mrf_id})`;
 }
 
 function describeHospital(
@@ -542,10 +549,11 @@ function describeHospital(
   all: readonly HospitalResult[],
 ): string {
   const unranked = unconfirmed !== null;
+  const name = h.hospital_name + whichFile(h, all);
   const parts = [
     (unranked
-      ? `${h.hospital_name}: published ${basis} amounts across unconfirmed ${unconfirmed} `
-      : `${h.hospital_name}: median ${basis} ${formatMedianUsd(h.mrf_median_usd, all)} `) +
+      ? `${name}: published ${basis} amounts across unconfirmed ${unconfirmed} `
+      : `${name}: median ${basis} ${formatMedianUsd(h.mrf_median_usd, all)} `) +
       `(range ${usd(h.mrf_min_usd)}–${usd(h.mrf_max_usd)} across ${h.eligible_row_count} eligible rate${h.eligible_row_count === 1 ? "" : "s"})`,
   ];
   if (!unranked && h.price_percentile_rank !== null && comparison.price_cohort_n >= 2) {

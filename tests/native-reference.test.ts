@@ -627,6 +627,45 @@ describe("prices that a brief could describe wrongly", () => {
   );
 
   it(
+    "sums up each price file of a hospital that has several",
+    async () => {
+      const { claims, text } = await answers({}, CPT_00200);
+      const ids = claims.filter((c) => c.kind === "hospital_summary").map((c) => c.id);
+      expect(new Set(ids).size).toBe(ids.length);
+      expect(ids.filter((id) => id.includes("990005"))).toEqual([
+        "claim:hospital:990005:M4",
+        "claim:hospital:990005:M7",
+      ]);
+      expect(text("hospital:990005:M4")).toMatch(
+        /^Synthetic Harbor Medical Center \(Harbor Medical\): median negotiated rate \$100\.00 /,
+      );
+      expect(text("hospital:990005:M7")).toMatch(
+        /^Synthetic Harbor Medical Center \(Harbor Shared Campus\): median negotiated rate \$300\.00 /,
+      );
+      expect(claims.find((c) => c.id === "claim:hospital:990005:M7")?.mrf_id).toBe("M7");
+      // The neighbour that shares M7 brings Harbor's summary of M7, not of M4.
+      const neighbour = claims.find((c) => c.kind === "hospital_summary" && c.ccn === "993301");
+      const shared = claims.filter((c) => c.ccn === "993301" && c.mrf_id === "M7");
+      expect(neighbour).toBeDefined();
+      expect(shared).toHaveLength(1);
+      expect(shared[0]?.requires.filter((id) => id.includes("990005"))).toEqual([
+        "claim:hospital:990005:M7",
+      ]);
+
+      // When both name the same campus, the file tells them apart.
+      const { columns, rows } = mrf_to_ccn;
+      const at = Object.keys(columns).indexOf("campus_name");
+      expect(at).toBeGreaterThan(0);
+      const same = { columns, rows: rows.map((row) => row.with(at, "Main")) };
+      const plain = await answers({ mrf_to_ccn: same as typeof mrf_to_ccn }, CPT_00200);
+      expect(plain.text("hospital:990005:M7")).toMatch(
+        /^Synthetic Harbor Medical Center \(price file M7\): /,
+      );
+    },
+    TIMEOUT,
+  );
+
+  it(
     "refuses malformed text alike",
     async () => {
       const bad = "0020\ud800";
