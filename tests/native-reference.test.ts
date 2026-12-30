@@ -586,6 +586,12 @@ describe("prices that a brief could describe wrongly", () => {
       expect(text("caveat:unmatched_files")).toBe(
         "1 price file isn't matched to a hospital. It isn't shown.",
       );
+      const none = { mrf_to_ccn: { ...mrf_to_ccn, rows: [] } };
+      expect(
+        (await answers(none, relaxed(CPT_00300, "drug_type"))).text("notice:no_matched_hospital"),
+      ).toBe(
+        "3 hospital price files had a negotiated rate for CPT 00300 that matched the chosen filters, but none is matched to a hospital, so no prices can be shown.",
+      );
     },
     TIMEOUT,
   );

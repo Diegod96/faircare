@@ -320,9 +320,9 @@ export function buildBriefClaims(
       pinned(
         ID.noMatchedHospital,
         "cohort_notice",
-        `${n} hospital price file${n === 1 ? "" : "s"} had a ${basis} for ${code} that met every ` +
-          `comparability rule, but ${n === 1 ? "it isn't" : "none is"} matched to a hospital, so ` +
-          "no prices can be shown.",
+        `${n} hospital price file${n === 1 ? "" : "s"} had a ${basis} for ${code} that ` +
+          `${unranked ? "matched the chosen filters" : "met every comparability rule"}, but ` +
+          `${n === 1 ? "it isn't" : "none is"} matched to a hospital, so no prices can be shown.`,
       ),
       ...caveats,
     ];
