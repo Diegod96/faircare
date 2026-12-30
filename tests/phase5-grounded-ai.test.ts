@@ -362,21 +362,25 @@ describe("AI config", () => {
     expect(matchPayer("Aetna", payers)).toEqual(payers[0]);
   });
 
-  it("matchPayer breaks ties by short words, and suggests no one of equal payers", () => {
-    const [a, b, blue, bluer] = ["plan_a", "plan_b", "blue_cross", "blue_shield_of_x"].map(
-      (payer_canonical, i) => ({
-        payer_canonical,
-        line_of_business: "commercial",
-        mrf_count: 9 - i,
-      }),
-    ) as [Payer, Payer, Payer, Payer];
+  it("matchPayer breaks ties by a whole name only, and suggests no one of equal payers", () => {
+    const [a, b, blue, bluer] = [
+      ...["synthetic_payer_a", "synthetic_payer_b"],
+      ...["blue_cross", "blue_shield_of_x"],
+    ].map((payer_canonical, i) => ({
+      payer_canonical,
+      line_of_business: "commercial",
+      mrf_count: 9 - i,
+    })) as [Payer, Payer, Payer, Payer];
     const medicareB = { ...b, line_of_business: "medicare" };
-    expect(matchPayer("my plan b", [a, b])).toEqual(b);
-    expect(matchPayer("my plan a", [a, b])).toEqual(a);
-    expect(matchPayer("my plan", [a, b])).toBeNull();
-    expect(matchPayer("my plan", [a, medicareB, b])).toBeNull();
-    // A better match later settles an earlier tie, and short words never outweigh long ones.
-    expect(matchPayer("my plan medicare", [a, b, medicareB])).toEqual(medicareB);
+    expect(matchPayer("tie service with synthetic payer", [a, b])).toBeNull();
+    expect(matchPayer("a tie service with synthetic payer", [a, b])).toBeNull();
+    expect(matchPayer("a tie service with synthetic payer b", [a, b])).toEqual(b);
+    expect(matchPayer("tie service synthetic payer b", [a, b])).toEqual(b);
+    expect(matchPayer("Synthetic Payer-A, please", [b, a])).toEqual(a);
+    expect(matchPayer("synthetic payer b or synthetic payer a", [a, b])).toBeNull();
+    expect(matchPayer("synthetic payer", [a, medicareB, b])).toBeNull();
+    // A better match later settles an earlier tie.
+    expect(matchPayer("synthetic payer medicare", [a, b, medicareB])).toEqual(medicareB);
     expect(matchPayer("blue cross of x", [bluer, blue])).toEqual(blue);
   });
 
