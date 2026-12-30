@@ -11,13 +11,13 @@ import {
   loadNative,
 } from "../src/cli/native-release.js";
 import { loadManifest } from "../src/server/manifest.js";
-import { FIND_CODES_SQL, NATIVE_CATALOG_DDL } from "../src/server/native-format.js";
+import { buildTree, FIND_CODES_SQL, NATIVE_CATALOG_DDL } from "../src/server/native-format.js";
 import { nativeReader } from "../src/server/native-reader.js";
 import { activateRelease, candidateReader, loadRelease } from "../src/server/release-candidate.js";
 import { ReleaseUnavailableError } from "../src/server/release-format.js";
-import { deriveNative, packSmall } from "./native-fixture.js";
+import { deriveNative, packSmall, readEntries } from "./native-fixture.js";
 import { answerCase, RELEASES_DIR, SNAPSHOT_DIR } from "./parity/fixture.js";
-import { recorded, DIGEST as V1_DIGEST } from "./release-candidate-fixture.js";
+import { recorded, UNAVAILABLE, DIGEST as V1_DIGEST } from "./release-candidate-fixture.js";
 import { createTestDatabase, PG_CONTAINER, type TestDatabase } from "./release-candidate-pg.js";
 
 const TIMEOUT = 60_000;
@@ -220,6 +220,45 @@ WHERE datname = current_database() AND wait_event = 'PgSleep' AND query LIKE '${
           "SELECT digest, previous_digest FROM native_active_release",
         );
         expect(rows).toEqual([{ digest: next, previous_digest: digest }]);
+      },
+      TIMEOUT,
+    );
+
+    // Without that column, an unqualified `digest` would mean the release's, and match every row.
+    it.each([
+      ["the first release", false],
+      ["a later release", true],
+    ])(
+      "refuses %s when its catalog rows become another's and lose their digest column",
+      async (_, isLater) => {
+        const next = derived(`synthetic-lost-column-${isLater}`);
+        await loadNative(own, root, digest);
+        if (isLater) await activateNative(own, digest, null);
+        const published = () =>
+          own.script("TABLE native_active_release; TABLE native_publications;");
+        const before = await published();
+        const damaging = {
+          async query(sql: string, params?: unknown[]) {
+            if (sql.includes("INSERT INTO native_publications")) {
+              await own.script(`DELETE FROM native_nodes WHERE digest = '${next}';
+ALTER TABLE native_nodes DROP COLUMN digest;`);
+            }
+            return own.query(sql, params);
+          },
+        };
+        const work = admitNative(damaging, root, next, isLater ? digest : null);
+        await expect(work).rejects.toThrow(ReleaseUnavailableError);
+        expect(await published()).toBe(before);
+        // Every row left is the other release's, and identical to one that this release lost.
+        const { nodes } = buildTree(readEntries(join(root, next)));
+        const { rows } = await own.query(
+          "SELECT level, code_type, billing_code, body FROM native_nodes",
+        );
+        expect(rows).toHaveLength(nodes.length);
+        expect(rows).toEqual(expect.arrayContaining(nodes));
+        expect(await answerCase({ reader: nativeReader(own, root) }, request)).toMatchObject(
+          UNAVAILABLE,
+        );
       },
       TIMEOUT,
     );

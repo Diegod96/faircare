@@ -306,12 +306,13 @@ export async function isNativePublished(
 /**
  * True while the stored rows of release $1 are exactly those its manifest names. Postgres hashes
  * them itself, in the statement that moves the pointer. FOR SHARE waits for an open transaction
- * that is changing one and sees its result.
+ * that is changing one and sees its result. Every column inside a subquery is named with its table:
+ * without that, a column that is gone would mean the outer row's, and match every row.
  */
 const INTACT_SQL = `(SELECT r.snapshot_id = $2
     AND encode(sha256(convert_to(r.manifest, 'UTF8')), 'hex') = r.digest
     AND (SELECT ${NODES_DIGEST_SQL}
-      FROM (SELECT * FROM native_nodes WHERE digest = $1 FOR SHARE) n) = $3
+      FROM (SELECT * FROM native_nodes WHERE native_nodes.digest = $1 FOR SHARE) n) = $3
   FROM (SELECT * FROM native_releases WHERE digest = $1 FOR SHARE) r)`;
 
 /**
