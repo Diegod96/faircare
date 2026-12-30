@@ -224,3 +224,46 @@ test("the hospital list without a map tells the price files of one hospital apar
   await expect(map.locator('[aria-live="polite"]')).toContainText(south);
   await expect(map.locator('[aria-live="polite"]')).toContainText("$1,600.00");
 });
+
+mapTest("typing in the search doesn't draw the comparison again", async ({ page }) => {
+  await page.addInitScript(() => {
+    const seen = { amounts: 0, motion: 0 };
+    Object.assign(window, { seen });
+    // Every drawing of the comparison writes its amounts, and nothing else on the page has any.
+    const format = Object.getOwnPropertyDescriptor(Intl.NumberFormat.prototype, "format");
+    Object.defineProperty(Intl.NumberFormat.prototype, "format", {
+      ...format,
+      get() {
+        seen.amounts++;
+        return format?.get?.call(this);
+      },
+    });
+    // The map asks this each time it checks whether to move.
+    const { matchMedia } = window;
+    window.matchMedia = (query) => {
+      if (query.includes("reduced-motion")) seen.motion++;
+      return matchMedia.call(window, query);
+    };
+  });
+  await page.reload();
+  const seen = () =>
+    page.evaluate(() => ({
+      ...(window as unknown as { seen: { amounts: number; motion: number } }).seen,
+    }));
+  const map = page.getByRole("region", { name: "Hospital map" });
+  await map.scrollIntoViewIfNeeded();
+  await expect(map.locator(".maplibregl-marker")).toHaveCount(6);
+  await page.waitForLoadState("networkidle");
+  const before = await seen();
+  expect(before.amounts).toBeGreaterThan(0);
+
+  await page.getByRole("searchbox").pressSequentially("inpatient", { delay: 30 });
+  await expect(page.getByRole("button", { name: /MS-DRG 001/ })).toBeVisible();
+  await page.getByRole("searchbox").fill("");
+  await expect(page.getByRole("button", { name: /MS-DRG 001/ })).toHaveCount(0);
+  expect(await seen()).toEqual(before);
+
+  // Counting works: another hospital does draw it again.
+  await page.getByRole("radio", { name: /Summit/ }).click();
+  await expect.poll(async () => (await seen()).amounts).toBeGreaterThan(before.amounts);
+});

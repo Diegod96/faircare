@@ -179,6 +179,7 @@ export function HospitalMap({
   // Refit the cohort when bounds change; only pan on an explicit selection change so a retained
   // selectedKey across filter switches never cancels fitBounds.
   useEffect(() => {
+    const bounds: MapBounds | null = JSON.parse(boundsKey);
     const boundsChanged = prevBoundsRef.current !== boundsKey;
     const selectedChanged = prevSelectedRef.current !== selectedKey;
     prevBoundsRef.current = boundsKey;
@@ -198,7 +199,7 @@ export function HospitalMap({
     } else if (selectedChanged && selectedPoint) {
       map.easeTo({ ...motion, center: [selectedPoint.longitude, selectedPoint.latitude] });
     }
-  }, [boundsKey, selectedKey, selectedPoint, bounds]);
+  }, [boundsKey, selectedKey, selectedPoint]);
 
   return (
     <section

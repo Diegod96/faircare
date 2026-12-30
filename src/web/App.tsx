@@ -5,7 +5,17 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
-import { type ReactNode, useEffect, useEffectEvent, useId, useRef, useState } from "react";
+import {
+  memo,
+  type ReactNode,
+  useEffect,
+  useEffectEvent,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { AMOUNT_BASES, COMPARABILITY_POLICY_V1 } from "../shared/policy.js";
 import type {
   ComparisonResult,
@@ -582,6 +592,27 @@ const BASE_CATALOG_KEY = ["catalog", "", false] as const;
 
 type SearchSelection = Choices & { procedure: Procedure };
 
+/** Typing in the search draws the page again, but not the comparison. */
+const DrawnComparison = memo(ComparisonView);
+
+/** One set of functions for good, which always runs the newest version of each. */
+function useStable<T extends Record<string, (...args: never[]) => unknown>>(handlers: T): T {
+  const newest = useRef(handlers);
+  useLayoutEffect(() => {
+    newest.current = handlers;
+  });
+  const [stable] = useState(
+    () =>
+      Object.fromEntries(
+        Object.keys(handlers).map((name) => [
+          name,
+          (...args: never[]) => newest.current[name]?.(...args),
+        ]),
+      ) as T,
+  );
+  return stable;
+}
+
 type ResultSelection = { key: string | null; hospital: string | null; source: string | null };
 
 // Offline render tests have no address bar.
@@ -948,6 +979,60 @@ export function App() {
     }
   };
 
+  const { onSave, ...onComparison } = useStable({
+    onSelect: (hospital: string) => {
+      if (canAct) setResultSelection((prev) => ({ ...prev, hospital }));
+    },
+    onViewSource: (h: HospitalResult) => {
+      const source = hospitalKey(h);
+      if (canAct) {
+        setResultSelection((prev) => ({
+          ...prev,
+          source: prev.source === source ? null : source,
+        }));
+      }
+    },
+    onCloseSource: () => setResultSelection((prev) => ({ ...prev, source: null })),
+    onReset: () => {
+      if (!canAct) return;
+      resetSearch();
+      searchInputRef.current?.focus();
+    },
+    onTryRelaxed: (field: RelaxableField) => {
+      if (!canAct || !displayed) return;
+      update(
+        syncParamsForDrugBilling(
+          { ...displayed.query, tier: "relaxed", relaxed_dimensions: [field] },
+          proc,
+        ),
+      );
+      // The button goes away, so focus moves to the box it ticked.
+      document.getElementById("inexact-prices")?.focus({ preventScroll: true });
+    },
+    onRefreshSnapshot: refresh,
+    onSave: (link: string) => {
+      const { code_type, billing_code } = displayed?.query ?? {};
+      const name = procedureName?.trim() || `${code_type} ${billing_code}`;
+      return saved.save({ name, saved_at: new Date().toISOString(), link });
+    },
+  });
+  const { onRefreshSnapshot } = onComparison;
+  const actions = useMemo(
+    () =>
+      displayed && (
+        <ComparisonActions
+          key={displayedKey}
+          current={canAct}
+          picked={picked}
+          comparison={displayed.data}
+          query={displayed.query}
+          onSave={onSave}
+          onRefreshSnapshot={onRefreshSnapshot}
+        />
+      ),
+    [displayed, displayedKey, canAct, picked, onSave, onRefreshSnapshot],
+  );
+
   if (retryPolicy)
     return (
       <main className="mx-auto max-w-6xl p-6">
@@ -1128,66 +1213,19 @@ export function App() {
             aria-busy={switching}
             className={switching ? "opacity-60 motion-safe:transition-opacity" : ""}
           >
-            <ComparisonView
+            <DrawnComparison
               comparison={displayed.data}
               procedureName={procedureName}
               query={displayed.query}
               missingPriceType={missingPriceType}
               widest={widest.data?.data}
-              actions={
-                <ComparisonActions
-                  key={displayedKey}
-                  current={canAct}
-                  picked={picked}
-                  comparison={displayed.data}
-                  query={displayed.query}
-                  onSave={(savedLink) =>
-                    saved.save({
-                      name:
-                        procedureName?.trim() ||
-                        `${displayed.query.code_type} ${displayed.query.billing_code}`,
-                      saved_at: new Date().toISOString(),
-                      link: savedLink,
-                    })
-                  }
-                  onRefreshSnapshot={refresh}
-                />
-              }
+              actions={actions}
               selectedKey={canAct ? resultSelection.hospital : null}
-              onSelect={(hospital) => {
-                if (canAct) setResultSelection((prev) => ({ ...prev, hospital }));
-              }}
               sourceFor={sourceFor || null}
-              onViewSource={(h) => {
-                const source = hospitalKey(h);
-                if (canAct) {
-                  setResultSelection((prev) => ({
-                    ...prev,
-                    source: prev.source === source ? null : source,
-                  }));
-                }
-              }}
-              onCloseSource={() => setResultSelection((prev) => ({ ...prev, source: null }))}
-              onReset={() => {
-                if (!canAct) return;
-                resetSearch();
-                searchInputRef.current?.focus();
-              }}
-              onTryRelaxed={(field) => {
-                if (!canAct) return;
-                update(
-                  syncParamsForDrugBilling(
-                    { ...displayed.query, tier: "relaxed", relaxed_dimensions: [field] },
-                    proc,
-                  ),
-                );
-                // The button goes away, so focus moves to the box it ticked.
-                document.getElementById("inexact-prices")?.focus({ preventScroll: true });
-              }}
+              {...onComparison}
               aiOn={ai?.enabled}
               insuranceMode={activeCoverage ?? undefined}
               onInsuranceModeChange={setCoverageOverride}
-              onRefreshSnapshot={refresh}
             />
           </div>
         )}
