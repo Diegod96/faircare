@@ -582,7 +582,15 @@ export async function packNative(
       await verifyNative(root, digest);
       return digest;
     }
-    renameSync(staged, target);
+    try {
+      renameSync(staged, target);
+    } catch (error) {
+      // Another run put it there since the look above.
+      const { code } = error as NodeJS.ErrnoException;
+      if (code !== "ENOTEMPTY" && code !== "EEXIST") throw error;
+      await verifyNative(root, digest);
+    }
+    sync(root);
     return digest;
   } finally {
     rmSync(work, { recursive: true, force: true });

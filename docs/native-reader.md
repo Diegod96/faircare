@@ -107,6 +107,8 @@ It refuses text that starts with a byte order mark (U+FEFF) in any column that a
 
 **The manifest's `counts.rates` can't be proven.** It is the number of rates in the snapshot, and a rate without a code is in no file of the release. `verifyNative` only refuses a number smaller than the rates of one code. The other two counts are added up again.
 
+Two runs that pack the same snapshot at once both succeed: the later one verifies the release that the first one finished, and returns it.
+
 ## Tests
 
 | File | Shows |

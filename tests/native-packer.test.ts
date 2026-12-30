@@ -44,6 +44,33 @@ import { deriveNative, editFile, editJson, packSmall, readEntries } from "./nati
 import { answerCase, SNAPSHOT_DIR } from "./parity/fixture.js";
 import { CORPUS } from "./recorded.js";
 
+/** What a test does just before a rename, and the renames and syncs since it was last cleared. */
+const disk = vi.hoisted(() => ({
+  beforeRename: (_to: string) => {},
+  done: [] as string[],
+  paths: new Map<number, string>(),
+}));
+vi.mock("node:fs", async (original) => {
+  const fs = await original<typeof import("node:fs")>();
+  return {
+    ...fs,
+    openSync: (...args: Parameters<typeof fs.openSync>) => {
+      const fd = fs.openSync(...args);
+      disk.paths.set(fd, String(args[0]));
+      return fd;
+    },
+    fsyncSync: (fd: number) => {
+      fs.fsyncSync(fd);
+      disk.done.push(`sync ${disk.paths.get(fd)}`);
+    },
+    renameSync: (from: string, to: string) => {
+      disk.beforeRename(to);
+      fs.renameSync(from, to);
+      disk.done.push(`rename ${to}`);
+    },
+  };
+});
+
 const TIMEOUT = 60_000;
 let scratch: string;
 let packed: string;
@@ -112,6 +139,42 @@ describe("packNative", () => {
     await expect(packSmall(loadManifest(SNAPSHOT_DIR), root)).rejects.toThrow(message);
     expect(readdirSync(root)).toEqual([DIGEST]);
     expect(contents()).toEqual(before);
+  });
+
+  describe("when another run finishes the same release just before the rename", () => {
+    const race = async (damage: (dir: string) => void) => {
+      const root = temp();
+      const target = join(root, DIGEST);
+      let raced = 0;
+      disk.beforeRename = (to) => {
+        if (to !== target || raced++) return;
+        cpSync(join(packed, DIGEST), target, { recursive: true });
+        damage(target);
+      };
+      const packing = packSmall(loadManifest(SNAPSHOT_DIR), root);
+      const result = await packing.finally(() => {
+        disk.beforeRename = () => {};
+        expect(raced).toBe(1);
+        expect(readdirSync(root)).toEqual([DIGEST]);
+      });
+      return result;
+    };
+
+    it("returns that one", async () => {
+      expect(await race(() => {})).toBe(DIGEST);
+    });
+
+    it("fails if that one is damaged", async () => {
+      const damaged = race((dir) => appendFileSync(join(dir, "prices.ndjson"), "x"));
+      await expect(damaged).rejects.toThrow("wrong size");
+    });
+  });
+
+  it("syncs the release root after the rename", async () => {
+    const root = temp();
+    disk.done = [];
+    await packSmall(loadManifest(SNAPSHOT_DIR), root);
+    expect(disk.done.slice(-2)).toEqual([`rename ${join(root, DIGEST)}`, `sync ${root}`]);
   });
 
   it("refuses codes.ndjson over its own limit", async () => {
