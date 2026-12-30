@@ -12,12 +12,13 @@ import { createApp, loadFinancialAidConfig } from "../src/server/app.js";
 import { createDb } from "../src/server/db.js";
 import { loadManifest } from "../src/server/manifest.js";
 import { computeParetoFrontier } from "../src/shared/pareto.js";
-import type {
-  CatalogResult,
-  ComparisonResult,
-  FinancialAidExposure,
-  HospitalResult,
-  QualityMeasure,
+import {
+  CatalogQuerySchema,
+  type CatalogResult,
+  type ComparisonResult,
+  type FinancialAidExposure,
+  type HospitalResult,
+  type QualityMeasure,
 } from "../src/shared/schemas.js";
 import { App, ComparisonView, PayerSwitchBanner } from "../src/web/App.js";
 import {
@@ -1376,6 +1377,34 @@ describe("patient-clean output", () => {
       const [beforeDrawer] = out.split('data-testid="diagnostics"');
       expect(beforeDrawer).not.toContain(catalog.snapshot_id);
     }
+  });
+
+  it("says how many procedures match, up to what one catalog answer holds", () => {
+    const catalog = phlCatalog();
+    const status = (n: number) =>
+      text(
+        html(
+          createElement(SearchControls, {
+            search: "",
+            onSearch: noop,
+            cms70Only: true,
+            onCms70Only: noop,
+            procedures: Array.from({ length: n }, (_, i) => phlProcedure(String(i))),
+            searching: false,
+            catalog,
+            selectedProc: catalog.procedures[0],
+            onSelectProc: noop,
+            params: deriveInitialParams(catalog) as CompareParams,
+            onChange: noop,
+          }),
+        ),
+      );
+    expect(status(1)).toContain(" 1 match. ");
+    expect(status(3)).toContain(" 3 matches. ");
+    expect(status(4)).toContain(" 4 matches. See more in the Procedure menu.");
+    const page = CatalogQuerySchema.parse({}).limit;
+    expect(status(page - 1)).toContain(` ${page - 1} matches.`);
+    expect(status(page)).toContain(` ${page} or more matches.`);
   });
 
   it("handles review edge cases: empty search notice, non-negative chart axis, billing caveat, SyntaxError", () => {

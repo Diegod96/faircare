@@ -904,6 +904,26 @@ for (const { range, price, step } of [
   });
 }
 
+test("announces the number of matches and returns from them to the search box on Escape", async ({
+  page,
+}) => {
+  const filters = page.getByRole("region", { name: "Find a procedure" });
+  const search = filters.getByRole("searchbox");
+  const status = filters.getByRole("status");
+  await search.fill("inpatient stay group");
+  const match = filters.getByRole("button", { name: /MS-DRG 001/ });
+  await expect(match).toBeVisible();
+  await expect(status).toHaveText("1 match.");
+  await search.press("Tab");
+  await expect(match).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(match).toHaveCount(0);
+  await expect(search).toBeFocused();
+  await expect(search).toHaveValue("inpatient stay group");
+  await search.fill("synthetic");
+  await expect(status).toHaveText(/^\d+ matches\. See more in the Procedure menu\.$/);
+});
+
 test("a reload keeps this tab's choices, and an opened link wins over them", async ({ page }) => {
   await page.goto("/");
   const insurance = page.getByRole("combobox", { name: "Insurance" });
