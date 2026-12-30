@@ -118,6 +118,21 @@ test("keeps paying cash when the next procedure has no cash price, and says so",
   await expect(page.getByText("$700.00", { exact: true })).toBeVisible();
 });
 
+test("widens the match by what left the prices out", async ({ page }) => {
+  await page.getByText("Billing and quality filters").click();
+  await page
+    .getByRole("combobox", { name: "Which fees are included" })
+    .selectOption("professional");
+  await page
+    .getByRole("combobox", { name: "Insurance", exact: true })
+    .selectOption({ label: "Self-Pay / Uninsured" });
+  await page.getByRole("button", { name: "Include prices that don't match exactly" }).click();
+  await expect(page.getByRole("list", { name: "Comparison summary" })).toContainText(
+    "May differ: which fees are included",
+  );
+  await expect(page.getByText("$700.00", { exact: true })).toBeVisible();
+});
+
 test("blocks including inexact prices from changing searches while a new result is pending", async ({
   page,
   baseURL,

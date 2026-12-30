@@ -804,7 +804,7 @@ describe("frozen consumer states", () => {
 
     const relaxed = (relaxed_dimensions: ComparisonResult["relaxed_dimensions"]) =>
       text(view({ ...empty, policy_tier: "relaxed", relaxed_dimensions }));
-    expect(relaxed(["methodology"])).toContain("or let more things differ under Price matching.");
+    expect(relaxed(["methodology"])).toContain("or also tick under Price matching: Care setting.");
     expect(relaxed(["methodology"])).not.toContain("widen the match");
     // Everything that left a rate out may already differ, though other things may not yet.
     expect(relaxed(["methodology", "setting"])).toContain("Try another option.");

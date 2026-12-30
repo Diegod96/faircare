@@ -7,7 +7,12 @@ import {
 } from "@tanstack/react-query";
 import { type ReactNode, useEffect, useEffectEvent, useId, useRef, useState } from "react";
 import { AMOUNT_BASES, COMPARABILITY_POLICY_V1 } from "../shared/policy.js";
-import type { ComparisonResult, HospitalResult, InsuranceMode } from "../shared/schemas.js";
+import type {
+  ComparisonResult,
+  HospitalResult,
+  InsuranceMode,
+  RelaxableField,
+} from "../shared/schemas.js";
 import {
   ApiError,
   briefQueryKey,
@@ -214,7 +219,7 @@ export function CohortStateNotice(props: {
   /** The price type asked for, when no file has one for this procedure under any filter. */
   missingPriceType?: string | null;
   onReset?: () => void;
-  onTryRelaxed?: () => void;
+  onTryRelaxed?: (field: RelaxableField) => void;
 }) {
   const c = props.comparison;
   const excluded = c.excluded_counts.filter((e) => e.count > 0);
@@ -224,13 +229,15 @@ export function CohortStateNotice(props: {
     unmatched === 0 && excluded.length > 0 && excluded.every((e) => e.reason === "package_item");
   const missing = unmatched === 0 && !packageOnly && props.missingPriceType;
   // A wider match can only bring in rates that were left out over something it lets differ.
-  const canWiden =
-    !missing &&
-    excluded.some(({ reason }) =>
-      COMPARABILITY_POLICY_V1.relaxable_fields.some(
-        (field) => reason === `${field}_mismatch` && !c.relaxed_dimensions.includes(field),
-      ),
-    );
+  const widening = missing
+    ? []
+    : COMPARABILITY_POLICY_V1.relaxable_fields.filter(
+        (field) =>
+          !c.relaxed_dimensions.includes(field) &&
+          excluded.some(({ reason }) => reason === `${field}_mismatch`),
+      );
+  // How a rate was set changes the least about what is paid for, so that goes first if it can help.
+  const firstWider = widening.find((field) => field === "methodology") ?? widening[0];
   const otherInsurance = excluded.filter(
     ({ reason }) => reason === "payer_canonical_mismatch" || reason === "line_of_business_mismatch",
   ).length;
@@ -240,11 +247,11 @@ export function CohortStateNotice(props: {
     otherInsurance > 0 &&
     otherInsurance + Number(otherPriceType) === excluded.length;
   const advice = `Try another option${
-    !canWiden
+    !firstWider
       ? ""
       : c.policy_tier === "strict"
         ? ", or widen the match"
-        : ", or let more things differ under Price matching"
+        : `, or also tick under Price matching: ${widening.map(formatRelaxableField).join(", ")}`
   }.`;
   const box =
     "rounded-lg border border-slate-300 bg-white p-4 text-sm dark:border-slate-700 dark:bg-slate-900";
@@ -285,8 +292,12 @@ export function CohortStateNotice(props: {
               Reset search
             </button>
           )}
-          {c.policy_tier === "strict" && canWiden && props.onTryRelaxed && (
-            <button type="button" className="btn-secondary" onClick={props.onTryRelaxed}>
+          {c.policy_tier === "strict" && firstWider && props.onTryRelaxed && (
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => props.onTryRelaxed?.(firstWider)}
+            >
               Include prices that don't match exactly
             </button>
           )}
@@ -331,7 +342,7 @@ export function ComparisonView(props: {
   onViewSource?: (h: HospitalResult) => void;
   onCloseSource?: () => void;
   onReset?: () => void;
-  onTryRelaxed?: () => void;
+  onTryRelaxed?: (field: RelaxableField) => void;
   onRefreshSnapshot?: () => void;
   aiOn?: boolean;
   insuranceMode?: InsuranceMode;
@@ -1185,11 +1196,11 @@ export function App() {
                 resetSearch();
                 searchInputRef.current?.focus();
               }}
-              onTryRelaxed={() => {
+              onTryRelaxed={(field) => {
                 if (canAct)
                   update(
                     syncParamsForDrugBilling(
-                      { ...displayed.query, tier: "relaxed", relaxed_dimensions: ["methodology"] },
+                      { ...displayed.query, tier: "relaxed", relaxed_dimensions: [field] },
                       proc,
                     ),
                   );
