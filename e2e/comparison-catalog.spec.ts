@@ -752,6 +752,56 @@ for (const between of ["a reload", "a saved comparison"] as const) {
   );
 }
 
+for (const first of ["the page", "the person"] as const) {
+  apiTest(
+    `keeps the insurance the person chose in either of two saves, ${first} choosing it first`,
+    async ({ page, baseURL, buildSnapshot }) => {
+      let app = await buildSnapshot("synthetic-insured", withRates([...fixtureRates, cashRate]));
+      const updated = await buildSnapshot("synthetic-cash-only", withRates([cashRate]));
+      const comparisons = await serveFrom(page, baseURL, () => app);
+      const save = page.getByRole("button", { name: "Save", exact: true });
+      const choosing = {
+        // A visit without a link or history shows this insurance unasked.
+        "the page": async () => {
+          await page.goto("/");
+        },
+        "the person": async () => {
+          await insurance(page).selectOption({ label: "Self-Pay / Uninsured" });
+          await expect(summary(page)).toContainText("$700.00 at Synthetic Riverside");
+          await insurance(page).selectOption({ label: "Synthetic Payer A (Commercial)" });
+        },
+      };
+      await page.goto("/");
+      await expect(summary(page)).toContainText("Median $1,100.00");
+      await choosing[first]();
+      await expect(summary(page)).toContainText("Median $1,100.00");
+      await save.click();
+      await expect(page.getByText("Saved in this browser.")).toBeVisible();
+      await choosing[first === "the page" ? "the person" : "the page"]();
+      await expect(summary(page)).toContainText("Median $1,100.00");
+      await save.click();
+
+      await page.getByText("Saved comparisons (1)", { exact: true }).click();
+      await page.getByRole("list", { name: "Saved comparisons" }).getByRole("link").click();
+      await expect(summary(page)).toContainText("Median $1,100.00");
+      await page.getByText("Billing and quality filters").click();
+      await page.getByRole("combobox", { name: "CMS quality measure" }).selectOption({ index: 0 });
+      await expect.poll(() => page.evaluate(() => window.location.hash)).toBe("");
+      await expect(summary(page)).toContainText("Median $1,100.00");
+
+      app = updated;
+      const before = comparisons.length;
+      await refreshFromExpiredSource(page, "Riverside");
+      await expect(page.getByRole("alert").filter({ hasText: "no prices for" })).toHaveText(
+        gone("Synthetic Payer A (Commercial)"),
+      );
+      await expect(insurance(page)).toHaveValue("");
+      await expect(summary(page)).toHaveCount(0);
+      expect(comparisons.slice(before)).toEqual([]);
+    },
+  );
+}
+
 /** Payer A has a facility and a professional rate for the stay. Payer B has anesthesia only. */
 function twoPayers() {
   const change = (item: string, changes: Record<number, string>) => {

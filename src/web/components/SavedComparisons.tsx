@@ -3,6 +3,7 @@ import { compareContextLabel, formatAmountBasis, formatPayer } from "../format.j
 import {
   comparisonKey,
   describeChoices,
+  encodeComparison,
   parseSaved,
   readSaved,
   SAVED_KEY,
@@ -33,9 +34,16 @@ export function useSavedComparisons() {
     save: (entry: SavedEntry): SaveResult => {
       const current = readSaved();
       const key = comparisonKey(entry.link);
-      if (current.some((item) => comparisonKey(parseSaved(item)?.link ?? "") === key))
-        return "already";
-      return write([JSON.stringify(entry), ...current]) ? "saved" : "failed";
+      const at = current.findIndex((item) => comparisonKey(parseSaved(item)?.link ?? "") === key);
+      const kept = parseSaved(current[at] ?? "null");
+      if (!kept) return write([JSON.stringify(entry), ...current]) ? "saved" : "failed";
+      // Saved once. What the person chose themselves in either save stays their own choice.
+      const now = parseSaved(JSON.stringify(entry))?.comparison.picked;
+      const picked = kept.comparison.picked?.filter((name) => now?.includes(name));
+      const link = encodeComparison({ ...kept.comparison, picked });
+      if (link === kept.link) return "already";
+      const next = JSON.stringify({ ...entry, link });
+      return write(current.map((item, i) => (i === at ? next : item))) ? "saved" : "failed";
     },
     // Identical entries are interchangeable, so remove just one of them.
     remove: (item: string) => {
