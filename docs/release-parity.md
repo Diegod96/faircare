@@ -15,7 +15,7 @@ An earlier experiment, release format v1, still used DuckDB as its query engine.
 
 `tests/parity/fixture.ts` holds the paths, configuration, requests and `answerCase()`. To check the recording, run `pnpm tsx tests/parity/build-fixture.ts <new directory>` and `diff -r` the result with `fixture-v1`.
 
-Add new requests in another test file and compare the readers live. Don't edit the corpus. There are two exceptions, each approved by the owner. One is a wording-only update of brief sentences, committed with a listing of every changed sentence and no change to statuses, numbers, IDs or requests. The other corrects a recorded value that captured a bug, in its own commit that lists every old and new value.
+Add new requests in another test file and compare the readers live. Don't edit the corpus. There are two exceptions, each approved by the owner. One is a wording-only update of brief sentences, committed with a listing of every changed sentence and no change to statuses, numbers, IDs or requests. The other corrects a recorded value that captured a bug, in its own commit that lists every old and new value. Under the second, two recorded briefs got one summary for each price file of a hospital that has several; that one was approved under the owner's delegation.
 
 ## Reader contract
 
