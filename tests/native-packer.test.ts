@@ -29,6 +29,7 @@ import { loadManifest, type Snapshot } from "../src/server/manifest.js";
 import {
   type Block,
   type CodeEntry,
+  compareRanked,
   HARD_REASONS,
   MAX_CODES_BYTES,
   NATIVE_FILES,
@@ -420,6 +421,18 @@ describe("packNative", () => {
   });
 });
 
+it("packs prices without a payer, which count in the search but are not stored", async () => {
+  const root = temp();
+  const snapshot = await snapshotWith({
+    rates: "SELECT * REPLACE (NULL::VARCHAR AS payer_canonical) FROM rates",
+  });
+  const digest = await packSmall(snapshot, root);
+  const json = (name: string) => JSON.parse(readFileSync(join(root, digest, name), "utf8"));
+  expect(json("pickers.json").payers).toEqual([]);
+  expect(readEntries(join(root, digest)).flatMap(([, , , , , prices]) => prices)).toEqual([]);
+  expect(json("search.json").rows).toContainEqual(["CPT", "00600", expect.any(String), 1, 0]);
+});
+
 describe("a snapshot from before some columns", () => {
   const lacks = (table: string, column: string) => `SELECT * EXCLUDE (${column}) FROM ${table}`;
   it.each<[string, Edits]>([
@@ -733,6 +746,31 @@ describe("verifyNative", () => {
       },
     ],
     [
+      "a file at another hospital in the comparison than in the provenance",
+      "campuses and mappings differ",
+      (dir) =>
+        editJson(dir, "sources.json", ({ campuses }) => {
+          const [m1, m5] = ["M1", "M5"].map((id) => campuses.find(({ mrf_id }) => mrf_id === id));
+          Object.assign(m5 ?? {}, { ...m1, mrf_id: "M5" });
+        }),
+    ],
+    [
+      "a hospital that only the provenance names",
+      "campuses and mappings differ",
+      (dir) =>
+        editJson(dir, "sources.json", (value) => {
+          value.campuses = value.campuses.filter(({ mrf_id }) => mrf_id !== "M5");
+        }),
+    ],
+    [
+      "a hospital with another name in the comparison than in the provenance",
+      "a hospital has two names",
+      (dir) =>
+        editJson(dir, "sources.json", ({ campuses }) => {
+          for (const campus of campuses) if (campus.mrf_id === "M5") campus.hospital_name = "Other";
+        }),
+    ],
+    [
       "a hard exclusion that no rule gives",
       "A block has the wrong rows",
       (dir) =>
@@ -741,6 +779,33 @@ describe("verifyNative", () => {
           '["package_item","HCPCS:J0001"',
           '["package_ite?","HCPCS:J0001"',
         ),
+    ],
+    ...[
+      ["more files than have its rights", "CPT:00600", 999],
+      ["fewer files than have its prices", "CPT:00200", 5],
+    ].map(([name, code, files]): [string, string, (dir: string) => void] => [
+      `a searchable code with ${name}`,
+      "a searchable code has an impossible number of files",
+      (dir) =>
+        editJson(dir, "search.json", ({ rows }) => {
+          for (const row of rows) if (`${row[0]}:${row[1]}` === code) row[3] = Number(files);
+          rows.sort(compareRanked);
+        }),
+    ]),
+    [
+      "no payer to choose",
+      "a payer with prices cannot be chosen",
+      (dir) => editJson(dir, "pickers.json", ({ payers }) => void payers.splice(0)),
+    ],
+    [
+      "a payer to choose without one of its plan types",
+      "a payer with prices cannot be chosen",
+      (dir) =>
+        editJson(dir, "pickers.json", ({ payers }) => {
+          for (const payer of payers) {
+            if (payer.payer_canonical === "self_pay") payer.line_of_business = "commercial";
+          }
+        }),
     ],
     [
       "a wrong membership total",
