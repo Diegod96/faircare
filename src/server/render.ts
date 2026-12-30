@@ -155,10 +155,11 @@ export function renderComparison(
       : new Set([query[field]]);
   const units = values("drug_unit");
   const types = values("drug_type");
-  const drugs = isDrugCode(query) ? [] : matchedDrugs(badges);
+  const oneUnit = units.size === 1 && types.size === 1;
+  // A revenue code can match thousands of signatures, so they are read only when they can matter.
+  const drugs = oneUnit && !isDrugCode(query) ? matchedDrugs(badges) : [];
   const comparable =
-    units.size === 1 &&
-    types.size === 1 &&
+    oneUnit &&
     // One drug may go by an NDC and a HCPCS code, so all its items must share either.
     (!drugs[0] || drugs[0].some((code) => drugs.every((codes) => codes.includes(code)))) &&
     ((!units.has(null) && !types.has(null)) ||
