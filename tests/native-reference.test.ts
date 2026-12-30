@@ -8,6 +8,7 @@ import { dirname, join } from "node:path";
 import type { DuckDBInstance } from "@duckdb/node-api";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { admitNative } from "../src/cli/native-release.js";
+import { normalizeItemCodes } from "../src/cli/normalize.js";
 import { rows } from "../src/server/compare.js";
 import { createDb, withConnection } from "../src/server/db.js";
 import { loadManifest } from "../src/server/manifest.js";
@@ -21,15 +22,22 @@ import {
   COMPARABILITY_POLICY_V1 as POLICY,
   SETTINGS,
 } from "../src/shared/policy.js";
-import type { CatalogResult, CompareQuery, ComparisonResult } from "../src/shared/schemas.js";
+import type {
+  BriefResponse,
+  CatalogResult,
+  CompareQuery,
+  ComparisonResult,
+} from "../src/shared/schemas.js";
 import { buildWorkedFixture } from "./fixtures/worked-comparison/build-fixture.js";
 import { memoryCatalog } from "./native-catalog.js";
 import { packSmall } from "./native-fixture.js";
 import {
   answerCase,
   CPT_00200,
+  CPT_00300,
   comparePath,
   PARITY_LOOKUP_FAILURES,
+  PARITY_SNAPSHOT_ID,
   PARITY_TABLES,
   type ParityCase,
 } from "./parity/fixture.js";
@@ -413,6 +421,188 @@ describe("text after a byte order mark", () => {
         const only = await answer<ComparisonResult>(native, { name: "marked", path: marked });
         expect(only.price_cohort_n).toBe(1);
       });
+    },
+    TIMEOUT,
+  );
+});
+
+describe("prices that a brief could describe wrongly", () => {
+  type Tables = typeof PARITY_TABLES;
+  type Codes = Parameters<typeof normalizeItemCodes>[0];
+  const more = <T extends { rows: unknown[][] }>(table: T, rows: unknown[][]) => ({
+    ...table,
+    rows: [...table.rows, ...rows],
+  });
+  /** One item per entry, coded as ingestion does it, on top of the parity snapshot. */
+  function withItems(
+    added: { mrf: string; codes: Codes; amounts: string[]; unit?: string; type?: string }[],
+  ) {
+    const [items, itemCodes, rates]: unknown[][][] = [[], [], []];
+    for (const [n, { mrf, codes, amounts, unit = null, type = null }] of added.entries()) {
+      const id = `added-${n}`;
+      const coded = normalizeItemCodes(codes);
+      if (!coded) throw new Error("No codes");
+      const { is_package, code_set_signature } = coded;
+      items?.push([id, mrf, "added", "outpatient", is_package, code_set_signature, unit, type]);
+      for (const c of coded.codes) {
+        itemCodes?.push([id, c.code_type, c.billing_code, c.code_system, null, "public_domain"]);
+      }
+      for (const [i, amount] of amounts.entries()) {
+        rates?.push([
+          ...[`${id}-${i}`, id, "facility", "negotiated_dollar", "fee_schedule", null],
+          ...["synthetic_payer_a", "commercial", amount, null, null, false],
+        ]);
+      }
+    }
+    return {
+      items: more(PARITY_TABLES.items, items ?? []),
+      item_codes: more(PARITY_TABLES.item_codes, itemCodes ?? []),
+      rates: more(PARITY_TABLES.rates, rates ?? []),
+    } as Partial<Tables>;
+  }
+
+  /** The comparison and the brief, which both readers must give in the same bytes. */
+  async function answers(tables: Partial<Tables>, query: CompareQuery) {
+    const dir = mkdtempSync(join(tmpdir(), "faircare-native-brief-"));
+    const db = await createDb();
+    try {
+      await buildWorkedFixture(dir, {
+        snapshotId: PARITY_SNAPSHOT_ID,
+        tableOverrides: { ...PARITY_TABLES, ...tables },
+      });
+      const snapshot = loadManifest(dir);
+      writeFileSync(join(dirname(snapshot.files.rates), POLICY_LOOKUPS_FILENAME), "{}");
+      const root = join(dir, "releases");
+      const catalog = memoryCatalog();
+      await admitNative(catalog, root, await packSmall(snapshot, root), null);
+      const requests: ParityCase[] = [
+        { name: "compare", path: comparePath(query) },
+        {
+          name: "brief",
+          path: "/api/brief",
+          body: JSON.stringify({
+            snapshot_id: PARITY_SNAPSHOT_ID,
+            comparison_params: query,
+            insurance_mode: "insured",
+          }),
+        },
+      ];
+      const [expected, actual] = await Promise.all(
+        [duckDbReader(db, snapshot), nativeReader(catalog, root)].map((reader) =>
+          Promise.all(requests.map((request) => answerCase({ reader }, request))),
+        ),
+      );
+      expect(JSON.stringify(actual)).toBe(JSON.stringify(expected));
+      expect(expected?.map((r) => r.status)).toEqual([200, 200]);
+      const [comparison, brief] = (expected ?? []).map((r) => r.body) as [
+        ComparisonResult,
+        BriefResponse,
+      ];
+      const { claims } = brief;
+      const ids = new Set(claims.map((c) => c.id));
+      expect(claims.flatMap((c) => c.requires).filter((id) => !ids.has(id))).toEqual([]);
+      const text = (id: string) => claims.find((c) => c.id === `claim:${id}`)?.text;
+      return { comparison, claims, text };
+    } finally {
+      db.closeSync();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  const { mrf_to_ccn } = PARITY_TABLES;
+  const relaxed = (
+    query: CompareQuery,
+    ...relaxed_dimensions: CompareQuery["relaxed_dimensions"]
+  ) => ({ ...query, tier: "relaxed", relaxed_dimensions }) as CompareQuery;
+
+  it(
+    "names the lowest and highest among the files matched to a hospital, and counts the others",
+    async () => {
+      const { comparison, claims, text } = await answers({}, CPT_00200);
+      expect(comparison.price_cohort_n).toBe(6);
+      expect(text("price_low")).toBe(
+        "Lowest median negotiated rate among the 5 comparable price files matched to a hospital: Synthetic Harbor Medical Center at $100.00.",
+      );
+      expect(text("price_high")).toBe(
+        "Highest median negotiated rate among the 5 comparable price files matched to a hospital: Synthetic Harbor Medical Center, Synthetic Orthopedic Specialty Hospital at $300.00, a spread of $200.00 from the lowest ($100.00).",
+      );
+      const caveat = claims.find((c) => c.id === "claim:caveat:unmatched_files");
+      expect(caveat).toMatchObject({
+        pinned: true,
+        text: "1 comparable price file isn't matched to a hospital. It isn't shown, but still counts in price ranks.",
+      });
+    },
+    TIMEOUT,
+  );
+
+  it(
+    "names no lowest or highest when one of several files is matched to a hospital",
+    async () => {
+      const rows = mrf_to_ccn.rows.filter(([mrf]) => mrf === "M4");
+      const { comparison, claims, text } = await answers(
+        { mrf_to_ccn: { ...mrf_to_ccn, rows } },
+        CPT_00200,
+      );
+      expect(comparison.price_cohort_n).toBe(6);
+      expect(claims.filter((c) => c.kind === "price_low" || c.kind === "price_high")).toEqual([]);
+      expect(text("notice:single_matched_file")).toBe(
+        "Only one of the 6 comparable price files is matched to a hospital, so there is no lowest or highest price to show.",
+      );
+      expect(text("caveat:unmatched_files")).toBe(
+        "5 comparable price files aren't matched to a hospital. They aren't shown, but still count in price ranks.",
+      );
+    },
+    TIMEOUT,
+  );
+
+  it(
+    "tells files without a hospital from no files",
+    async () => {
+      const query = { ...CPT_00200, billing_code: "00500" };
+      const one = await answers({}, query);
+      expect(one.comparison.price_cohort_n).toBe(1);
+      expect(one.text("notice:no_matched_hospital")).toBe(
+        "1 hospital price file had a negotiated rate for CPT 00500 that met every comparability rule, but it isn't matched to a hospital, so no prices can be shown.",
+      );
+      expect(one.text("notice:zero_results")).toBeUndefined();
+      expect(one.text("caveat:unmatched_files")).toBeUndefined();
+
+      const all = await answers({ mrf_to_ccn: { ...mrf_to_ccn, rows: [] } }, CPT_00200);
+      expect(all.text("notice:no_matched_hospital")).toBe(
+        "6 hospital price files had a negotiated rate for CPT 00200 that met every comparability rule, but none is matched to a hospital, so no prices can be shown.",
+      );
+      const none = await answers({}, { ...query, billing_code: "99999" });
+      expect(none.text("notice:zero_results")).toContain("No hospital price file had");
+      expect(none.text("notice:no_matched_hospital")).toBeUndefined();
+    },
+    TIMEOUT,
+  );
+
+  it(
+    "says nothing about ranks of files without a hospital when nothing is ranked",
+    async () => {
+      const { comparison, text } = await answers({}, relaxed(CPT_00300, "drug_type"));
+      expect(comparison).toMatchObject({ price_cohort_n: 3, cohort_p50: null });
+      expect(text("caveat:unmatched_files")).toBe(
+        "1 price file isn't matched to a hospital. It isn't shown.",
+      );
+    },
+    TIMEOUT,
+  );
+
+  it(
+    "subtracts half cents exactly",
+    async () => {
+      const codes = [{ type: "CPT", code: "00777" }];
+      const { text } = await answers(
+        withItems([
+          { mrf: "M1", codes, amounts: ["100.00"] },
+          { mrf: "M3", codes, amounts: ["100.00", "100.01"] },
+        ]),
+        { ...CPT_00200, billing_code: "00777" },
+      );
+      expect(text("price_high")).toContain(
+        "at $100.01, a spread of $0.01 from the lowest ($100.00).",
+      );
     },
     TIMEOUT,
   );
