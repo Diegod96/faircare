@@ -163,6 +163,9 @@ function compareRights(a: unknown[], b: unknown[]) {
   return compareText(String(a[i]), String(b[i]));
 }
 
+/** As `SELECTABLE_PAYER` has it: such a payer is stored but not offered. */
+const isUnmapped = (payer: unknown) => String(payer).startsWith("unmapped:");
+
 /** Both name the hospitals of each file, one for comparisons and one for provenance. */
 function checkHospitals({ campuses, mappings }: NativeJson["sources.json"]) {
   const pairs = (list: { mrf_id: string; ccn: string }[]) =>
@@ -180,15 +183,42 @@ function checkHospitals({ campuses, mappings }: NativeJson["sources.json"]) {
   }
 }
 
-/** Ratings of one measure and period are compared, so they must run the same way in one unit. */
-function checkScales(quality: NativeJson["quality.json"]) {
-  const scales = new Map<string, string>();
+/**
+ * Ratings of one measure and period are compared, so they must mean the same thing. The measures to
+ * choose from are what `MEASURES_SQL` makes of the ratings.
+ */
+function checkMeasures(
+  quality: NativeJson["quality.json"],
+  mappings: NativeJson["sources.json"]["mappings"],
+  measures: NativeJson["pickers.json"]["measures"],
+) {
+  const filesOf = new Map<string, string[]>();
+  for (const { ccn, mrf_id } of mappings) filesOf.set(ccn, [...(filesOf.get(ccn) ?? []), mrf_id]);
+  const found = new Map<string, { about: string; rated: Set<string>; mrfs: Set<string> }>();
+  const ratings = new Set<string>();
   for (const q of quality) {
-    const measure = JSON.stringify([q.measure_id, q.reporting_period]);
-    const scale = `${q.direction} ${q.score_unit}`;
-    if ((scales.get(measure) ?? scale) !== scale) fail("a measure has two directions or units");
-    scales.set(measure, scale);
+    const key = JSON.stringify([q.measure_id, q.reporting_period]);
+    const about = JSON.stringify([q.measure_label, q.scope, q.direction, q.score_unit]);
+    const measure = found.get(key) ?? { about, rated: new Set(), mrfs: new Set() };
+    found.set(key, measure);
+    if (measure.about !== about) fail("a measure has two names, scopes, directions or units");
+    const rating = JSON.stringify([q.facility_id, key]);
+    if (ratings.has(rating)) fail("a hospital has two ratings for a measure and period");
+    ratings.add(rating);
+    const mrfs = filesOf.get(q.facility_id);
+    if (q.score_numeric === null || !mrfs) continue;
+    measure.rated.add(q.facility_id);
+    for (const mrf of mrfs) measure.mrfs.add(mrf);
   }
+  const rated = [...found].filter(([, m]) => m.rated.size > 0);
+  const expected = rated.map(([key, m]) => [key, m.about, m.rated.size, m.mrfs.size]);
+  const offered = measures.map((m) => [
+    JSON.stringify([m.measure_id, m.reporting_period]),
+    JSON.stringify([m.measure_label, m.scope, m.direction, m.score_unit]),
+    ...[m.rated_ccn_count, m.rated_distinct_mrf_count],
+  ]);
+  const text = (list: unknown[][]) => JSON.stringify(list.map((m) => JSON.stringify(m)).sort());
+  if (text(offered) !== text(expected)) fail("the measures to choose from are not those rated");
 }
 
 /**
@@ -223,10 +253,10 @@ async function verifyFiles(files: OpenRelease) {
   const search = await readJson(files, "search.json");
   const hospitals = await readJson(files, "sources.json");
   const firstCodes = await readJson(files, "first-codes.json");
-  const { payers } = await readJson(files, "pickers.json");
-  checkScales(await readJson(files, "quality.json"));
-  const { sources } = hospitals;
+  const { payers, measures } = await readJson(files, "pickers.json");
+  const { sources, mappings } = hospitals;
   checkHospitals(hospitals);
+  checkMeasures(await readJson(files, "quality.json"), mappings, measures);
   const named: Record<BlockFile, readonly unknown[][]> = {
     prices: entries.flatMap((e) => e[5]),
     eligibility: entries.flatMap((e) => e[3]),
@@ -273,11 +303,18 @@ async function verifyFiles(files: OpenRelease) {
   const signature = NATIVE_COLUMNS.prices.indexOf("code_set_signature");
   const mrf = NATIVE_COLUMNS.prices.indexOf("mrf_id");
   const choices = new Map<unknown, Set<unknown>>();
-  for (const { payer_canonical, line_of_business } of payers) {
+  for (const { payer_canonical, line_of_business, mrf_count } of payers) {
     const plans = choices.get(payer_canonical) ?? new Set();
+    if (plans.has(line_of_business)) fail("a payer to choose is repeated");
+    if (isUnmapped(payer_canonical)) fail("a payer without a name of its own can be chosen");
+    // The files can't say how many: a price that a rule excludes counts here too.
+    if (mrf_count < 1 || mrf_count > sources.length) {
+      fail("a payer to choose has an impossible number of files");
+    }
     choices.set(payer_canonical, plans.add(line_of_business));
   }
   const available = new Set<string>();
+  const unpriced = new Set<string>();
   /** The most rates that one code gives each code set. */
   const codeSets = new Map<string, number>();
   let memberships = 0;
@@ -290,6 +327,7 @@ async function verifyFiles(files: OpenRelease) {
     let rates = 0;
     let inCodeSet = 0;
     let isAvailable = false;
+    let hasAmount = false;
     const eligible = new Map<string, number>();
     await readBlocks(files, "eligibility", eligibility, (rows) => {
       for (const row of rows) {
@@ -299,11 +337,13 @@ async function verifyFiles(files: OpenRelease) {
         else if (row[eligibleSignature] !== null) fail("a rate has another code's code set");
         // Any other rate has a real amount, which makes its code searchable.
         isAvailable ||= row[0] !== "sentinel_amount" && row[0] !== "missing_amount";
+        hasAmount ||= row[0] !== "missing_amount";
         const reachable = row[payer] !== null && row[payer + 1] !== null;
         if (row[0] === null && reachable) add(eligible, row.slice(1, -1), n);
       }
     });
     if (isAvailable) available.add(JSON.stringify([type, code]));
+    if (!hasAmount) unpriced.add(JSON.stringify([type, code]));
     if (rates !== rateCount) fail("a code's eligibility does not add up to its rates");
     // A rate counts once for each of its codes. How many rates have no code, the files cannot say.
     if (rates > manifest.counts.rates) fail("a code has more rates than the snapshot");
@@ -328,8 +368,7 @@ async function verifyFiles(files: OpenRelease) {
           if (!right.mrfs.has(row[mrf])) fail("rights miss the file of a price");
           mrfs.add(row[mrf]);
         }
-        // As `SELECTABLE_PAYER` has it: a payer without a name of its own is stored but not offered.
-        if (!choices.get(row[0])?.has(row[1]) && !String(row[0]).startsWith("unmapped:")) {
+        if (!choices.get(row[0])?.has(row[1]) && !isUnmapped(row[0])) {
           fail("a payer with prices cannot be chosen");
         }
         // As eligibility stores it.
@@ -377,13 +416,15 @@ async function verifyFiles(files: OpenRelease) {
   for (const [type, code] of search.rows) {
     const key = JSON.stringify([type, code]);
     if (!rights.has(key)) fail("a searchable code is not in the catalog");
+    // The search leaves out a reserved amount only if the snapshot marks it, which no file says.
+    if (unpriced.has(key)) fail("a searchable code has no amount");
     available.delete(key);
   }
   if (available.size > 0) fail("a code with real amounts is not searchable");
   for (const [type, code, , mrfCount] of search.rows) {
     const { priced = 0, mrfs } = rights.get(JSON.stringify([type, code])) ?? {};
     // It counts every real amount, also of rates that a rule excludes or that name no payer.
-    if (mrfCount < priced || mrfCount > (mrfs?.size ?? 0)) {
+    if (mrfCount < Math.max(priced, 1) || mrfCount > (mrfs?.size ?? 0)) {
       fail("a searchable code has an impossible number of files");
     }
   }

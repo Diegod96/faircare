@@ -52,6 +52,7 @@ import { readProvenanceRows } from "../server/provenance.js";
 import { sha256Hex } from "../server/release-format.js";
 import { PARQUET_TABLE_COLUMNS } from "../shared/ingest-schemas.js";
 import { COMPARABILITY_POLICY_V1 as POLICY } from "../shared/policy.js";
+import { FinancialAidPolicySchema } from "../shared/schemas.js";
 import { verifyNative } from "./native-release.js";
 
 /** Rates to group and sort at once. DuckDB needs more than its memory limit for all 64 million. */
@@ -504,7 +505,10 @@ async function buildRelease(
         })),
         mappings: everything.mappings,
         campuses: await rows(conn, CAMPUSES_SQL),
-        policies: everything.aidInputs.policies,
+        // Those that the resolver would skip. JSON could make one of them valid: NaN becomes null.
+        policies: everything.aidInputs.policies.filter(
+          (policy) => FinancialAidPolicySchema.safeParse(policy).success,
+        ),
         policyUrls: [...everything.aidInputs.mrfPolicyUrls],
         lookupFailures: [...everything.aidInputs.lookupFailures],
       });

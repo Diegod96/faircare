@@ -317,15 +317,18 @@ describe("packNative", () => {
         hospitals: "SELECT * FROM hospitals UNION ALL SELECT * FROM hospitals WHERE ccn = '990001'",
       },
     ],
-    ...["'higher_is_better' AS direction", "'percent' AS score_unit"].map(
-      (other): [string, Edits] => [
-        "a measure has two directions or units",
-        {
-          quality_measures: `SELECT * FROM quality_measures WHERE facility_id <> '990001'
+    ...[
+      "'higher_is_better' AS direction",
+      "'percent' AS score_unit",
+      "'procedure_specific' AS scope",
+      "'Other' AS measure_label",
+    ].map((other): [string, Edits] => [
+      "a measure has two names, scopes, directions or units",
+      {
+        quality_measures: `SELECT * FROM quality_measures WHERE facility_id <> '990001'
           UNION ALL SELECT * REPLACE (${other}) FROM quality_measures WHERE facility_id = '990001'`,
-        },
-      ],
-    ),
+      },
+    ]),
   ])("rejects a snapshot: %s", async (fault, edits) => {
     const snapshot = await snapshotWith(edits);
     const root = temp();
@@ -448,9 +451,28 @@ it("packs prices without a payer, which count in the search but are not stored",
   expect(json("pickers.json").payers).toEqual([]);
   expect(readEntries(join(root, digest)).flatMap(([, , , , , prices]) => prices)).toEqual([]);
   expect(json("search.json").rows).toContainEqual(["CPT", "00600", expect.any(String), 1, 0]);
+
+  const inNoFile = deriveNative(root, digest, (dir) =>
+    editJson(dir, "search.json", ({ rows }) => {
+      for (const row of rows) if (row[1] === "00600") row[3] = 0;
+      rows.sort(compareRanked);
+    }),
+  );
+  await expect(verifyNative(root, inNoFile)).rejects.toThrow("an impossible number of files");
+
+  const withoutAmount = deriveNative(
+    root,
+    digest,
+    () => {},
+    (data) =>
+      deflateSync(data.toString().replace('[null,"CPT:00600",', '["missing_amount","CPT:00600",')),
+  );
+  await expect(verifyNative(root, withoutAmount)).rejects.toThrow(
+    "a searchable code has no amount",
+  );
 });
 
-describe("a snapshot from before some columns", () => {
+describe("a snapshot with other columns or values", () => {
   const lacks = (table: string, column: string) => `SELECT * EXCLUDE (${column}) FROM ${table}`;
   it.each<[string, Edits]>([
     [
@@ -465,6 +487,13 @@ describe("a snapshot from before some columns", () => {
     [
       "names a column in other letter case",
       { financial_aid_policies: "SELECT * RENAME (ccn AS CCN) FROM financial_aid_policies" },
+    ],
+    [
+      "has a policy that JSON would make valid",
+      {
+        financial_aid_policies:
+          "SELECT * REPLACE ('NaN'::DOUBLE AS ocr_fpl_discount_max_pct) FROM financial_aid_policies",
+      },
     ],
   ])(
     "answers as DuckDB does when it %s",
@@ -813,6 +842,54 @@ describe("verifyNative", () => {
           for (const campus of campuses) if (campus.mrf_id === "M5") campus.hospital_name = "Other";
         }),
     ],
+    ...(
+      [
+        ["another name", "measure_label", "Other"],
+        ["another scope", "scope", "procedure_specific"],
+        ["another direction", "direction", "higher_is_better"],
+        ["another unit", "score_unit", "percent"],
+      ] as const
+    ).flatMap(([name, key, value]): [string, string, (dir: string) => void][] => [
+      [
+        `a rating with ${name} than the others of its measure`,
+        "a measure has two names, scopes, directions or units",
+        (dir) =>
+          editJson(dir, "quality.json", (quality) => {
+            Object.assign(quality.find((q) => q.measure_id === "PSI_90") ?? {}, { [key]: value });
+          }),
+      ],
+      [
+        `a measure to choose with ${name} than its ratings`,
+        "the measures to choose from are not those rated",
+        (dir) =>
+          editJson(dir, "pickers.json", ({ measures }) => {
+            Object.assign(measures.find((m) => m.measure_id === "PSI_90") ?? {}, { [key]: value });
+          }),
+      ],
+    ]),
+    [
+      "two ratings of a hospital for one measure and period",
+      "a hospital has two ratings for a measure and period",
+      (dir) => editJson(dir, "quality.json", (quality) => void quality.push(...quality.slice(-1))),
+    ],
+    ...(
+      [
+        ["a missing measure to choose", (measures) => void measures.pop()],
+        ["a measure to choose twice", (measures) => void measures.push(...measures.slice(-1))],
+        [
+          "a wrong number of rated hospitals",
+          (measures) => measures.forEach((m) => void m.rated_ccn_count++),
+        ],
+        [
+          "a wrong number of files of rated hospitals",
+          (measures) => measures.forEach((m) => void m.rated_distinct_mrf_count++),
+        ],
+      ] as [string, (measures: NativeJson["pickers.json"]["measures"]) => void][]
+    ).map(([name, edit]): [string, string, (dir: string) => void] => [
+      name,
+      "the measures to choose from are not those rated",
+      (dir) => editJson(dir, "pickers.json", ({ measures }) => edit(measures)),
+    ]),
     [
       "a hard exclusion that no rule gives",
       "A block has the wrong rows",
@@ -850,6 +927,27 @@ describe("verifyNative", () => {
           }
         }),
     ],
+    ...(
+      [
+        ["is repeated", "a payer to choose is repeated", {}],
+        ["has no name", "without a name of its own", { payer_canonical: "unmapped:other" }],
+        ...[-1, 0, 999].map(
+          (mrf_count) =>
+            [
+              `is in ${mrf_count} files`,
+              "a payer to choose has an impossible number of files",
+              { payer_canonical: "other", mrf_count },
+            ] as const,
+        ),
+      ] as const
+    ).map(([name, message, change]): [string, string, (dir: string) => void] => [
+      `a payer to choose that ${name}`,
+      message,
+      (dir) =>
+        editJson(dir, "pickers.json", ({ payers }) => {
+          payers.push({ ...(payers[0] as (typeof payers)[0]), ...change });
+        }),
+    ]),
     [
       "a wrong membership total",
       "the codes do not add up to the manifest's counts",
@@ -937,22 +1035,30 @@ describe("verifyNative", () => {
     await expect(verifyNative(root, deriveNative(root, DIGEST, edit))).rejects.toThrow(message);
   });
 
-  it("rejects the reserved amount as a price, although every hash is right", async () => {
+  it("rejects a price that no snapshot can have, although every hash is right", async () => {
     const { root } = copy();
     const price = ',"M5",8500,1]\n';
-    let changed = 0;
-    const digest = deriveNative(
-      root,
-      DIGEST,
-      () => {},
-      (data) => {
-        const text = data.toString();
-        if (text.includes(price)) changed++;
-        return deflateSync(text.replace(price, `,"M5",${POLICY.sentinel_amount_usd}00,1]\n`));
-      },
-    );
-    expect(changed).toBe(1);
-    await expect(verifyNative(root, digest)).rejects.toThrow("A block has the wrong rows");
+    const withPrice = (cents: number) => {
+      let changed = 0;
+      const digest = deriveNative(
+        root,
+        DIGEST,
+        () => {},
+        (data) => {
+          const text = data.toString();
+          if (text.includes(price)) changed++;
+          return deflateSync(text.replace(price, `,"M5",${cents},1]\n`));
+        },
+      );
+      expect(changed).toBe(1);
+      return verifyNative(root, digest);
+    };
+    // The most that DECIMAL(14,2) holds.
+    const most = 99_999_999_999_999;
+    await withPrice(most);
+    for (const cents of [POLICY.sentinel_amount_usd * 100, most + 1, -most - 1]) {
+      await expect(withPrice(cents)).rejects.toThrow("A block has the wrong rows");
+    }
   });
 
   it("knows every reason that the hard exclusions give, and no other", () => {

@@ -103,6 +103,8 @@ export const HARD_REASONS: ReadonlySet<string> = new Set([
 ]);
 /** Stands for no price, so a hard rule excludes it. */
 const SENTINEL_CENTS = POLICY.sentinel_amount_usd * 100;
+/** The largest amount of a snapshot's DECIMAL(14,2). The arithmetic of a median is exact up to it. */
+const MAX_CENTS = 99_999_999_999_999;
 
 type ColumnType = "text" | "text?" | "reason?" | "cents" | "whole" | "count" | "object";
 const COLUMN_TYPES: Record<BlockFile, ColumnType[]> = {
@@ -121,7 +123,7 @@ function hasType(value: unknown, type: ColumnType | undefined) {
   if (type === "object") return typeof value === "object";
   if (!Number.isSafeInteger(value)) return false;
   if (type === "whole") return Number(value) >= 0;
-  if (type === "cents") return value !== SENTINEL_CENTS;
+  if (type === "cents") return value !== SENTINEL_CENTS && Math.abs(Number(value)) <= MAX_CENTS;
   return type === "count" && Number(value) > 0;
 }
 
