@@ -39,6 +39,7 @@ The [reader contract](release-parity.md#reader-contract) applies in full: one ge
 |---|---|---|
 | Block, inflated | 16,384 rows or 4 MiB. A larger row gets a block of its own, up to 8 MiB. | 4.2 MB |
 | JSON file | 128 MiB | 13.9 MB, `search.json` |
+| `codes.ndjson`, which no request reads | 256 MiB | 72 MB |
 | Manifest | 64 KiB | 3.6 kB |
 | One catalog row | 256 KiB | 123.8 kB, the one with RC 250 |
 | All catalog rows of a request | 1 MiB | |
@@ -49,7 +50,7 @@ The [reader contract](release-parity.md#reader-contract) applies in full: one ge
 | Stored blocks held at once, per request | 8 MiB | |
 | Small JSON file that is kept | 4 MiB. A larger one is read on every request. | |
 
-Postgres checks the sizes of the manifest and the catalog rows inside the statement, so text over the limit never leaves it. Packing, loading and publishing keep to the limits on single files, blocks, rows and types, so a release over those isn't admitted. A block is as large as it is so that RC 250, with 9.5 million prices, can name all of its blocks in one catalog row.
+Postgres checks the sizes of the manifest and the catalog rows inside the statement, so text over the limit never leaves it. Packing, loading and publishing keep to the limits on single files, blocks, rows and types, so a release over those isn't admitted. The manifest can set lower limits for its blocks, but no higher ones. A block is as large as it is so that RC 250, with 9.5 million prices, can name all of its blocks in one catalog row.
 
 **Comparisons take places.** Four RC 250 requests at once peak at 0.74 GB, and a function has 2 GB, so a fifth comparison waits until one ends. It has read the pointer by then, and answers from that release. Until it has a place it reads nothing more, and if its client leaves, it ends at once. There is no limit on how many wait or for how long. No other route waits.
 
@@ -100,9 +101,13 @@ It refuses text that starts with a byte order mark (U+FEFF) in any column that a
 
 ## Publication
 
-`admitNative` verifies the files, loads the catalog and moves the pointer, in that order. Publication IDs, receipts, lost acknowledgements, rollback and the checks to make by hand first are described in [Release parity](release-parity.md#publication). The statement that moves the pointer hashes the stored rows inside Postgres, so a release damaged in the database can't become active. It takes the previous release from the receipts and not from the pointer, so publishing the right release again repairs a pointer whose digest was changed. Rolling back needs no DuckDB.
+`admitNative` verifies the files, loads the catalog and moves the pointer, in that order. Publication IDs, receipts, lost acknowledgements, rollback and the checks to make by hand first are described in [Release parity](release-parity.md#publication). The statement that moves the pointer hashes the stored rows inside Postgres, so a release damaged in the database can't become active. It takes the previous release from the receipts and not from the pointer, so publishing the right release again repairs a pointer whose digest was changed. However many such repairs there are, the previous release stays the newest other one. Rolling back needs no DuckDB.
 
-`verifyNative` rechecks every hash, of whole files and of blocks, and that each code's prices are exactly the eligible rates counted for it. Code provenance must be in its packed order, without repeats, and name the file of every price. Search and billing choices must match one to one, in the block that search names, and include every code with a real amount. Search rows must be in strictly their ranked order. The values of descriptions, billing choices, quality and sources are covered by hashes and shape only, because they are copies.
+`verifyNative` rechecks every hash, of whole files and of blocks, and that each code's prices are exactly the eligible rates counted for it. No block may be left out or named twice. Code provenance must be in its packed order, without repeats, and name the file of every price. Each file it names must be in `sources.json`, and `first-codes.json` must hold exactly the first 100 codes of each of those. The manifest must name exactly the snapshot files that the packer reads. Search and billing choices must match one to one, in the block that search names, and include every code with a real amount. Search rows must be in strictly their ranked order. The values of descriptions, billing choices, quality and sources are covered by hashes and shape only, because they are copies.
+
+**The manifest's `counts.rates` can't be proven.** It is the number of rates in the snapshot, and a rate without a code is in no file of the release. `verifyNative` only refuses a number smaller than the rates of one code. The other two counts are added up again.
+
+Two runs that pack the same snapshot at once both succeed: the later one verifies the release that the first one finished, and returns it.
 
 ## Tests
 
@@ -187,6 +192,7 @@ Commit `ce1ad5b` on the December 2026 snapshot (24,340,345 rates, 26 hospitals, 
 
 - **Publish over a TCP connection.** Loading a release sends its catalog in one parameter, 46 MB for Philadelphia. An HTTP driver may limit the size of a request.
 - **Separate rights.** The reader's database role needs only `SELECT` on the four `native_` tables, and its R2 key only read. The publisher has a role and a key of its own.
+- **One writer.** Only the publisher's role may write to the four tables, and only through `loadNative` and `activateNative`. A row that someone adds by hand while a release is being published isn't noticed then. Afterwards the reader answers 503 for the codes it affects.
 - **Synthetic by default.** The publish command, which doesn't exist yet, must refuse a release that isn't synthetic unless an explicit flag allows it.
 - **A new policy or format version** needs a new release, published together with the deploy. Rolling back past it needs the older deploy too.
 - **Packing a loaded snapshot again** with another result needs a new snapshot ID. The catalog refuses other bytes under an ID it has.

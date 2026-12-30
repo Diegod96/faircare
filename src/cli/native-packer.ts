@@ -34,10 +34,11 @@ import {
   type CodeEntry,
   compareRanked,
   MAX_BLOCK_BYTES,
-  MAX_FILE_BYTES,
+  maxFileBytes,
   NATIVE_COLUMNS,
   NATIVE_FORMAT,
   NATIVE_JSON,
+  NATIVE_LIMITS,
   type NativeFile,
   type NativeJson,
   type NativeManifest,
@@ -53,11 +54,6 @@ import { PARQUET_TABLE_COLUMNS } from "../shared/ingest-schemas.js";
 import { COMPARABILITY_POLICY_V1 as POLICY } from "../shared/policy.js";
 import { verifyNative } from "./native-release.js";
 
-/**
- * Small enough to read, hash and parse at once. Large enough that the code with the most prices
- * can name all its blocks in one catalog row: 9.5 million rows in December 2026.
- */
-export const NATIVE_LIMITS = { block_rows: 16_384, block_bytes: 4 * 1024 * 1024 };
 /** Rates to group and sort at once. DuckDB needs more than its memory limit for all 64 million. */
 const PASS_RATES = 6_000_000;
 /** A search needs single rows from all over this file, so its blocks are smaller. */
@@ -81,7 +77,6 @@ const FAULTS = {
   "null codes": "item_codes WHERE code_type IS NULL OR billing_code IS NULL",
   "repeated item codes":
     "(SELECT item_id FROM item_codes GROUP BY item_id, code_type, billing_code HAVING count(*) > 1)",
-  "amounts with a fraction of a cent": "rates WHERE amount_usd <> round(amount_usd, 2)",
   "items without a file": "items WHERE mrf_id IS NULL",
   "missing or repeated file IDs":
     "(SELECT mrf_id FROM mrf_sources GROUP BY mrf_id HAVING count(*) > 1 OR mrf_id IS NULL)",
@@ -358,9 +353,8 @@ export async function packNative(
     const files = {} as NativeManifest["files"];
     const write = (name: NativeFile, text: string) => {
       const data = Buffer.from(text);
-      if (name.endsWith(".json") && data.length > MAX_FILE_BYTES) {
-        throw new Error(`${name} exceeds ${MAX_FILE_BYTES} bytes`);
-      }
+      const limit = maxFileBytes(name);
+      if (data.length > limit) throw new Error(`${name} exceeds ${limit} bytes`);
       writeFileSync(join(dir, name), data);
       files[name] = { bytes: data.length, sha256: sha256Hex(data) };
     };
@@ -587,7 +581,15 @@ export async function packNative(
       await verifyNative(root, digest);
       return digest;
     }
-    renameSync(staged, target);
+    try {
+      renameSync(staged, target);
+    } catch (error) {
+      // Another run put it there since the look above.
+      const { code } = error as NodeJS.ErrnoException;
+      if (code !== "ENOTEMPTY" && code !== "EEXIST") throw error;
+      await verifyNative(root, digest);
+    }
+    sync(root);
     return digest;
   } finally {
     rmSync(work, { recursive: true, force: true });

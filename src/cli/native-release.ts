@@ -25,8 +25,10 @@ import {
   parseNativeManifest,
   readBlocks,
   readJson,
+  UNFILTERED_CODE_CAP,
 } from "../server/native-format.js";
 import type { SearchRow } from "../server/native-search.js";
+import { POLICY_LOOKUPS_FILENAME } from "../server/policy-lookups.js";
 import {
   ask,
   type CatalogClient,
@@ -39,6 +41,19 @@ import {
 } from "../server/release-files.js";
 import { MAX_MANIFEST_BYTES, ReleaseUnavailableError } from "../server/release-format.js";
 import { compareText } from "../shared/compare-text.js";
+import { PARQUET_TABLE_COLUMNS } from "../shared/ingest-schemas.js";
+
+/**
+ * Every snapshot file that the packer reads. The lists are named here because their module belongs
+ * to the DuckDB reader.
+ */
+const SOURCE_FILES = JSON.stringify(
+  [
+    ...Object.keys(PARQUET_TABLE_COLUMNS).map((table) => `${table}.parquet`),
+    "catalog-lists.parquet",
+    POLICY_LOOKUPS_FILENAME,
+  ].sort(),
+);
 
 const fail = (problem: string): never => {
   throw new Error(`Native release: ${problem}`);
@@ -77,19 +92,12 @@ async function readTree(location: Location, manifest: NativeManifest) {
   return { entries, nodes };
 }
 
-/** Checks that the blocks, each named once or more, cover their file without gaps or overlaps. */
+/** Checks that the blocks, each named once, cover their file. One named twice overlaps itself. */
 function checkCoverage(kind: BlockFile, named: Iterable<readonly unknown[]>, bytes: number) {
-  const byOffset = new Map<number, string>();
-  for (const block of named) {
-    const [offset, ...rest] = block.slice(0, 4) as Block;
-    const text = JSON.stringify(rest);
-    if ((byOffset.get(offset) ?? text) !== text) fail(`${kind} blocks disagree`);
-    byOffset.set(offset, text);
-  }
   let end = 0;
-  for (const [offset, text] of [...byOffset].sort(([a], [b]) => a - b)) {
+  for (const [offset, size] of ([...named] as Block[]).sort(([a], [b]) => a - b)) {
     if (offset !== end) fail(`${kind} blocks leave a gap or overlap`);
-    end += JSON.parse(text)[0];
+    end += size;
   }
   if (end !== bytes) fail(`${kind} has bytes outside its blocks`);
 }
@@ -141,18 +149,17 @@ export async function verifyNative(root: string, digest: string): Promise<Native
     if (!lstatSync(join(dir, name)).isFile()) fail(`${name} is not a regular file`);
   }
 
+  if (JSON.stringify(Object.keys(manifest.source).sort()) !== SOURCE_FILES) {
+    fail("the manifest does not name exactly the snapshot files that are packed");
+  }
+
   const files = { location, manifest };
   const { entries } = await readTree(location, manifest);
   const codeTypes = await readJson(files, "code-types.json");
   const search = await readJson(files, "search.json");
-  for (const name of [
-    "pickers.json",
-    "first-codes.json",
-    "sources.json",
-    "quality.json",
-  ] as const) {
-    await readJson(files, name);
-  }
+  const { sources } = await readJson(files, "sources.json");
+  const firstCodes = await readJson(files, "first-codes.json");
+  for (const name of ["pickers.json", "quality.json"] as const) await readJson(files, name);
   const named: Record<BlockFile, readonly unknown[][]> = {
     prices: entries.flatMap((e) => e[5]),
     eligibility: entries.flatMap((e) => e[3]),
@@ -164,10 +171,13 @@ export async function verifyNative(root: string, digest: string): Promise<Native
     await checkWhole(location, kind, manifest);
   }
 
-  // Rights name every code, and each code names exactly the blocks that hold its rights.
+  // Rights name every code, and each code names exactly the blocks that hold its rights. They come
+  // in the reference's order, so the first ones of each file are those its capped list starts with.
+  const firstRights = new Map(sources.map(({ mrf_id }) => [mrf_id, [] as unknown[][]]));
+  if (firstRights.size !== sources.length) fail("a source is repeated");
   const rights = new Map<string, { blocks: Block[]; mrfs: Set<unknown> }>();
+  let last: unknown[] | undefined;
   for (const [type, blocks] of codeTypes) {
-    let last: unknown[] | undefined;
     await readBlocks(files, "rights", blocks, (rows, i) => {
       const block = blocks[i] as Block;
       for (const row of rows) {
@@ -179,6 +189,9 @@ export async function verifyNative(root: string, digest: string): Promise<Native
         rights.set(key, found);
         if (found.blocks.at(-1) !== block) found.blocks.push(block);
         found.mrfs.add(row[5]);
+        const first =
+          firstRights.get(String(row[5])) ?? fail("rights name a file without a source");
+        if (first.length < UNFILTERED_CODE_CAP) first.push(row.slice(0, 5));
       }
     });
   }
@@ -213,6 +226,8 @@ export async function verifyNative(root: string, digest: string): Promise<Native
     });
     if (isAvailable) available.add(JSON.stringify([type, code]));
     if (rates !== rateCount) fail("a code's eligibility does not add up to its rates");
+    // A rate counts once for each of its codes. How many rates have no code, the files cannot say.
+    if (rates > manifest.counts.rates) fail("a code has more rates than the snapshot");
     memberships += rates;
     const priced = new Map<string, number>();
     await readBlocks(files, "prices", prices, (rows, i) => {
@@ -245,6 +260,10 @@ export async function verifyNative(root: string, digest: string): Promise<Native
   const { counts } = manifest;
   if (counts.codes !== entries.length || counts.memberships !== memberships) {
     fail("the codes do not add up to the manifest's counts");
+  }
+
+  if (JSON.stringify(firstCodes) !== JSON.stringify([...firstRights])) {
+    fail("the first codes are not those of each source");
   }
 
   // Every searchable code is in the catalog, and exactly its block holds its billing choices, once.
@@ -334,7 +353,8 @@ const INTACT_SQL = `(SELECT r.snapshot_id = $2
 /**
  * Publishes a loaded release, or rolls back to one: checks the stored rows, moves the pointer and
  * records the publication in one statement, if the pointer still names the publication `expected`.
- * The previous release comes from the receipts, because this also repairs a damaged pointer.
+ * This also repairs a damaged pointer, so the previous release comes from the receipts: the newest
+ * other one, however many repairs of the same release lie between.
  * Never reads the release's files, so `verifyNative` must come first, every time. After a
  * `ReleaseUnavailableError` the change may or may not be committed. Any other error means it is not.
  */
@@ -364,10 +384,13 @@ WHERE digest = $1 AND octet_length(manifest) <= ${MAX_MANIFEST_BYTES}`,
   ON CONFLICT DO NOTHING`
       : `UPDATE native_active_release
   SET digest = $1, publication_id = $4, previous_digest = (
-    SELECT q.digest FROM native_publications p
-    JOIN native_publications q ON q.publication_id IN (p.publication_id, p.replaced)
-    WHERE p.publication_id = $5 AND q.digest <> $1
-    ORDER BY q.publication_id = p.publication_id DESC LIMIT 1)
+    WITH RECURSIVE chain AS (
+      SELECT p.digest, p.replaced FROM native_publications p WHERE p.publication_id = $5
+      UNION
+      SELECT q.digest, q.replaced FROM chain c
+      JOIN native_publications q ON q.publication_id = c.replaced WHERE c.digest = $1
+    )
+    SELECT chain.digest FROM chain WHERE chain.digest <> $1)
   WHERE publication_id = $5 AND digest <> $1 AND ${INTACT_SQL}`;
   await ask(
     client,

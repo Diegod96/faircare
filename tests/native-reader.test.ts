@@ -40,6 +40,7 @@ import {
   MAX_NODE_BYTES,
   MAX_REQUEST_BYTES,
   NATIVE_FILES,
+  NATIVE_LIMITS,
   type NativeManifest,
   nativeManifestText,
   parseNativeManifest,
@@ -1085,7 +1086,7 @@ it.each([
 ])("refuses a request whose blocks exceed the memory budget, $name", async ({ stored }) => {
   const root = mkdtempSync(join(packed, "budget-"));
   const huge = deriveNative(packed, DIGEST, (dir, manifest) => {
-    manifest.limits.block_bytes = MAX_BLOCK_BYTES;
+    manifest.limits.block_bytes = NATIVE_LIMITS.block_bytes;
     writeFileSync(join(dir, "unused"), "");
   });
   renameSync(join(packed, huge), join(root, huge));

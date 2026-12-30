@@ -34,6 +34,14 @@ const MiB = 1024 * 1024;
 /** Of a block as stored, and again of what it inflates to. */
 export const MAX_BLOCK_BYTES = 8 * MiB;
 export const MAX_FILE_BYTES = 128 * MiB;
+/** Of codes.ndjson, which only packing, verifying and loading read, each time whole. */
+export const MAX_CODES_BYTES = 256 * MiB;
+/**
+ * The most a block may hold, and what the packer fills it to. Small enough to read, hash and parse
+ * at once. Large enough that the code with the most prices can name all its blocks in one catalog
+ * row: 9.5 million rows in December 2026. Only a row that is larger by itself exceeds the bytes.
+ */
+export const NATIVE_LIMITS = { block_rows: 16_384, block_bytes: 4 * MiB };
 /** Everything one request may read from files and the catalog. Blocks count as inflated. */
 export const MAX_REQUEST_BYTES = 256 * MiB;
 /**
@@ -42,6 +50,8 @@ export const MAX_REQUEST_BYTES = 256 * MiB;
  */
 export const MAX_NODE_BYTES = MiB / 4;
 export const MAX_NODES_BYTES = MiB;
+/** Codes that provenance lists without a code filter, like the reference. */
+export const UNFILTERED_CODE_CAP = 100;
 /** A provenance request without a code type looks its code up once per type. */
 const MAX_CODE_TYPES = 64;
 
@@ -207,7 +217,13 @@ export type NativeJson = {
   [K in keyof typeof NATIVE_JSON]: z.infer<(typeof NATIVE_JSON)[K]>;
 };
 
-const FileSchema = z.strictObject({ bytes: count.max(MAX_FILE_BYTES), sha256 });
+/** Block files have no size limit of their own: a request reads single blocks. */
+export const maxFileBytes = (name: NativeFile) => {
+  if (name === "codes.ndjson") return MAX_CODES_BYTES;
+  return name.endsWith(".ndjson") ? Number.MAX_SAFE_INTEGER : MAX_FILE_BYTES;
+};
+const fileSchema = (name: NativeFile) =>
+  z.strictObject({ bytes: count.max(maxFileBytes(name)), sha256 });
 export const NativeManifestSchema = z.strictObject({
   format: z.literal(NATIVE_FORMAT),
   snapshot: z.strictObject({
@@ -219,8 +235,8 @@ export const NativeManifestSchema = z.strictObject({
   /** The policy whose hard exclusions the files encode. */
   policy_version: z.literal(POLICY.version),
   limits: z.strictObject({
-    block_rows: count.positive(),
-    block_bytes: count.positive().max(MAX_BLOCK_BYTES),
+    block_rows: count.positive().max(NATIVE_LIMITS.block_rows),
+    block_bytes: count.positive().max(NATIVE_LIMITS.block_bytes),
   }),
   /** Every snapshot file that was packed. */
   source: z.record(text, z.strictObject({ bytes: count, sha256 })),
@@ -233,14 +249,11 @@ export const NativeManifestSchema = z.strictObject({
     /** Of all stored rows, see `nodesDigest`. */
     nodes_sha256: sha256,
   }),
-  /** Block files have no size limit of their own: a request reads single blocks. */
   files: z.strictObject(
-    Object.fromEntries(
-      NATIVE_FILES.map((name) => [
-        name,
-        name.endsWith(".ndjson") ? FileSchema.extend({ bytes: count }) : FileSchema,
-      ]),
-    ) as Record<NativeFile, typeof FileSchema>,
+    Object.fromEntries(NATIVE_FILES.map((name) => [name, fileSchema(name)])) as Record<
+      NativeFile,
+      ReturnType<typeof fileSchema>
+    >,
   ),
 });
 export type NativeManifest = z.infer<typeof NativeManifestSchema>;

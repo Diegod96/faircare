@@ -24,6 +24,7 @@ import {
   type Right,
   readBlocks,
   readJson,
+  UNFILTERED_CODE_CAP,
 } from "./native-format.js";
 import {
   buildSearchIndex,
@@ -57,7 +58,6 @@ export type NativeCatalogClient = {
 };
 
 export const QUERY_TIMEOUT_MS = 15_000;
-const UNFILTERED_CODE_CAP = 100;
 /** Of a small file that is kept between requests, as stored. */
 const MAX_KEPT_BYTES = 4 * 1024 * 1024;
 // ponytail: one number for a function with 2 GB. Four RC 250 requests at once peak at 0.74 GB.

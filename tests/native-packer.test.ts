@@ -19,7 +19,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { setImmediate, setTimeout as sleep } from "node:timers/promises";
 import { deflateSync, inflateSync } from "node:zlib";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { buildCatalogLists } from "../src/cli/catalog-lists.js";
 import { packNative } from "../src/cli/native-packer.js";
 import { admitNative, loadNative, verifyNative } from "../src/cli/native-release.js";
@@ -29,9 +29,13 @@ import { loadManifest, type Snapshot } from "../src/server/manifest.js";
 import {
   type Block,
   type CodeEntry,
+  MAX_CODES_BYTES,
   NATIVE_FILES,
+  NATIVE_LIMITS,
+  type NativeJson,
   type NativeManifest,
   nativeManifestText,
+  parseNativeManifest,
 } from "../src/server/native-format.js";
 import { nativeReader } from "../src/server/native-reader.js";
 import { MAX_MANIFEST_BYTES, sha256Hex } from "../src/server/release-format.js";
@@ -39,6 +43,33 @@ import { memoryCatalog } from "./native-catalog.js";
 import { deriveNative, editFile, editJson, packSmall, readEntries } from "./native-fixture.js";
 import { answerCase, SNAPSHOT_DIR } from "./parity/fixture.js";
 import { CORPUS } from "./recorded.js";
+
+/** What a test does just before a rename, and the renames and syncs since it was last cleared. */
+const disk = vi.hoisted(() => ({
+  beforeRename: (_to: string) => {},
+  done: [] as string[],
+  paths: new Map<number, string>(),
+}));
+vi.mock("node:fs", async (original) => {
+  const fs = await original<typeof import("node:fs")>();
+  return {
+    ...fs,
+    openSync: (...args: Parameters<typeof fs.openSync>) => {
+      const fd = fs.openSync(...args);
+      disk.paths.set(fd, String(args[0]));
+      return fd;
+    },
+    fsyncSync: (fd: number) => {
+      fs.fsyncSync(fd);
+      disk.done.push(`sync ${disk.paths.get(fd)}`);
+    },
+    renameSync: (from: string, to: string) => {
+      disk.beforeRename(to);
+      fs.renameSync(from, to);
+      disk.done.push(`rename ${to}`);
+    },
+  };
+});
 
 const TIMEOUT = 60_000;
 let scratch: string;
@@ -108,6 +139,63 @@ describe("packNative", () => {
     await expect(packSmall(loadManifest(SNAPSHOT_DIR), root)).rejects.toThrow(message);
     expect(readdirSync(root)).toEqual([DIGEST]);
     expect(contents()).toEqual(before);
+  });
+
+  describe("when another run finishes the same release just before the rename", () => {
+    const race = async (damage: (dir: string) => void) => {
+      const root = temp();
+      const target = join(root, DIGEST);
+      let raced = 0;
+      disk.beforeRename = (to) => {
+        if (to !== target || raced++) return;
+        cpSync(join(packed, DIGEST), target, { recursive: true });
+        damage(target);
+      };
+      const packing = packSmall(loadManifest(SNAPSHOT_DIR), root);
+      const result = await packing.finally(() => {
+        disk.beforeRename = () => {};
+        expect(raced).toBe(1);
+        expect(readdirSync(root)).toEqual([DIGEST]);
+      });
+      return result;
+    };
+
+    it("returns that one", async () => {
+      expect(await race(() => {})).toBe(DIGEST);
+    });
+
+    it("fails if that one is damaged", async () => {
+      const damaged = race((dir) => appendFileSync(join(dir, "prices.ndjson"), "x"));
+      await expect(damaged).rejects.toThrow("wrong size");
+    });
+  });
+
+  it("syncs the release root after the rename", async () => {
+    const root = temp();
+    disk.done = [];
+    await packSmall(loadManifest(SNAPSHOT_DIR), root);
+    expect(disk.done.slice(-2)).toEqual([`rename ${join(root, DIGEST)}`, `sync ${root}`]);
+  });
+
+  it("refuses codes.ndjson over its own limit", async () => {
+    vi.resetModules();
+    vi.doMock("../src/server/native-format.js", async (original) => {
+      const format = await original<typeof import("../src/server/native-format.js")>();
+      const maxFileBytes: typeof format.maxFileBytes = (name) =>
+        name === "codes.ndjson" ? 1_000 : format.maxFileBytes(name);
+      return { ...format, maxFileBytes };
+    });
+    try {
+      const { packNative } = await import("../src/cli/native-packer.js");
+      const root = temp();
+      await expect(packNative(loadManifest(SNAPSHOT_DIR), root)).rejects.toThrow(
+        "codes.ndjson exceeds 1000 bytes",
+      );
+      expect(readdirSync(root)).toEqual([]);
+    } finally {
+      vi.doUnmock("../src/server/native-format.js");
+      vi.resetModules();
+    }
   });
 
   it("fills a block to exactly each limit and starts another one past it", async () => {
@@ -180,14 +268,6 @@ describe("packNative", () => {
       {
         item_codes:
           "SELECT * FROM item_codes UNION ALL SELECT * REPLACE ('other' AS license_rights) FROM item_codes WHERE item_id = 'I1'",
-      },
-    ],
-    [
-      // So no amount can have a fraction of a cent.
-      "rates.amount_usd is DECIMAL(15,3), not DECIMAL(14,2)",
-      {
-        rates:
-          "SELECT * REPLACE (CASE WHEN rate_id = 'R01' THEN 1.005 ELSE amount_usd END AS amount_usd) FROM rates",
       },
     ],
   ])("rejects a snapshot: %s", async (fault, edits) => {
@@ -436,7 +516,7 @@ describe("verifyNative", () => {
     ],
     [
       "a block that two codes describe differently",
-      "eligibility blocks disagree",
+      "eligibility blocks leave a gap or overlap",
       (entries) => {
         const [first, second] = entryOf(entries, "J0001")[3] as [Block, Block];
         second[0] = first[0];
@@ -460,7 +540,147 @@ describe("verifyNative", () => {
     await expect(verifyNative(root, withEntries(root, edit))).rejects.toThrow(message);
   });
 
+  it.each(["prices", "eligibility"])(
+    "rejects a code that names a block of %s twice",
+    async (kind) => {
+      const { root } = copy();
+      const [, , rates] = entryOf(readEntries(join(packed, DIGEST)), "00600");
+      // Both kinds twice and every total to match, so nothing else gives it away.
+      const digest = deriveNative(
+        root,
+        DIGEST,
+        (_, { counts }) => {
+          counts.memberships += rates;
+        },
+        deflateSync,
+        (entries) => {
+          const entry = entryOf(entries, "00600");
+          entry[2] *= 2;
+          entry[3].push(...entry[3]);
+          entry[5].push(...entry[5]);
+          // Each kind on its own, with the other as it was packed.
+          if (kind === "eligibility") entry[5].length /= 2;
+        },
+      );
+      await expect(verifyNative(root, digest)).rejects.toThrow(
+        `${kind} blocks leave a gap or overlap`,
+      );
+    },
+  );
+
+  /** The manifest with one change, whatever its schema says to it, and the digest that names it. */
+  const manifestWith = (edit: (manifest: NativeManifest) => void) => {
+    const manifest = JSON.parse(readFileSync(join(packed, DIGEST, "manifest.json"), "utf8"));
+    edit(manifest);
+    const text = `${JSON.stringify(manifest, null, 2)}\n`;
+    return { text, digest: sha256Hex(text) };
+  };
+  it.each<[string, number, (manifest: NativeManifest, limit: number) => void]>([
+    [
+      "rows per block",
+      16_384,
+      ({ limits }, limit) => {
+        limits.block_rows = limit;
+      },
+    ],
+    [
+      "bytes per block",
+      4 * 1024 * 1024,
+      ({ limits }, limit) => {
+        limits.block_bytes = limit;
+      },
+    ],
+    [
+      "bytes of codes.ndjson",
+      256 * 1024 * 1024,
+      ({ files }, limit) => {
+        files["codes.ndjson"].bytes = limit;
+      },
+    ],
+  ])(
+    "accepts a limit of %s at %i, and refuses one more before reading a file",
+    async (_, most, set) => {
+      const at = manifestWith((manifest) => set(manifest, most));
+      expect(parseNativeManifest(at.text, at.digest)).toBeTruthy();
+
+      const { root, dir } = copy();
+      const over = manifestWith((manifest) => set(manifest, most + 1));
+      writeFileSync(join(dir, "manifest.json"), over.text);
+      // Nothing but the manifest is there to read.
+      for (const name of NATIVE_FILES) rmSync(join(dir, name));
+      renameSync(dir, join(root, over.digest));
+      const refused = "Unsupported release manifest";
+      await expect(verifyNative(root, over.digest)).rejects.toThrow(refused);
+      await expect(loadNative(memoryCatalog(), root, over.digest)).rejects.toThrow(refused);
+    },
+  );
+
+  it("has the documented limits, and the packer refuses higher ones before it writes anything", async () => {
+    expect(NATIVE_LIMITS).toEqual({ block_rows: 16_384, block_bytes: 4 * 1024 * 1024 });
+    expect(MAX_CODES_BYTES).toBe(256 * 1024 * 1024);
+    const root = join(temp(), "releases");
+    for (const name of ["block_rows", "block_bytes"] as const) {
+      const limits = { ...NATIVE_LIMITS, [name]: NATIVE_LIMITS[name] + 1 };
+      await expect(packNative(loadManifest(SNAPSHOT_DIR), root, limits)).rejects.toThrow(name);
+    }
+    expect(existsSync(root)).toBe(false);
+  });
+
   it.each<[string, string, (dir: string, manifest: NativeManifest) => void]>([
+    [
+      "a file of the rights that is no source",
+      "rights name a file without a source",
+      (dir) =>
+        editJson(dir, "sources.json", (value) => {
+          value.sources = value.sources.filter(({ mrf_id }) => mrf_id !== "M5");
+        }),
+    ],
+    [
+      "a repeated source",
+      "a source is repeated",
+      (dir) =>
+        editJson(dir, "sources.json", ({ sources }) => void sources.push(...sources.slice(-1))),
+    ],
+    ...(
+      [
+        ["no first codes", (files) => void files.splice(0)],
+        ["a source without first codes", (files) => void files.pop()],
+        ["first codes of an unknown file", (files) => void files.push(["M99", []])],
+        ["first codes twice for one source", (files) => void files.push(...files.slice(-1))],
+        ["a missing first code", (files) => void files[0]?.[1].pop()],
+        ["first codes in another order", (files) => void files[0]?.[1].reverse()],
+        [
+          "a first code of another file",
+          (files) => {
+            const [first, second] = files as [(typeof files)[0], (typeof files)[0]];
+            [first[1], second[1]] = [second[1], first[1]];
+          },
+        ],
+      ] as [string, (files: NativeJson["first-codes.json"]) => void][]
+    ).map(([name, edit]): [string, string, (dir: string) => void] => [
+      name,
+      "the first codes are not those of each source",
+      (dir) => editJson(dir, "first-codes.json", edit),
+    ]),
+    [
+      "a snapshot file that the manifest does not name",
+      "does not name exactly the snapshot files",
+      (_, { source }) => void delete source["rates.parquet"],
+    ],
+    [
+      "a snapshot file that no packer reads",
+      "does not name exactly the snapshot files",
+      (_, { source }) => {
+        source["other.parquet"] = { bytes: 1, sha256: "0".repeat(64) };
+      },
+    ],
+    [
+      "fewer rates than one of its codes has",
+      "a code has more rates than the snapshot",
+      (dir, { counts }) => {
+        counts.rates = Math.max(...readEntries(dir).map(([, , rates]) => rates)) - 1;
+      },
+    ],
     [
       "a wrong membership total",
       "the codes do not add up to the manifest's counts",
