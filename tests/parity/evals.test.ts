@@ -82,7 +82,7 @@ const CASH = labelled(
 );
 const CASES = [
   CASH,
-  // Payers A and B share every word long enough to match, so FairCare picks A for both.
+  // Payers A and B differ only in their one-letter word, which decides between them.
   labelled(
     {
       id: "payer-b",
