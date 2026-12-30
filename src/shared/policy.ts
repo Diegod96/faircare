@@ -32,6 +32,11 @@ export function isCatchAll(code: { code_type: string; billing_code: string }) {
   return /^(CPT|HCPCS)$/.test(code.code_type) && CATCH_ALL.has(code.billing_code.toUpperCase());
 }
 
+/** Whether the code stands for a group of items or services, as a revenue code or an APC does. */
+export function isGroupCode(code: { code_type: string }) {
+  return !/^(CPT|HCPCS|NDC|CDM|LOCAL)$/.test(code.code_type);
+}
+
 /** Whether the code itself says which drug it is. */
 export function namesDrug(code: { code_type: string; billing_code: string }) {
   return (isFdaNdc(code) || isDrugHcpcs(code)) && !isCatchAll(code);

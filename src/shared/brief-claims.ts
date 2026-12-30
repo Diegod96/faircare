@@ -3,6 +3,7 @@ import type { AmountBasis } from "./ingest-schemas.js";
 import {
   billingScopeNote,
   isCatchAll,
+  isGroupCode,
   namesDrug,
   COMPARABILITY_POLICY_V1 as POLICY,
   unrankedPrices,
@@ -221,9 +222,10 @@ export function buildBriefClaims(
   // The cohort also counts price files matched to no hospital, which the comparison can't show.
   const matched = new Set(all.map((h) => h.mrf_id)).size;
   const unmatched = n - matched;
-  // A catch-all code can cover several drugs. So can any other that names none, with any code set.
+  // These can cover several drugs. So can any other code that names none, with any code set.
   const mixesDrugs =
     isCatchAll(query) ||
+    isGroupCode(query) ||
     (comparison.relaxed_dimensions.includes("code_set_signature") && !namesDrug(query));
   const basis = BASIS_LABEL[query.amount_basis];
   const code = `${query.code_type} ${query.billing_code}`;

@@ -725,6 +725,8 @@ describe("prices that a brief could describe wrongly", () => {
   const lowerJ = (n: number) => ({ type: "HCPCS", code: `j000${n}` });
   /** A hospital's own number in the NDC column, which is too short to be an NDC. */
   const item = (n: number) => ({ type: "NDC", code: `6110000${n}` });
+  const own = (type: "CDM" | "LOCAL", n: number) => ({ type, code: `9000${n}` });
+  const procedure = { type: "CPT", code: "00701" };
   it.each([
     ["three drugs without units", [[ndc(1)], [ndc(2)], [ndc(3)]], {}, false],
     ["one drug without units", [[ndc(1)], [ndc(1)], [ndc(1)]], {}, false],
@@ -749,6 +751,20 @@ describe("prices that a brief could describe wrongly", () => {
       true,
     ],
     ["two item numbers without units", [[item(1)], [item(2)]], {}, true],
+    // Import leaves these numbers out of the code set, so nothing shows that it is one drug.
+    ["two charge numbers in one unit", [[own("CDM", 1)], [own("CDM", 2)]], ml, false],
+    ["two local numbers in one unit", [[own("LOCAL", 1)], [own("LOCAL", 2)]], ml, false],
+    ["two charge numbers without units", [[own("CDM", 1)], [own("CDM", 2)]], {}, true],
+    [
+      "two item numbers beside one procedure",
+      [
+        [procedure, item(1)],
+        [procedure, item(2)],
+      ],
+      ml,
+      false,
+    ],
+    ["one procedure without units", [[procedure], [procedure]], {}, true],
     ["a catch-all code in one unit", [[other], [other]], ml, false],
     ["a catch-all code and no code, in one unit", [[other], []], ml, false],
     ["a catch-all code without units", [[other], [other]], {}, false],
@@ -784,6 +800,22 @@ describe("prices that a brief could describe wrongly", () => {
       const short = { type: "NDC", code: "12345678" };
       await widened(short, [[{ ...J, code: "J0001" }], [J]], ml, false);
       await widened(short, [[J], [J]], ml, true);
+    },
+    TIMEOUT,
+  );
+
+  it.each([
+    ["RC", "250", false],
+    ["APC", "9000", false],
+    ["CPT", "00701", true],
+    ["HCPCS", "A4216", true],
+    ["CDM", "90001", true],
+  ])(
+    "ranks a group code alone only without a drug unit, and any other code with one too: %s %s",
+    async (type, code, ranked) => {
+      const same = { strict: true } as const;
+      await widened({ type, code }, [[], []], ml, ranked, same);
+      await widened({ type, code }, [[], []], {}, true, same);
     },
     TIMEOUT,
   );
