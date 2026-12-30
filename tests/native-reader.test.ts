@@ -19,6 +19,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { deflateSync, inflateSync } from "node:zlib";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { packNative } from "../src/cli/native-packer.js";
@@ -1453,6 +1454,137 @@ describe("reads", () => {
         await expect((await reader()).comparison(query)).rejects.toThrow("needs too much");
         expect(smallOf(seen.opened).toSorted()).toEqual(opened);
       }
+    });
+  });
+
+  describe("of simultaneous comparisons", () => {
+    /** Comparisons that have started wait here for the catalog, by billing code. */
+    let started: { code: string; go: () => void; fail: () => void }[];
+    let reader: ReleaseReader;
+    let watched: ReturnType<typeof watchFiles>;
+    beforeEach(() => {
+      started = [];
+      watched = watchFiles();
+      reader = nativeReader(
+        {
+          query: async (sql, params) => {
+            if (sql === FIND_CODES_SQL) {
+              await new Promise<void>((resolve, reject) => {
+                const [{ billing_code: code }] = JSON.parse(String(params?.[1]));
+                started.push({ code, go: resolve, fail: () => reject(new Error("private")) });
+              });
+            }
+            return catalog.query(sql, params);
+          },
+        },
+        root,
+        { open: watched.open },
+      );
+    });
+    const compare = (code: string, signal?: AbortSignal) =>
+      answerCase({ reader: () => reader(signal) }, compareCode(code));
+    const codes = () => started.map(({ code }) => code);
+    const reach = (expected: string[]) =>
+      vi.waitFor(() => expect(codes()).toEqual(expected), { timeout: 4_000, interval: 1 });
+    const FOUR = ["00100", "00200", "00300", "00500"];
+    /** Four that have started, one after another. */
+    const fill = async (signal?: AbortSignal) => {
+      const running = [];
+      for (const [i, code] of FOUR.entries()) {
+        running.push(compare(code, i === 0 ? signal : undefined));
+        await reach(FOUR.slice(0, i + 1));
+      }
+      return running;
+    };
+    /** Every place is free: four start at once, and a fifth doesn't. */
+    const expectAllFree = async () => {
+      started = [];
+      const running = [...(await fill()), compare("00600")];
+      await sleep(30);
+      expect(codes()).toEqual(FOUR);
+      for (const { go } of started) go();
+      await reach([...FOUR, "00600"]);
+      started[4]?.go();
+      expect((await Promise.all(running)).map(({ status }) => status)).toEqual(Array(5).fill(200));
+    };
+
+    it("starts four, and the others in order as places come free", async () => {
+      const running = await fill();
+      const { request, response } = recorded("brief: insured");
+      watched.clear();
+      const waiting = [answerCase({ reader }, request)];
+      await sleep(30);
+      waiting.push(compare("00600"), compare("00700"));
+      await sleep(30);
+      expect([codes(), watched.seen.opened]).toEqual([FOUR, []]);
+      // No other route waits.
+      for (const path of ["/api/health", "/api/catalog?q=knee", pinned]) {
+        expect((await answerCase({ reader }, { name: path, path })).status).toBe(200);
+      }
+      expect(started).toHaveLength(4);
+      started[2]?.go();
+      expect((await running[2])?.status).toBe(200);
+      const fifth: string = JSON.parse(String(request.body)).comparison_params.billing_code;
+      await reach([...FOUR, fifth]);
+      started[0]?.go();
+      await reach([...FOUR, fifth, "00600"]);
+      started[4]?.go();
+      await reach([...FOUR, fifth, "00600", "00700"]);
+      for (const { go } of started) go();
+      expect(await waiting[0]).toEqual(response);
+      await Promise.all([...running, ...waiting]);
+      await expectAllFree();
+    });
+
+    it("lets one that waits leave at once, and gives its place to nobody", async () => {
+      const running = await fill();
+      const controller = new AbortController();
+      const leaving = compare("00600", controller.signal);
+      const last = compare("00700");
+      await sleep(30);
+      watched.clear();
+      controller.abort();
+      expect((await leaving).status).toBe(503);
+      expect([codes(), watched.seen.opened]).toEqual([FOUR, []]);
+      started[0]?.go();
+      await reach([...FOUR, "00700"]);
+      for (const { go } of started) go();
+      await Promise.all([...running, last]);
+      await expectAllFree();
+    });
+
+    it("gives a place back after a failure and after a cancellation", async () => {
+      const controller = new AbortController();
+      const running = await fill(controller.signal);
+      const waiting = [compare("00600"), compare("00700")];
+      await sleep(30);
+      started[1]?.fail();
+      expect((await running[1])?.status).toBe(503);
+      await reach([...FOUR, "00600"]);
+      controller.abort();
+      expect((await running[0])?.status).toBe(503);
+      await reach([...FOUR, "00600", "00700"]);
+      for (const { go } of started) go();
+      await Promise.all([...running, ...waiting]);
+      await expectAllFree();
+    });
+
+    it("loses no place to one that leaves just as it gets one", async () => {
+      // From the failure to the next start there are only promises, so every step is tried.
+      for (let steps = 0; steps < 40; steps++) {
+        started = [];
+        const running = await fill();
+        const controller = new AbortController();
+        const leaving = compare("00600", controller.signal);
+        await sleep(5);
+        started[0]?.fail();
+        for (let n = 0; n < steps; n++) await Promise.resolve();
+        controller.abort();
+        expect((await leaving).status).toBe(503);
+        for (const { go } of started) go();
+        await Promise.all(running);
+      }
+      await expectAllFree();
     });
   });
 });
