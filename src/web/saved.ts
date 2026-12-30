@@ -15,6 +15,7 @@ import {
   formatPayer,
   formatRelaxableField,
   formatReportingPeriod,
+  isPayerOffered,
   type Procedure,
   relaxableChoice,
   syncParamsForDrugBilling,
@@ -112,18 +113,20 @@ export function decodeComparison(hash: string): SharedComparison | "invalid" | n
 }
 
 /** Whether every free-form choice is one the snapshot offers, so the filters can show it as is. */
-export function isOffered(
+export const isOffered = (
   params: CompareParams,
   proc: Procedure,
   catalog: Pick<CatalogResult, "payers" | "measures">,
+) => isPayerOffered(params, catalog.payers) && isOfferedApartFromPayer(params, proc, catalog);
+
+/** The same, for choices whose insurance the page can still ask for. */
+export function isOfferedApartFromPayer(
+  params: CompareParams,
+  proc: Procedure,
+  catalog: Pick<CatalogResult, "measures">,
 ): boolean {
   const billing = drugBillingOptions(proc, params);
   return (
-    catalog.payers.some(
-      (p) =>
-        p.payer_canonical === params.payer_canonical &&
-        p.line_of_business === params.line_of_business,
-    ) &&
     catalog.measures.some(
       (m) => m.measure_id === params.measure_id && m.reporting_period === params.reporting_period,
     ) &&
@@ -225,20 +228,19 @@ export function parseSaved(text: string): (SavedEntry & { comparison: SharedComp
   return { name, saved_at, link: encodeComparison(comparison), comparison };
 }
 
-// ---- This tab only ----
+// ---- This step in the tab's history only ----
 
-export const TAB_KEY = "faircare-tab-choices";
 export type TabChoices = {
   search: string;
   cms70Only: boolean;
   comparison: SharedComparison | null;
 };
 
-/** What this tab last showed. Damaged, outdated or unavailable storage counts as nothing. */
+/** What the page last showed at this step of Back and Forward. Damaged state counts as nothing. */
 export function readTab(): TabChoices {
   const empty = { search: "", cms70Only: false, comparison: null };
   try {
-    const item: unknown = JSON.parse(sessionStorage.getItem(TAB_KEY) ?? "null");
+    const item: unknown = window.history.state;
     if (typeof item !== "object" || item === null) return empty;
     const { search, cms70Only, link } = item as Partial<Record<string, unknown>>;
     if (typeof search !== "string" || typeof cms70Only !== "boolean") return empty;
@@ -249,12 +251,12 @@ export function readTab(): TabChoices {
   }
 }
 
-/** Stored as the same versioned form as a link, but never put in the address. */
+/** Kept in the same versioned form as a link, but never put in the address. */
 export function writeTab({ search, cms70Only, comparison }: TabChoices): void {
   try {
     const link = comparison && encodeComparison(comparison);
-    sessionStorage.setItem(TAB_KEY, JSON.stringify({ search, cms70Only, link }));
+    window.history.replaceState({ search, cms70Only, link }, "");
   } catch {
-    // Storage is blocked or full: a reload starts over, as before.
+    // The browser refuses too many changes in a row: a reload shows the last one it took.
   }
 }

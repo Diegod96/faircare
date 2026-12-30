@@ -150,9 +150,7 @@ test("Back from an opened link returns to the tab's own choices and search", asy
   await common.check();
   await expect(summary).toContainText("$75,000.00 at Synthetic Summit Regional Hospital");
   // The search is kept once typing pauses.
-  await expect
-    .poll(() => page.evaluate(() => sessionStorage.getItem("faircare-tab-choices")))
-    .toContain("stay");
+  await expect.poll(() => page.evaluate(() => JSON.stringify(history.state))).toContain("stay");
   // Two links in a row, so the first Back stays inside a link.
   await follow(page, linkTo(cash));
   await expect(insurance).toHaveValue("self_pay|self_pay");
@@ -168,6 +166,61 @@ test("Back from an opened link returns to the tab's own choices and search", asy
   await expect(common).toBeChecked();
   await expect(summary).toContainText("$75,000.00 at Synthetic Summit Regional Hospital");
   expect(await currentHash(page)).toBe("");
+});
+
+test("Back, Forward and reload each return to what that step showed", async ({ page }) => {
+  const { summary, procedure, insurance, saved } = parts(page);
+  const search = page.getByRole("searchbox");
+  const stored = () => page.evaluate(() => JSON.stringify(window.history.state));
+  const steps = () => page.evaluate(() => window.history.length);
+  const isBefore = async () => {
+    await expect(procedure).toHaveValue("MS-DRG|001");
+    await expect(insurance).toHaveValue("synthetic_payer_a|commercial");
+    await expect(search).toHaveValue("stay");
+    await expect(summary).toContainText("$75,000.00 at Synthetic Summit Regional Hospital");
+  };
+  const isChanged = async () => {
+    await expect(procedure).toHaveValue("CPT|00100");
+    await expect(insurance).toHaveValue("self_pay|self_pay");
+    await expect(search).toHaveValue("anesthesia");
+    await expect(page.getByLabel("Comparison choices")).toContainText("Discounted cash price");
+  };
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await procedure.selectOption("MS-DRG|001");
+  await search.fill("stay");
+  await expect.poll(stored).toContain("stay");
+  await isBefore();
+
+  await saved.click();
+  await page.getByRole("list", { name: "Saved comparisons" }).getByRole("link").click();
+  await expect(summary).toContainText("Median $1,100.00");
+  await expect(search).toHaveValue("");
+  const opened = await steps();
+  // A link and a reload: the link, with an empty search.
+  await page.reload();
+  await expect(summary).toContainText("Median $1,100.00");
+  await expect(search).toHaveValue("");
+  expect(await currentHash(page)).toContain("compare=1");
+
+  await insurance.selectOption({ label: "Self-Pay / Uninsured" });
+  await search.fill("anesthesia");
+  await expect.poll(stored).toContain("anesthesia");
+  await isChanged();
+  await page.reload();
+  await isChanged();
+
+  await page.goBack();
+  await isBefore();
+  await page.goForward();
+  await isChanged();
+  await page.goBack();
+  await isBefore();
+  await page.reload();
+  await isBefore();
+  expect(await steps()).toBe(opened);
+  // Insurance choices never go into the address.
+  expect(await currentHash(page)).toBe("");
+  expect(new URL(page.url()).search).toBe("");
 });
 
 for (const [problem, hash] of [

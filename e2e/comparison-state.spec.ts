@@ -395,6 +395,86 @@ test("explains offline catalog refresh and exact procedure checks after a snapsh
   await expect(page.getByRole("list", { name: "Comparison summary" })).toBeVisible();
 });
 
+for (const { gone, label, price, other, request } of [
+  {
+    gone: "synthetic_payer_a",
+    label: "Synthetic Payer A (Commercial)",
+    price: "Negotiated rate",
+    other: "Self-Pay / Uninsured",
+    request: { payer_canonical: "self_pay", amount_basis: "discounted_cash" },
+  },
+  {
+    gone: "self_pay",
+    label: "Self-Pay / Uninsured",
+    price: "Discounted cash price",
+    other: "Synthetic Payer A (Commercial)",
+    request: { payer_canonical: "synthetic_payer_a", amount_basis: "negotiated_dollar" },
+  },
+]) {
+  test(`asks for another insurance when updated data no longer has ${label}`, async ({
+    page,
+    baseURL,
+    fetchFixtureJson,
+  }) => {
+    const origin = new URL(baseURL ?? "").origin;
+    const catalog = await fetchFixtureJson<CatalogResult>("/api/catalog");
+    const base = (url: URL) =>
+      url.origin === origin && url.pathname === "/api/catalog" && !url.search;
+    const serve = (json: CatalogResult) => page.route(base, (route) => route.fulfill({ json }));
+    // A previous catalog triggers the fixture's real snapshot conflict.
+    await serve({ ...catalog, snapshot_id: "synthetic-previous" });
+    await page.reload();
+    const procedure = page.getByRole("combobox", { name: "Procedure", exact: true });
+    const insurance = page.getByRole("combobox", { name: "Insurance", exact: true });
+    const priceType = page.getByRole("combobox", { name: "Price type" });
+    const summary = page.getByRole("list", { name: "Comparison summary" });
+    await insurance.selectOption({ label });
+    await page.getByText("Billing and quality filters").click();
+    const fees = page.getByRole("combobox", { name: "Which fees are included" });
+    await fees.selectOption("professional");
+    await serve({
+      ...catalog,
+      payers: catalog.payers.filter((p) => p.payer_canonical !== gone),
+    });
+    const compared: URLSearchParams[] = [];
+    page.on("request", (r) => {
+      const url = new URL(r.url());
+      if (url.pathname === "/api/compare") compared.push(url.searchParams);
+    });
+    await page.getByRole("alert").getByRole("button", { name: "Refresh" }).click();
+
+    const asked = page.getByRole("alert").filter({ hasText: "no prices for" });
+    const checkAsked = async () => {
+      await expect(asked).toHaveText(
+        `The updated data has no prices for ${label}. Choose another option to see prices.`,
+      );
+      await expect(insurance).toHaveValue("");
+      await expect(insurance).toHaveAttribute("aria-invalid", "true");
+      await expect(insurance.locator("option:checked")).toHaveText("Choose your insurance");
+      // Everything else that was chosen stays.
+      await expect(procedure).toHaveValue("CPT|00100");
+      await expect(priceType.locator("option:checked")).toHaveText(price);
+      await expect(summary).toHaveCount(0);
+      expect(compared).toEqual([]);
+    };
+    await checkAsked();
+    await expect
+      .poll(() => page.evaluate(() => JSON.stringify(history.state)))
+      .toContain("billing_class=professional");
+    await page.reload();
+    await checkAsked();
+    await procedure.selectOption("MS-DRG|001");
+    await expect(asked).toBeVisible();
+    await procedure.selectOption("CPT|00100");
+    await checkAsked();
+
+    await insurance.selectOption({ label: other });
+    await expect(asked).toHaveCount(0);
+    await expect.poll(() => compared.length).toBe(1);
+    expect(Object.fromEntries(compared[0] ?? [])).toMatchObject(request);
+  });
+}
+
 test("keeps this tab's comparison when its procedure can't be looked up after a reload", async ({
   page,
   baseURL,
@@ -404,7 +484,7 @@ test("keeps this tab's comparison when its procedure can't be looked up after a 
   const procedure = page.getByRole("combobox", { name: "Procedure", exact: true });
   const search = page.getByRole("searchbox");
   const summary = page.getByRole("list", { name: "Comparison summary" });
-  const stored = () => page.evaluate(() => sessionStorage.getItem("faircare-tab-choices"));
+  const stored = () => page.evaluate(() => JSON.stringify(history.state));
   await procedure.selectOption("MS-DRG|001");
   await search.fill("stay");
   await expect(summary).toContainText("$75,000.00 at Synthetic Summit Regional Hospital");
@@ -459,14 +539,14 @@ test("typing stores the search once it pauses and never listens for links again"
   await page.addInitScript(() => {
     const seen = { stored: [] as string[], listeners: 0 };
     Object.assign(window, { seen });
-    const { setItem } = Storage.prototype;
-    Storage.prototype.setItem = function (key, value) {
-      if (key === "faircare-tab-choices") seen.stored.push(value);
-      setItem.call(this, key, value);
+    const { replaceState } = History.prototype;
+    History.prototype.replaceState = function (state, ...rest) {
+      seen.stored.push(JSON.stringify(state));
+      replaceState.call(this, state, ...rest);
     };
     const { addEventListener } = window;
     window.addEventListener = (...args: Parameters<typeof addEventListener>) => {
-      if (String(args[0]) === "hashchange") seen.listeners++;
+      if (String(args[0]) === "popstate") seen.listeners++;
       addEventListener.apply(window, args);
     };
   });

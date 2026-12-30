@@ -133,7 +133,6 @@ it("distinguishes saved measures, methodologies and matching rules in both actio
     createElement(SavedComparisons, {
       items,
       snapshotId: "demo",
-      onOpen: vi.fn(),
       onRemove: vi.fn(),
     }),
   );

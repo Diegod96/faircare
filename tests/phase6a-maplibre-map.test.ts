@@ -262,6 +262,10 @@ describe("HospitalMap", () => {
     expect(t).toContain("Quality: 0.8 (lower is better)");
     expect(t).not.toContain("On frontier");
     expect(t).toContain("1 hospital without map coordinates is in the hospital list above.");
+    // A second price file of the same hospital is not a second hospital.
+    const [lost] = c.unrated_hospitals as [HospitalResult];
+    const twice = { ...c, unrated_hospitals: [lost, { ...lost, mrf_id: "other" }] };
+    expect(text(map(twice, key))).toContain("1 hospital without map coordinates is in");
     // The hospital list is the keyboard route while the map works; the name list is its fallback.
     expect(out).not.toContain('aria-label="Hospitals in this comparison"');
     const offline = map(c, key, { initialStatus: "offline" });

@@ -30,6 +30,7 @@ import {
   formatReportingPeriod,
   formatSetting,
   hasSupportedBasis,
+  isPayerOffered,
   isReadyToCompare,
   type Procedure,
   relaxableChoice,
@@ -393,6 +394,7 @@ export function SearchControls(props: {
   const [searchOpen, setSearchOpen] = useState(false);
   const localSearchRef = useRef<HTMLInputElement>(null);
   const searchRef = props.searchInputRef ?? localSearchRef;
+  const validPayer = isPayerOffered(p, catalog.payers);
   const validBasis = AMOUNT_BASES.includes(p.amount_basis);
   const bases = withCurrent(proc?.available_amount_bases ?? [], p.amount_basis).filter(
     (basis): basis is AmountBasis => AMOUNT_BASES.some((value) => value === basis),
@@ -575,26 +577,42 @@ export function SearchControls(props: {
           <h2 className="section-heading">Coverage and price</h2>
           <Field label="Insurance">
             {(id) => (
-              <select
-                id={id}
-                className="input"
-                value={`${p.payer_canonical}|${p.line_of_business}`}
-                onChange={(e) => {
-                  const payer = catalog.payers.find(
-                    (x) => `${x.payer_canonical}|${x.line_of_business}` === e.target.value,
-                  );
-                  if (payer) onChange(syncParamsForPayer(p, payer, proc));
-                }}
-              >
-                {catalog.payers.map((x) => (
-                  <option
-                    key={`${x.payer_canonical}|${x.line_of_business}`}
-                    value={`${x.payer_canonical}|${x.line_of_business}`}
-                  >
-                    {formatPayer(x.payer_canonical, x.line_of_business)}
-                  </option>
-                ))}
-              </select>
+              <>
+                <select
+                  id={id}
+                  className="input"
+                  aria-invalid={!validPayer || undefined}
+                  aria-describedby={!validPayer ? `${id}-help` : undefined}
+                  value={validPayer ? `${p.payer_canonical}|${p.line_of_business}` : ""}
+                  onChange={(e) => {
+                    const payer = catalog.payers.find(
+                      (x) => `${x.payer_canonical}|${x.line_of_business}` === e.target.value,
+                    );
+                    if (payer) onChange(syncParamsForPayer(p, payer, proc));
+                  }}
+                >
+                  {!validPayer && (
+                    <option value="" disabled>
+                      Choose your insurance
+                    </option>
+                  )}
+                  {catalog.payers.map((x) => (
+                    <option
+                      key={`${x.payer_canonical}|${x.line_of_business}`}
+                      value={`${x.payer_canonical}|${x.line_of_business}`}
+                    >
+                      {formatPayer(x.payer_canonical, x.line_of_business)}
+                    </option>
+                  ))}
+                </select>
+                {!validPayer && (
+                  <p id={`${id}-help`} role="alert" className="text-sm">
+                    The updated data has no prices for{" "}
+                    {formatPayer(p.payer_canonical, p.line_of_business)}. Choose another option to
+                    see prices.
+                  </p>
+                )}
+              </>
             )}
           </Field>
           <div className="grid gap-3 sm:grid-cols-2">

@@ -11,7 +11,6 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createApp, loadFinancialAidConfig } from "../src/server/app.js";
 import { createDb } from "../src/server/db.js";
 import { loadManifest } from "../src/server/manifest.js";
-import { RELAXABLE_WORDS } from "../src/shared/brief-claims.js";
 import { computeParetoFrontier } from "../src/shared/pareto.js";
 import {
   CatalogQuerySchema,
@@ -52,10 +51,12 @@ import {
   formatQualityScore,
   formatReportingPeriod,
   formatUsdAxis,
+  isPayerOffered,
   isReadyToCompare,
   priceRankText,
   publishedAmount,
   rankTied,
+  revalidateSearchParams,
   type SearchParams,
   syncParamsForAmountBasis,
   syncParamsForDrugBilling,
@@ -531,6 +532,55 @@ describe("deriveInitialParams", () => {
     // Nobody has chosen yet on a first visit, so it opens on a price that exists.
     expect(deriveInitialParams({ ...catalog, procedures: [cashOnly] })).toMatchObject(cash);
   });
+
+  it.each([
+    ["an insurance", "independence_blue_cross", "Independence Blue Cross (Commercial)"],
+    ["self-pay", "self_pay", "Self-Pay / Uninsured"],
+  ])("keeps %s that the updated data no longer has, and asks for another", (_, gone, name) => {
+    const before = phlCatalog();
+    const proc = before.procedures[2] as CatalogResult["procedures"][number];
+    const payer = before.payers.find((p) => p.payer_canonical === gone);
+    const chosen = {
+      ...syncParamsForPayer(deriveInitialParams(before) as CompareParams, payer as never, proc),
+      measure_id: "COMP_HIP_KNEE",
+    };
+    const after = phlCatalog({ payers: before.payers.filter((p) => p !== payer) });
+    expect(revalidateSearchParams(chosen, false, proc, after)?.params).toEqual(chosen);
+    expect(isPayerOffered(chosen, before.payers)).toBe(true);
+    expect(isPayerOffered(chosen, after.payers)).toBe(false);
+
+    // Other choices don't pick an insurance either.
+    const other = before.procedures[1] as CatalogResult["procedures"][number];
+    const insurance = {
+      payer_canonical: chosen.payer_canonical,
+      line_of_business: chosen.line_of_business,
+    };
+    expect(syncParamsForProcedure(chosen, other, after)).toMatchObject(insurance);
+    expect(syncParamsForAmountBasis(chosen, "v3_allowed_median", proc, after.payers)).toMatchObject(
+      insurance,
+    );
+
+    const controls = (catalog: CatalogResult) =>
+      html(
+        createElement(SearchControls, {
+          search: "",
+          onSearch: noop,
+          cms70Only: false,
+          onCms70Only: noop,
+          procedures: catalog.procedures,
+          searching: false,
+          catalog,
+          selectedProc: proc,
+          onSelectProc: noop,
+          params: chosen,
+          onChange: noop,
+        }),
+      );
+    const asked = `The updated data has no prices for ${name}. Choose another option to see prices.`;
+    expect(text(controls(after))).toContain(asked);
+    expect(controls(after)).toContain('<option value="" disabled="" selected="">Choose your');
+    expect(text(controls(before))).not.toMatch(/no prices for|Choose your insurance/);
+  });
 });
 
 describe("drug billing selection", () => {
@@ -702,7 +752,7 @@ const view = (c: ComparisonResult, query: CompareParams = IBX, extra = {}) =>
 
 describe("frozen consumer states", () => {
   it("State 1: zero results offers reset and relaxed exploration", () => {
-    const out = view(comparison({ price_cohort_n: 0 }));
+    const out = view(comparison({ excluded_counts: [{ reason: "setting_mismatch", count: 1 }] }));
     expect(out).toContain('data-state="zero-results"');
     expect(text(out)).toContain("No comparable prices found");
     expect(text(out)).toContain("Include prices that don't match exactly");
@@ -736,8 +786,14 @@ describe("frozen consumer states", () => {
   });
 
   it("State 1: offers to widen only when that can still help", () => {
-    const empty = comparison({ price_cohort_n: 0 });
+    const without = (...reasons: string[]) =>
+      comparison({ excluded_counts: reasons.map((reason) => ({ reason, count: 1 })) });
+    const empty = without("payer_canonical_mismatch", "methodology_mismatch", "setting_mismatch");
     expect(text(view(empty))).toContain("Try another option, or widen the match.");
+    for (const c of [without(), without("billing_code_mismatch", "sentinel_amount")]) {
+      expect(text(view(c))).toContain("Try another option.");
+      expect(text(view(c))).not.toMatch(/widen the match|don't match exactly/);
+    }
 
     // The match never widens to another price type.
     const missing = text(view(empty, SELF_PAY, { missingPriceType: "Discounted cash price" }));
@@ -750,8 +806,27 @@ describe("frozen consumer states", () => {
       text(view({ ...empty, policy_tier: "relaxed", relaxed_dimensions }));
     expect(relaxed(["methodology"])).toContain("or let more things differ under Price matching.");
     expect(relaxed(["methodology"])).not.toContain("widen the match");
-    const all = Object.keys(RELAXABLE_WORDS) as ComparisonResult["relaxed_dimensions"];
-    expect(relaxed(all)).toContain("Try another option.");
+    // Everything that left a rate out may already differ, though other things may not yet.
+    expect(relaxed(["methodology", "setting"])).toContain("Try another option.");
+  });
+
+  it("State 1: names the insurance when that alone left every rate out", () => {
+    const said = (...reasons: string[]) =>
+      text(view(comparison({ excluded_counts: reasons.map((reason) => ({ reason, count: 2 })) })));
+    const payer = "payer_canonical_mismatch";
+    const plan = "line_of_business_mismatch";
+    const none =
+      "No hospital price file has a price for this insurance and this procedure. Try another insurance.";
+    for (const out of [said(payer), said(plan), said(payer, plan)]) {
+      expect(out).toContain(none);
+      expect(out).not.toMatch(/widen the match|don't match exactly/);
+    }
+    // Rates of another price type can still be from this insurance.
+    expect(said(payer, "amount_basis_mismatch")).toContain(
+      "No hospital price file has a price of this type for this insurance and this procedure. Try another insurance or price type.",
+    );
+    for (const out of [said(payer, "setting_mismatch"), said("amount_basis_mismatch")])
+      expect(out).toContain("No published rates met the comparison rules");
   });
 
   it.each([
@@ -1068,12 +1143,14 @@ describe("ParetoChart", () => {
       [Math.log10(1046.9), Math.log10(1093.3)],
       [3 - 0.024, 3 + 0.024],
       [0, 9.5],
+      [Math.log10(9.99) - 0.00004, 1 + 0.00004],
     ];
     for (const [lo, hi] of cases) {
       const ts = logTicks(lo, hi);
       expect(ts.length).toBeGreaterThanOrEqual(2);
       expect(ts.length).toBeLessThanOrEqual(8);
       expect(new Set(ts).size).toBe(ts.length);
+      expect(ts).toEqual([...ts].sort((a, b) => a - b));
       for (const t of ts) {
         expect(Number.isFinite(t) && t > 0).toBe(true);
         expect(Math.log10(t)).toBeGreaterThanOrEqual(lo - 1e-6);
@@ -1178,6 +1255,44 @@ describe("ParetoChart", () => {
         expect(out).toContain(`aria-label="${name}: median`);
       }
     }
+  });
+
+  it("counts hospitals, not price files, and tells one hospital's points apart", () => {
+    const main = quality(0.8, null, null);
+    const point = (mrf_id: string, campus_names: string[], median = 1000) =>
+      hospital("990101", median, { mrf_id, campus_names, quality: main });
+    const c = comparison({
+      hospitals: [
+        point("A", ["North", "South"]),
+        point("B", ["East"]),
+        point("C", ["East"]),
+        hospital("990102", 1000, { quality: main }),
+        hospital("990103", 5000, { quality: quality(0.2, null, null) }),
+      ],
+      price_cohort_n: 5,
+      cohort_p50: 1000,
+      rated_ccn_count: 3,
+      rated_distinct_mrf_count: 5,
+      quality_distinguishable: false,
+    });
+    const out = chart(c);
+    expect(out).toContain("for 3 rated hospitals</title>");
+    expect(out).toContain(">2 hospitals at $1,000.00</text>");
+    const names = Array.from(out.matchAll(/aria-label="([^"]+): median/g), (match) => match[1]);
+    expect(names.sort()).toEqual([
+      "Synthetic Hospital 990101 (East)",
+      "Synthetic Hospital 990101 (East), price file 2",
+      "Synthetic Hospital 990101 (North, South)",
+      "Synthetic Hospital 990102",
+      "Synthetic Hospital 990103",
+    ]);
+    // The details say it too, and the keys stay as they are.
+    expect(text(chart(c, "B:990101"))).toContain(
+      "Synthetic Hospital 990101 (East): median published rate $1,000.00",
+    );
+    // All the points of one hospital on one another are one hospital.
+    const alone = { ...c, hospitals: c.hospitals.filter((h) => h.ccn !== "990102") };
+    expect(chart({ ...alone, rated_ccn_count: 2 })).toContain(">1 hospital at $1,000.00</text>");
   });
 
   it("dims dominated hospitals only when quality is distinguishable", () => {

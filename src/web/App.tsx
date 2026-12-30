@@ -6,8 +6,7 @@ import {
   useQueryClient,
 } from "@tanstack/react-query";
 import { type ReactNode, useEffect, useEffectEvent, useId, useRef, useState } from "react";
-import { RELAXABLE_WORDS } from "../shared/brief-claims.js";
-import { AMOUNT_BASES } from "../shared/policy.js";
+import { AMOUNT_BASES, COMPARABILITY_POLICY_V1 } from "../shared/policy.js";
 import type { ComparisonResult, HospitalResult, InsuranceMode } from "../shared/schemas.js";
 import {
   ApiError,
@@ -43,6 +42,7 @@ import {
   hasHospitals,
   hasSupportedBasis,
   insuranceModeFor,
+  isPayerOffered,
   isReadyToCompare,
   type Procedure,
   pickInitialProcedure,
@@ -54,7 +54,13 @@ import {
   UNRANKED_REASON,
   unrankedPrices,
 } from "./format.js";
-import { decodeComparison, isOffered, readTab, writeTab } from "./saved.js";
+import {
+  decodeComparison,
+  isOffered,
+  isOfferedApartFromPayer,
+  readTab,
+  writeTab,
+} from "./saved.js";
 
 // ---- Theme (System / Light / Dark) ----
 
@@ -217,8 +223,22 @@ export function CohortStateNotice(props: {
   const packageOnly =
     unmatched === 0 && excluded.length > 0 && excluded.every((e) => e.reason === "package_item");
   const missing = unmatched === 0 && !packageOnly && props.missingPriceType;
+  // A wider match can only bring in rates that were left out over something it lets differ.
   const canWiden =
-    !packageOnly && !missing && c.relaxed_dimensions.length < Object.keys(RELAXABLE_WORDS).length;
+    !missing &&
+    excluded.some(({ reason }) =>
+      COMPARABILITY_POLICY_V1.relaxable_fields.some(
+        (field) => reason === `${field}_mismatch` && !c.relaxed_dimensions.includes(field),
+      ),
+    );
+  const otherInsurance = excluded.filter(
+    ({ reason }) => reason === "payer_canonical_mismatch" || reason === "line_of_business_mismatch",
+  ).length;
+  const otherPriceType = excluded.some(({ reason }) => reason === "amount_basis_mismatch");
+  const insuranceOnly =
+    unmatched === 0 &&
+    otherInsurance > 0 &&
+    otherInsurance + Number(otherPriceType) === excluded.length;
   const advice = `Try another option${
     !canWiden
       ? ""
@@ -247,11 +267,17 @@ export function CohortStateNotice(props: {
               ? "Hospitals publish this procedure only as part of a package, so it has no price of its own to compare. Try another procedure."
               : missing
                 ? `No hospital price file has this price type for this procedure: ${missing}. Change the insurance or price type to see the prices there are.`
-                : `${
-                    excluded.length > 0
-                      ? "No published rates met the comparison rules"
-                      : "No hospital price file published a rate"
-                  } for this exact combination of procedure, insurance, price type, setting, and billing class. ${advice}`}
+                : insuranceOnly
+                  ? `No hospital price file has a price${
+                      otherPriceType ? " of this type" : ""
+                    } for this insurance and this procedure. Try another insurance${
+                      otherPriceType ? " or price type" : ""
+                    }.`
+                  : `${
+                      excluded.length > 0
+                        ? "No published rates met the comparison rules"
+                        : "No hospital price file published a rate"
+                    } for this exact combination of procedure, insurance, price type, setting, and billing class. ${advice}`}
         </p>
         <div className="flex flex-wrap gap-2">
           {props.onReset && (
@@ -643,7 +669,7 @@ export function App() {
   });
   // A shared or saved comparison, pinned to its snapshot until the user changes a choice.
   const [link, setLink] = useState(readLink);
-  // The choices this tab had before a reload or an opened link. A link wins over them.
+  // The choices from before a reload, Back or Forward. A link wins over them.
   const [kept, setKept] = useState(() => (readLink() ? null : tab.comparison));
   const saved = useSavedComparisons();
   const focusNext = useRef<"results-heading" | "search-heading" | null>(null);
@@ -751,7 +777,11 @@ export function App() {
       const { params: wanted } = restoring;
       const procedure =
         listedProc ?? revalidation.data?.data.procedures.find((p) => sameProcedure(p, wanted));
-      if (procedure && hasSupportedBasis(procedure) && isOffered(wanted, procedure, catalog)) {
+      if (
+        procedure &&
+        hasSupportedBasis(procedure) &&
+        isOfferedApartFromPayer(wanted, procedure, catalog)
+      ) {
         setSelection(restoredSelection(catalog.snapshot_id, procedure, wanted));
       }
       setKept(null);
@@ -769,6 +799,7 @@ export function App() {
     sameProcedure(proc, params) &&
     hasSupportedBasis(proc) &&
     AMOUNT_BASES.includes(params.amount_basis) &&
+    isPayerOffered(params, catalog?.payers ?? []) &&
     isReadyToCompare(params)
       ? params
       : null;
@@ -860,35 +891,38 @@ export function App() {
     focusNext.current = "search-heading";
   };
   const openLink = (next: ReturnType<typeof readLink>) => {
-    if (!next && !link) return;
     // The server may have moved on since this tab loaded its catalog.
     if (next && next !== "invalid" && next.snapshot_id !== snapshotId) refresh();
-    // Nothing is stored while a link is open, so Back finds what the tab had before it.
-    const before = next ? null : readTab();
-    setKept(before?.comparison ?? null);
-    setFilters(before?.search, before?.cms70Only);
+    const before = readTab();
+    setKept(next ? null : before.comparison);
+    setFilters(before.search, before.cms70Only);
     setLink(next);
     setSelection(null);
     setCoverageOverride(null);
     focusNext.current = "results-heading";
   };
-  const onHashChange = useEffectEvent(() => openLink(readLink()));
+  // Back, Forward and following a link all end here. A fragment that is no link changes nothing.
+  const onPopState = useEffectEvent(() => {
+    const next = readLink();
+    if (next || link || window.history.state) openLink(next);
+  });
   useEffect(() => {
-    const listener = () => onHashChange();
-    window.addEventListener("hashchange", listener);
-    return () => window.removeEventListener("hashchange", listener);
+    const listener = () => onPopState();
+    window.addEventListener("popstate", listener);
+    return () => window.removeEventListener("popstate", listener);
   }, []);
-  // Keep this tab's choices for a reload. Insurance stays in storage, never in the address.
+  // Keep the choices with this step in the tab's history, for a reload, Back and Forward.
+  // Insurance stays out of the address.
   const tabSnapshot = currentSelection?.snapshotId;
   const tabParams = currentSelection?.params;
   useEffect(() => {
     // Until the data has loaded and any earlier choices are back, there is nothing newer to keep.
-    if (!snapshotId || kept || link) return;
+    if (!snapshotId || kept) return;
     writeTab({
       search,
       cms70Only,
       comparison:
-        tabSnapshot && tabParams && isReadyToCompare(tabParams)
+        !link && tabSnapshot && tabParams && isReadyToCompare(tabParams)
           ? { snapshot_id: tabSnapshot, params: tabParams }
           : null,
     });
@@ -1006,12 +1040,7 @@ export function App() {
             onRefreshSnapshot={refresh}
           />
         )}
-        <SavedComparisons
-          items={saved.items}
-          snapshotId={snapshotId}
-          onOpen={(savedLink) => openLink(decodeComparison(savedLink))}
-          onRemove={saved.remove}
-        />
+        <SavedComparisons items={saved.items} snapshotId={snapshotId} onRemove={saved.remove} />
         {lookupProc && (revalidation.isPaused || (revalidation.isFetching && !restoring)) && (
           <p role="status" className="text-sm">
             {restoring

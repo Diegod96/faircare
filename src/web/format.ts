@@ -345,6 +345,16 @@ const HOSPITAL_BASIS_PAYER: Partial<Record<AmountBasis, string>> = {
 const isPayerSpecificBasis = (b: string) => !(b in HOSPITAL_BASIS_PAYER);
 /** Who a price is for: someone paying cash, an insurer's members, or nobody in particular. */
 const payerKind = (b: AmountBasis) => HOSPITAL_BASIS_PAYER[b] ?? "plan";
+type InsuranceChoice = Pick<CompareParams, "payer_canonical" | "line_of_business">;
+const findPayer = (payers: readonly Payer[], chosen: InsuranceChoice | null) =>
+  payers.find(
+    (p) =>
+      p.payer_canonical === chosen?.payer_canonical &&
+      p.line_of_business === chosen.line_of_business,
+  );
+/** Whether the data has prices for the chosen insurance. An update can drop it. */
+export const isPayerOffered = (chosen: InsuranceChoice, payers: readonly Payer[]) =>
+  findPayer(payers, chosen) !== undefined;
 const isPlanPayer = (p: Payer) =>
   p.payer_canonical !== "self_pay" && p.payer_canonical !== "hospital_standard";
 
@@ -411,10 +421,7 @@ function contextForProcedure(
   const hasCommercialPayer = catalog.payers.some(
     (p) => isPlanPayer(p) && p.line_of_business === "commercial",
   );
-  const prevPayer = catalog.payers.find(
-    (p) =>
-      p.payer_canonical === prev?.payer_canonical && p.line_of_business === prev?.line_of_business,
-  );
+  const prevPayer = findPayer(catalog.payers, prev);
   if (bases.length === 0) return null;
   // Paying cash or through insurance is the person's choice. When a procedure has no such price,
   // say so instead of quietly showing someone else's.
@@ -429,7 +436,11 @@ function contextForProcedure(
           "discounted_cash",
         );
   if (!basis) return null;
-  const payer = payerForBasis(basis, catalog.payers, prevPayer) ?? catalog.payers[0];
+  // Insurance is the person's choice too: keep one the data no longer has, so the page can ask.
+  const payer =
+    prev && !prevPayer
+      ? prev
+      : (payerForBasis(basis, catalog.payers, prevPayer) ?? prev ?? catalog.payers[0]);
   const measure =
     catalog.measures.find(
       (m) => m.measure_id === prev?.measure_id && m.reporting_period === prev?.reporting_period,
@@ -558,11 +569,10 @@ export function syncParamsForAmountBasis(
   proc: Procedure | undefined,
   payers: readonly Payer[],
 ): SearchParams {
-  const prevPayer = payers.find(
-    (p) =>
-      p.payer_canonical === prev.payer_canonical && p.line_of_business === prev.line_of_business,
-  );
-  const payer = payerForBasis(basis, payers, prevPayer);
+  const prevPayer = findPayer(payers, prev);
+  // Only the person can replace an insurance the data no longer has.
+  const payer =
+    prevPayer || !isPayerSpecificBasis(basis) ? payerForBasis(basis, payers, prevPayer) : prev;
   return syncParamsForDrugBilling(
     {
       ...prev,

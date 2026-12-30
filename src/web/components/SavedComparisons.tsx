@@ -46,7 +46,6 @@ export function useSavedComparisons() {
 export function SavedComparisons(props: {
   items: string[];
   snapshotId: string | null;
-  onOpen: (link: string) => void;
   onRemove: (item: string) => boolean;
 }) {
   const entries = props.items.map(parseSaved);
@@ -102,11 +101,6 @@ export function SavedComparisons(props: {
                           className="link"
                           href={entry.link}
                           aria-label={repeatedName && label ? label : undefined}
-                          onClick={(e) => {
-                            // Following the link already in the address bar fires no hashchange.
-                            if (e.currentTarget.hash === window.location.hash)
-                              props.onOpen(entry.link);
-                          }}
                         >
                           {entry.name}
                         </a>
