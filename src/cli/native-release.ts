@@ -168,11 +168,26 @@ function checkHospitals({ campuses, mappings }: NativeJson["sources.json"]) {
   const pairs = (list: { mrf_id: string; ccn: string }[]) =>
     JSON.stringify([...new Set(list.map((m) => JSON.stringify([m.mrf_id, m.ccn])))].sort());
   if (pairs(campuses) !== pairs(mappings)) fail("campuses and mappings differ");
+  // A comparison lists each campus row as a result.
+  if (new Set(campuses.map((m) => JSON.stringify([m.mrf_id, m.ccn]))).size !== campuses.length) {
+    fail("a hospital is repeated for a price file");
+  }
   const names = new Map<string, string>();
   for (const { ccn, hospital_name } of [...campuses, ...mappings]) {
     if (hospital_name === null) continue;
     if ((names.get(ccn) ?? hospital_name) !== hospital_name) fail("a hospital has two names");
     names.set(ccn, hospital_name);
+  }
+}
+
+/** Ratings of one measure and period are compared, so they must run the same way in one unit. */
+function checkScales(quality: NativeJson["quality.json"]) {
+  const scales = new Map<string, string>();
+  for (const q of quality) {
+    const measure = JSON.stringify([q.measure_id, q.reporting_period]);
+    const scale = `${q.direction} ${q.score_unit}`;
+    if ((scales.get(measure) ?? scale) !== scale) fail("a measure has two directions or units");
+    scales.set(measure, scale);
   }
 }
 
@@ -209,7 +224,7 @@ async function verifyFiles(files: OpenRelease) {
   const hospitals = await readJson(files, "sources.json");
   const firstCodes = await readJson(files, "first-codes.json");
   const { payers } = await readJson(files, "pickers.json");
-  await readJson(files, "quality.json");
+  checkScales(await readJson(files, "quality.json"));
   const { sources } = hospitals;
   checkHospitals(hospitals);
   const named: Record<BlockFile, readonly unknown[][]> = {

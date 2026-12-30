@@ -311,6 +311,21 @@ describe("packNative", () => {
           "SELECT * FROM item_codes UNION ALL SELECT * REPLACE ('other' AS license_rights) FROM item_codes WHERE item_id = 'I1'",
       },
     ],
+    [
+      "a hospital is repeated for a price file",
+      {
+        hospitals: "SELECT * FROM hospitals UNION ALL SELECT * FROM hospitals WHERE ccn = '990001'",
+      },
+    ],
+    ...["'higher_is_better' AS direction", "'percent' AS score_unit"].map(
+      (other): [string, Edits] => [
+        "a measure has two directions or units",
+        {
+          quality_measures: `SELECT * FROM quality_measures WHERE facility_id <> '990001'
+          UNION ALL SELECT * REPLACE (${other}) FROM quality_measures WHERE facility_id = '990001'`,
+        },
+      ],
+    ),
   ])("rejects a snapshot: %s", async (fault, edits) => {
     const snapshot = await snapshotWith(edits);
     const root = temp();
@@ -780,6 +795,14 @@ describe("verifyNative", () => {
       (dir) =>
         editJson(dir, "sources.json", (value) => {
           value.campuses = value.campuses.filter(({ mrf_id }) => mrf_id !== "M5");
+        }),
+    ],
+    [
+      "a hospital twice for one price file",
+      "a hospital is repeated for a price file",
+      (dir) =>
+        editJson(dir, "sources.json", ({ campuses }) => {
+          campuses.push(...campuses.filter(({ mrf_id }) => mrf_id === "M1"));
         }),
     ],
     [
