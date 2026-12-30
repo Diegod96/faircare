@@ -419,7 +419,10 @@ export function findCode(
 type Files = {
   location: Location;
   manifest: NativeManifest;
-  /** Another place that keeps releases has to make every check that `readFrom` makes. */
+  /**
+   * Another place that keeps releases has to make every check that `readFrom` makes, give up after
+   * a set time, and throw `ReleaseUnavailableError` for whatever goes wrong there.
+   */
   open?: typeof readFrom;
 };
 

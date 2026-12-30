@@ -1570,6 +1570,25 @@ describe("reads", () => {
       await expectAllFree();
     });
 
+    it("makes the provenance of a whole code type wait too, but not that of one code", async () => {
+      const running = await fill();
+      watched.clear();
+      let isDone = false;
+      const type = { name: "a type", path: `${pinned}&code_type=CPT` };
+      const waiting = answerCase({ reader }, type).finally(() => {
+        isDone = true;
+      });
+      await sleep(30);
+      expect([isDone, watched.seen.opened]).toEqual([false, []]);
+      running.push(answerCase({ reader }, { ...type, path: `${type.path}&billing_code=00600` }));
+      await reach([...FOUR, "00600"]);
+      started[0]?.go();
+      expect((await waiting).status).toBe(200);
+      for (const { go } of started) go();
+      await Promise.all(running);
+      await expectAllFree();
+    });
+
     it("lets one that waits leave at once, and gives its place to nobody", async () => {
       const running = await fill();
       const controller = new AbortController();

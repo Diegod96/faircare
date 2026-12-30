@@ -60,8 +60,8 @@ export type NativeCatalogClient = {
 export const QUERY_TIMEOUT_MS = 15_000;
 /** Of a small file that is kept between requests, as stored. */
 const MAX_KEPT_BYTES = 4 * 1024 * 1024;
-// ponytail: one number for a function with 2 GB. Four RC 250 requests at once peak at 0.74 GB.
-const MAX_COMPARISONS = 4;
+// ponytail: one number for a function with 2 GB. Four RC 250 requests at once peak at 0.76 GB.
+const MAX_LARGE_READS = 4;
 
 /**
  * Runs one read. The caller gets an answer when its client leaves or time runs out, even if the
@@ -189,7 +189,7 @@ export function nativeReader(
   let indexed: IndexBuild | undefined;
   // Its small JSON files, once they are verified. Nothing that gets these values changes them.
   let kept = { digest: "", files: new Map<string, unknown>() };
-  const takeTurn = createQueue(MAX_COMPARISONS);
+  const takeTurn = createQueue(MAX_LARGE_READS);
 
   return async (signal) => {
     const query = (sql: string, params?: unknown[]) =>
@@ -376,10 +376,12 @@ WHERE octet_length(r.manifest) <= ${MAX_MANIFEST_BYTES}
           };
         }),
 
-      provenance: (input) =>
-        read(async () => {
-          const { mrf_id, ccn, code_type, billing_code } = plainText(input);
-          const filtered = code_type !== undefined || billing_code !== undefined;
+      provenance: (input) => {
+        const { mrf_id, ccn, code_type, billing_code } = plainText(input);
+        const filtered = code_type !== undefined || billing_code !== undefined;
+        // A type without a code reads every code of that type.
+        const run = filtered && billing_code === undefined ? readInTurn : read;
+        return run(async () => {
           const rights: { mrf: unknown; right: Right }[] = [];
           const findRights = async () => {
             const types = (await json("code-types.json")).filter(
@@ -432,7 +434,8 @@ WHERE octet_length(r.manifest) <= ${MAX_MANIFEST_BYTES}
             ),
             aidInputs: aidInputs(sources),
           } as unknown as ProvenanceRows;
-        }),
+        });
+      },
 
       sourceDates: () =>
         read(async () => {

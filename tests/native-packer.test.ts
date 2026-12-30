@@ -23,7 +23,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { buildCatalogLists } from "../src/cli/catalog-lists.js";
 import { packNative } from "../src/cli/native-packer.js";
 import { admitNative, loadNative, verifyNative } from "../src/cli/native-release.js";
-import { createSnapshotViews } from "../src/server/compare.js";
+import { createSnapshotViews, HARD_EXCLUSIONS_SQL } from "../src/server/compare.js";
 import { createDb, sqlString, withConnection } from "../src/server/db.js";
 import { loadManifest, type Snapshot } from "../src/server/manifest.js";
 import {
@@ -31,6 +31,7 @@ import {
   type CodeEntry,
   MAX_CODES_BYTES,
   NATIVE_FILES,
+  NATIVE_FORMAT,
   NATIVE_LIMITS,
   type NativeJson,
   type NativeManifest,
@@ -39,6 +40,7 @@ import {
 } from "../src/server/native-format.js";
 import { nativeReader } from "../src/server/native-reader.js";
 import { MAX_MANIFEST_BYTES, sha256Hex } from "../src/server/release-format.js";
+import { COMPARABILITY_POLICY_V1 as POLICY } from "../src/shared/policy.js";
 import { memoryCatalog } from "./native-catalog.js";
 import { deriveNative, editFile, editJson, packSmall, readEntries } from "./native-fixture.js";
 import { answerCase, SNAPSHOT_DIR } from "./parity/fixture.js";
@@ -117,6 +119,16 @@ async function snapshotWith(edits: Edits): Promise<Snapshot> {
 }
 
 describe("packNative", () => {
+  it("needs a new policy or format version when it leaves out other rates", () => {
+    // A release holds the outcome of these rules, and only the two versions tell a reader so. If
+    // the hash changes, raise one of them too.
+    expect([POLICY.version, NATIVE_FORMAT, sha256Hex(HARD_EXCLUSIONS_SQL)]).toEqual([
+      "v1",
+      "faircare-native-3",
+      "1b1cb89bdb8047fd286acd90152b29715500bf425bde9fefdabbe0211a1301a1",
+    ]);
+  });
+
   it.each<[string, (dir: string) => void, string]>([
     ["damaged", (dir) => appendFileSync(join(dir, "prices.ndjson"), "x"), "wrong size"],
     [
