@@ -14,6 +14,7 @@ import { loadManifest, type Snapshot } from "../src/server/manifest.js";
 import {
   buildApprovedScriptPrompts,
   buildBriefClaims,
+  formatReportingPeriod,
   hydrateClaimClosure,
 } from "../src/shared/brief-claims.js";
 import {
@@ -838,7 +839,7 @@ describe("buildBriefClaims", () => {
 
   it.each([
     ["percent", "4%"],
-    ["ratio", "4 (ratio)"],
+    ["ratio", "4"],
     ["stars_1_to_5", "4 of 5 stars"],
     ["linear_mean_0_100", "4 of 100"],
     ["rate_per_1000", "4 per 1,000"],
@@ -846,7 +847,13 @@ describe("buildBriefClaims", () => {
     const q = { ...qm("990101", 4, [3, 5]), score_unit, score_raw: "4%" };
     const claims = buildBriefClaims(comparisonOf([hr("990101", "MA", 1000, q)], []), Q);
     const text = claims.find((c) => c.kind === "hospital_summary")?.text;
-    for (const part of ["CMS", PERIOD, "hospital-wide", expected, expected.replace("4", "5")])
+    for (const part of [
+      "CMS",
+      formatReportingPeriod(PERIOD),
+      "hospital-wide",
+      expected,
+      expected.replace("4", "5"),
+    ])
       expect(text).toContain(part);
     expect(text).not.toContain("%%");
   });
@@ -919,7 +926,7 @@ describe("buildBriefClaims", () => {
     );
     const claim = claims.find((c) => c.id === "claim:quality_indistinguishable");
     expect(claim).toMatchObject({ required_comparison_fact: true, pinned: true });
-    expect(claim?.text).toContain(OVERLAP);
+    expect(claim?.text).toContain("These scores are too close to tell apart");
     expect(kinds(claims).has("quality_leader")).toBe(false);
     expect(ids(claims)).toEqual(expect.arrayContaining([...PRICE_FACTS]));
     expect(ids(claims)).toContain("claim:caveat:small_cohort");
@@ -967,8 +974,40 @@ describe("buildBriefClaims", () => {
       "same Synthetic star rating",
     );
     expect(claims.find((c) => c.id === "claim:hospital:990201")?.text).toContain(
-      "another hospital has a lower price for the same rating or a better rating at no higher price",
+      "another result has a lower price for the same rating or a better rating at no higher price",
     );
+  });
+
+  it("says that a result is beaten, not by whose or which file", () => {
+    const four = { ...qm("990101", 4, null), direction: "higher_is_better" as const };
+    const claims = buildBriefClaims(
+      comparisonOf(
+        [
+          hr("990101", "MA", 1000, four),
+          hr("990101", "MB", 2000, four),
+          hr("990201", "MC", 3000, { ...four, facility_id: "990201" }),
+        ],
+        [],
+      ),
+      Q,
+    );
+    const text = claims.find((c) => c.id === "claim:hospital:990101:MB")?.text;
+    expect(text).toContain("another result has a lower price for the same rating");
+    expect(text).not.toMatch(/another (hospital|price file)/);
+
+    // Two hospitals that share the only price file.
+    const shared = buildBriefClaims(
+      comparisonOf(
+        [
+          hr("990101", "MA", 1000, four),
+          hr("990201", "MA", 1000, { ...four, facility_id: "990201", score_numeric: 3 }),
+        ],
+        [],
+      ),
+      Q,
+    ).find((c) => c.id === "claim:hospital:990201")?.text;
+    expect(shared).toContain("a better rating at no higher price");
+    expect(shared).not.toMatch(/another (hospital|price file)/);
   });
 
   it("explains a better rating at the same price only when intervals separate", () => {
@@ -984,7 +1023,7 @@ describe("buildBriefClaims", () => {
         Q,
       ).find((c) => c.id === "claim:hospital:990201")?.text;
     expect(summary(1.1)).toContain("a better rating at no higher price");
-    expect(summary(0.9)).not.toContain("another hospital");
+    expect(summary(0.9)).not.toContain("a better rating at no higher price");
   });
 });
 
@@ -1048,7 +1087,7 @@ describe("buildApprovedScriptPrompts", () => {
     const text = prompts.map((p) => p.question).join(" ");
     expect(text).toMatch(/in-network/);
     expect(text).toMatch(/deductible/);
-    expect(text).toMatch(/NPI/);
+    expect(text).toMatch(/Is this hospital in-network/);
     expect(text).toMatch(/radiologist.*bill separately/);
     expect(text).toMatch(/prior authorization/);
     expect(prompts.every((p) => p.policy_url === null)).toBe(true);

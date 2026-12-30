@@ -19,7 +19,7 @@ export function DiagnosticsDrawer({
   comparison: ComparisonResult | undefined;
   catalogSnapshotId: string | undefined;
   timings: Timings;
-  ai?: AiStatus;
+  ai?: AiStatus | null;
   brief?: Pick<BriefResponse, "mode" | "attempts">;
   coverageMode?: InsuranceMode | null;
 }) {
@@ -27,7 +27,7 @@ export function DiagnosticsDrawer({
   const ms = (v: number | null) => (v === null ? "—" : `${v} ms`);
   return (
     <details className="card text-sm" data-testid="diagnostics">
-      <summary className="cursor-pointer font-medium">Technical details</summary>
+      <summary className="cursor-pointer py-3 font-semibold md:py-0.5">Technical details</summary>
       <dl className="mt-3 grid grid-cols-[max-content_1fr] gap-x-4 gap-y-1 font-mono text-xs">
         <dt>snapshot_id</dt>
         <dd className="break-all">{comparison?.snapshot_id ?? catalogSnapshotId ?? "—"}</dd>
@@ -45,12 +45,20 @@ export function DiagnosticsDrawer({
         <dd>
           {ai?.enabled
             ? `${ai.provider}:${ai.model}${ai.is_local ? " (local endpoint)" : ""}`
-            : "off"}
+            : ai
+              ? "off"
+              : "unknown"}
         </dd>
         <dt>coverage_mode</dt>
         <dd>{coverageMode ?? "—"}</dd>
         <dt>brief_mode</dt>
-        <dd>{brief ? `${brief.mode} (attempts: ${brief.attempts})` : "—"}</dd>
+        <dd>
+          {!ai?.enabled
+            ? "not requested, computed in the page"
+            : brief
+              ? `${brief.mode} (attempts: ${brief.attempts})`
+              : "—"}
+        </dd>
         <dt>excluded_rows</dt>
         <dd>
           {excluded.reduce((total, e) => total + e.count, 0)}

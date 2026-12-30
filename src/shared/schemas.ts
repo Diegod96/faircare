@@ -143,12 +143,18 @@ export type RelaxableField = z.infer<typeof RelaxableFieldSchema>;
 export const PolicyTierSchema = z.enum(["strict", "relaxed"]);
 export type PolicyTier = z.infer<typeof PolicyTierSchema>;
 
-const optionalField = z.string().min(1).nullable().default(null);
+/**
+ * Text in a request. A lone surrogate, which only JSON can carry, has no UTF-8 form: a reader would
+ * look for other text than the answer is about.
+ */
+const requestText = z.string().regex(/^\P{Surrogate}*$/u, "must be well-formed Unicode");
+const requiredText = requestText.min(1);
+const optionalField = requiredText.nullable().default(null);
 
 export const CompareQuerySchema = z
   .strictObject({
-    code_type: z.string().min(1),
-    billing_code: z.string().min(1),
+    code_type: requiredText,
+    billing_code: requiredText,
     setting: SettingSchema,
     billing_class: BillingClassSchema,
     amount_basis: AmountBasisSchema,
@@ -156,13 +162,13 @@ export const CompareQuerySchema = z
     modifiers: optionalField,
     drug_unit: optionalField,
     drug_type: optionalField,
-    payer_canonical: z.string().min(1),
-    line_of_business: z.string().min(1),
-    measure_id: z.string().min(1),
-    reporting_period: z.string().min(1),
+    payer_canonical: requiredText,
+    line_of_business: requiredText,
+    measure_id: requiredText,
+    reporting_period: requiredText,
     tier: PolicyTierSchema.default("strict"),
     relaxed_dimensions: z.array(RelaxableFieldSchema).default([]),
-    snapshot_id: z.string().min(1).optional(),
+    snapshot_id: requiredText.optional(),
   })
   .superRefine((q, ctx) => {
     if (q.tier === "strict" && q.relaxed_dimensions.length > 0) {
@@ -318,11 +324,11 @@ export const CatalogResultSchema = z.object({
 export type CatalogResult = z.infer<typeof CatalogResultSchema>;
 
 export const ProvenanceQuerySchema = z.strictObject({
-  snapshot_id: z.string().min(1),
-  mrf_id: z.string().min(1).optional(),
-  ccn: z.string().min(1).optional(),
-  code_type: z.string().min(1).optional(),
-  billing_code: z.string().min(1).optional(),
+  snapshot_id: requiredText,
+  mrf_id: requiredText.optional(),
+  ccn: requiredText.optional(),
+  code_type: requiredText.optional(),
+  billing_code: requiredText.optional(),
 });
 export type ProvenanceQuery = z.infer<typeof ProvenanceQuerySchema>;
 
@@ -459,8 +465,8 @@ export const QueryTermsSchema = z.strictObject({
 export type QueryTerms = z.infer<typeof QueryTermsSchema>;
 
 export const QueryInterpretRequestSchema = z.strictObject({
-  query: z.string().trim().min(1).max(300),
-  snapshot_id: z.string().min(1).optional(),
+  query: requestText.trim().min(1).max(300),
+  snapshot_id: requiredText.optional(),
 });
 export type QueryInterpretRequest = z.infer<typeof QueryInterpretRequestSchema>;
 
@@ -486,7 +492,7 @@ export type QueryInterpretResponse = z.infer<typeof QueryInterpretResponseSchema
 
 export const BriefRequestSchema = z
   .strictObject({
-    snapshot_id: z.string().min(1),
+    snapshot_id: requiredText,
     comparison_params: CompareQuerySchema,
     insurance_mode: InsuranceModeSchema,
   })

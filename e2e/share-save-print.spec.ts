@@ -116,7 +116,9 @@ test("opens another link in the same tab, including one the first catalog page o
   await follow(page, linkTo(cash));
   await expect(heading).toBeFocused();
   await expect(insurance).toHaveValue("self_pay|self_pay");
-  await expect(summary).toContainText("Discounted cash price");
+  await expect(page.getByLabel("Comparison choices")).toContainText(
+    "Price type: Discounted cash price",
+  );
 
   const drg = {
     ...cpt,
@@ -137,6 +139,88 @@ test("opens another link in the same tab, including one the first catalog page o
   await page.goBack();
   await expect(procedure).toHaveValue("MS-DRG|001");
   await expect(notice).toHaveCount(0);
+});
+
+test("Back from an opened link returns to the tab's own choices and search", async ({ page }) => {
+  const { summary, procedure, insurance } = parts(page);
+  const search = page.getByRole("searchbox");
+  const common = page.getByRole("checkbox", { name: /Only common services/ });
+  await procedure.selectOption("MS-DRG|001");
+  await search.fill("stay");
+  await common.check();
+  await expect(summary).toContainText("$75,000.00 at Synthetic Summit Regional Hospital");
+  // The search is kept once typing pauses.
+  await expect.poll(() => page.evaluate(() => JSON.stringify(history.state))).toContain("stay");
+  // Two links in a row, so the first Back stays inside a link.
+  await follow(page, linkTo(cash));
+  await expect(insurance).toHaveValue("self_pay|self_pay");
+  await expect(search).toHaveValue("");
+  await follow(page, linkTo(cpt));
+  await expect(summary).toContainText("Median $1,100.00");
+  await page.goBack();
+  await expect(insurance).toHaveValue("self_pay|self_pay");
+  await page.goBack();
+  await expect(procedure).toHaveValue("MS-DRG|001");
+  await expect(insurance).toHaveValue("synthetic_payer_a|commercial");
+  await expect(search).toHaveValue("stay");
+  await expect(common).toBeChecked();
+  await expect(summary).toContainText("$75,000.00 at Synthetic Summit Regional Hospital");
+  expect(await currentHash(page)).toBe("");
+});
+
+test("Back, Forward and reload each return to what that step showed", async ({ page }) => {
+  const { summary, procedure, insurance, saved } = parts(page);
+  const search = page.getByRole("searchbox");
+  const stored = () => page.evaluate(() => JSON.stringify(window.history.state));
+  const steps = () => page.evaluate(() => window.history.length);
+  const isBefore = async () => {
+    await expect(procedure).toHaveValue("MS-DRG|001");
+    await expect(insurance).toHaveValue("synthetic_payer_a|commercial");
+    await expect(search).toHaveValue("stay");
+    await expect(summary).toContainText("$75,000.00 at Synthetic Summit Regional Hospital");
+  };
+  const isChanged = async () => {
+    await expect(procedure).toHaveValue("CPT|00100");
+    await expect(insurance).toHaveValue("self_pay|self_pay");
+    await expect(search).toHaveValue("anesthesia");
+    await expect(page.getByLabel("Comparison choices")).toContainText("Discounted cash price");
+  };
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await procedure.selectOption("MS-DRG|001");
+  await search.fill("stay");
+  await expect.poll(stored).toContain("stay");
+  await isBefore();
+
+  await saved.click();
+  await page.getByRole("list", { name: "Saved comparisons" }).getByRole("link").click();
+  await expect(summary).toContainText("Median $1,100.00");
+  await expect(search).toHaveValue("");
+  const opened = await steps();
+  // A link and a reload: the link, with an empty search.
+  await page.reload();
+  await expect(summary).toContainText("Median $1,100.00");
+  await expect(search).toHaveValue("");
+  expect(await currentHash(page)).toContain("compare=1");
+
+  await insurance.selectOption({ label: "Self-Pay / Uninsured" });
+  await search.fill("anesthesia");
+  await expect.poll(stored).toContain("anesthesia");
+  await isChanged();
+  await page.reload();
+  await isChanged();
+
+  await page.goBack();
+  await isBefore();
+  await page.goForward();
+  await isChanged();
+  await page.goBack();
+  await isBefore();
+  await page.reload();
+  await isBefore();
+  expect(await steps()).toBe(opened);
+  // Insurance choices never go into the address.
+  expect(await currentHash(page)).toBe("");
+  expect(new URL(page.url()).search).toBe("");
 });
 
 for (const [problem, hash] of [
@@ -225,7 +309,9 @@ test("saves, reopens and deletes comparisons by keyboard", async ({ page }) => {
   await save.press("Enter");
   await expect(page.getByText("already saved")).toBeVisible();
   await insurance.selectOption({ label: "Self-Pay / Uninsured" });
-  await expect(summary).toContainText("Discounted cash price");
+  await expect(page.getByLabel("Comparison choices")).toContainText(
+    "Price type: Discounted cash price",
+  );
   await save.press("Enter");
   await expect(saved).toHaveText("Saved comparisons (2)");
   const stored = await page.evaluate((key) => localStorage.getItem(key), SAVED_KEY);
@@ -243,7 +329,9 @@ test("saves, reopens and deletes comparisons by keyboard", async ({ page }) => {
   const cashItem = list.getByRole("listitem").filter({ hasText: "Self-Pay" });
   await cashItem.getByRole("link").press("Enter");
   await expect(heading).toBeFocused();
-  await expect(summary).toContainText("Discounted cash price");
+  await expect(page.getByLabel("Comparison choices")).toContainText(
+    "Price type: Discounted cash price",
+  );
   // Choosing the comparison that is already open still goes to it.
   await cashItem.getByRole("link").press("Enter");
   await expect(heading).toBeFocused();
@@ -328,7 +416,9 @@ for (const [problem, damaged] of [
     await expect(saved).toHaveText("Saved comparisons (1)");
     await saved.click();
     await list.getByRole("link", { name: "Good entry" }).click();
-    await expect(summary).toContainText("Discounted cash price");
+    await expect(page.getByLabel("Comparison choices")).toContainText(
+      "Price type: Discounted cash price",
+    );
   });
 }
 
@@ -394,7 +484,7 @@ test("treats reordered relaxed fields as the same comparison", async ({ page }) 
   for (const hash of [link, reordered]) {
     await page.goto("about:blank");
     await page.goto(`/${hash}`);
-    await expect(summary).toContainText("Relaxed: Care setting");
+    await expect(summary).toContainText("May differ: care setting");
     await save.click();
     await expect(page.getByText("already saved")).toBeVisible();
     await expect(saved).toHaveText("Saved comparisons (1)");
@@ -470,7 +560,8 @@ test("prints the comparison on screen with its sources, dates and caveats", asyn
     .getByText(/^\$[\d,.]+$/)
     .allInnerTexts();
   const amounts = medians.map((m) => Number(m.replace(/[$,]/g, "")));
-  expect(amounts).toEqual([...amounts].sort((a, b) => b - a));
+  // Every rated hospital of the fixture, highest first. Both Valley hospitals share one file.
+  expect(amounts).toEqual([1600, 1600, 1100, 900, 900]);
 
   const shownControls = page
     .locator("button:not([role=radio]), select, input, summary, canvas, .maplibregl-map, svg")
@@ -520,7 +611,9 @@ test("keeps hospital rows whole across printed pages", async ({
   await page.getByRole("button", { name: "Print", exact: true }).click();
   await expect.poll(() => prints(page)).toBe(1);
   await page.emulateMedia({ media: "print" });
-  await expect(page.getByText("On frontier", { exact: true }).first()).toBeAttached();
+  await expect(
+    page.getByText("Not beaten on both price and quality", { exact: true }).first(),
+  ).toBeAttached();
   // Ties and overlapping intervals make a one-line definition of the frontier wrong.
   await expect(
     page.getByText("both cheaper and better rated").filter({ visible: true }),
@@ -623,7 +716,7 @@ test("ignores repeated Print clicks while the sources load", async ({ page, base
 
 test("cancels a pending print when a choice changes", async ({ page, baseURL }) => {
   await stubPrint(page);
-  const { summary, insurance } = parts(page);
+  const { insurance } = parts(page);
   const sources = await hold(page, isProvenance(baseURL));
   const comparison = await hold(
     page,
@@ -644,7 +737,9 @@ test("cancels a pending print when a choice changes", async ({ page, baseURL }) 
   expect(await prints(page)).toBe(0);
   await expect(page.getByText("Loading price sources to print")).toHaveCount(0);
   comparison.release();
-  await expect(summary).toContainText("Discounted cash price");
+  await expect(page.getByLabel("Comparison choices")).toContainText(
+    "Price type: Discounted cash price",
+  );
   await expect(page.locator("[inert]")).toHaveCount(0);
   expect(await prints(page)).toBe(0);
   await button.click();

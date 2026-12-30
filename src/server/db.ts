@@ -1,6 +1,9 @@
+import { resolve } from "node:path";
 import { type DuckDBConnection, DuckDBInstance } from "@duckdb/node-api";
 import { verifyCatalogLists } from "./catalog-lists.js";
 import type { Snapshot } from "./manifest.js";
+
+export { toSafeNumber } from "./render.js";
 
 // Checked here because DuckDB reads "-1GB" as unlimited and "1.5" threads as 2, and its own errors
 // do not name the setting. The digit caps keep every accepted value within what DuckDB can parse.
@@ -77,13 +80,14 @@ export async function validateSnapshotParquet(
   });
 }
 
-/** BIGINT -> number, throwing instead of silently losing precision. */
-export function toSafeNumber(value: bigint | number): number {
-  if (typeof value === "number") return value;
-  if (value > BigInt(Number.MAX_SAFE_INTEGER) || value < BigInt(Number.MIN_SAFE_INTEGER)) {
-    throw new RangeError(`BigInt ${value} is outside the safe integer range`);
-  }
-  return Number(value);
-}
-
 export const sqlString = (value: string) => `'${value.replaceAll("'", "''")}'`;
+
+/**
+ * The absolute path of a directory whose files DuckDB reads by exactly that name. Even in a quoted
+ * path it expands globs and a leading `~`, and a `column=value` folder replaces that column.
+ */
+export function literalDir(path: string) {
+  const dir = resolve(path);
+  if (/[*?[=]/.test(dir)) throw new Error(`Unsafe path, it contains *, ?, [ or =: ${dir}`);
+  return dir;
+}

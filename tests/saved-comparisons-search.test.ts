@@ -7,7 +7,7 @@ import {
   CompareQuerySchema,
   type QueryInterpretResponse,
 } from "../src/shared/schemas.js";
-import { App, restoredSelection } from "../src/web/App.js";
+import { App } from "../src/web/App.js";
 import { ApiError, type CompareParams, compareQueryKey } from "../src/web/api.js";
 import { ProvenancePanel } from "../src/web/components/ProvenancePanel.js";
 import { SavedComparisons } from "../src/web/components/SavedComparisons.js";
@@ -17,8 +17,9 @@ import {
 } from "../src/web/components/SearchControls.js";
 import {
   deriveInitialParams,
+  type PagePick,
   type Procedure,
-  revalidateSearchParams,
+  settleChoices,
   syncParamsForProcedure,
 } from "../src/web/format.js";
 import { encodeComparison } from "../src/web/saved.js";
@@ -105,8 +106,9 @@ it.each([null, "outpatient"] as const)("shows effective care and payer for hint 
     );
   const html = panel(inpatient);
   expect(html).toContain("Inpatient");
-  expect(html).toContain("Self-Pay / Uninsured");
-  expect(html).toContain("Discounted cash price");
+  // This procedure has only a cash price, but the words asked for no change of insurance.
+  expect(html).toContain("Plan (Commercial)");
+  expect(html).toContain("Negotiated rate");
   expect(html).toContain("CMS");
   expect(panel(outpatient)).toContain("Outpatient");
 });
@@ -132,7 +134,6 @@ it("distinguishes saved measures, methodologies and matching rules in both actio
     createElement(SavedComparisons, {
       items,
       snapshotId: "demo",
-      onOpen: vi.fn(),
       onRemove: vi.fn(),
     }),
   );
@@ -142,7 +143,7 @@ it("distinguishes saved measures, methodologies and matching rules in both actio
     );
     expect(labels).toHaveLength(2);
     expect(labels[0]).toContain("PSI_90");
-    for (const value of ["OTHER", "2023", "Case Rate", "Relaxed"])
+    for (const value of ["OTHER", "2023", "Case Rate", "May differ"])
       expect(labels[1]).toContain(value);
   }
 });
@@ -276,20 +277,17 @@ it.each(billingChoices)(
       procedures: [drug],
       measures: catalog.measures.map((measure) => ({ ...measure, measure_id: "OTHER" })),
     };
-    const restored = restoredSelection(catalog.snapshot_id, drug, saved);
-    const changed = { ...restored.params, measure_id: "OTHER" };
-    const after = revalidateSearchParams(changed, restored.explicitBilling, drug, refreshed);
-    expect(after).toMatchObject({
-      explicitBilling: true,
-      params: { measure_id: "OTHER", ...pair },
-    });
-    expect(
-      revalidateSearchParams(changed, false, drug, refreshed)?.params.drug_unit,
-    ).toBeUndefined();
+    const { snapshot_id } = catalog;
+    const restored = settleChoices({ snapshot_id, params: saved }, drug, catalog);
+    expect(restored?.picked).toEqual([]);
+    const changed = { ...saved, measure_id: "OTHER" };
+    const after = (picked: PagePick[], proc = drug) =>
+      settleChoices({ snapshot_id, params: changed, picked }, proc, refreshed);
+    expect(after([])).toMatchObject({ picked: [], params: { measure_id: "OTHER", ...pair } });
+    expect(after(["billing"])).toMatchObject({ picked: ["billing"] });
+    expect(after(["billing"])?.params.drug_unit).toBeUndefined();
     const other = { ...drug, billing_code: "00002-0800-02" };
-    expect(
-      revalidateSearchParams(changed, true, other, refreshed)?.params.drug_unit,
-    ).toBeUndefined();
+    expect(after([], other)?.params.drug_unit).toBeUndefined();
   },
 );
 
@@ -301,13 +299,15 @@ it("does not restore a missing unit published only for another payer", () => {
     billing_code: saved.billing_code,
     available_drug_billing: [{ ...saved, payer_canonical: "another-plan" }],
   } as Procedure;
-  const restored = restoredSelection(catalog.snapshot_id, drug, saved);
-  expect(restored.explicitBilling).toBe(false);
+  const { snapshot_id } = catalog;
+  const restored = settleChoices({ snapshot_id, params: saved }, drug, catalog);
+  if (!restored) throw new Error("The saved comparison was dropped");
+  expect(restored.picked).toEqual(["billing"]);
   const updated = {
     ...drug,
     available_drug_billing: billingChoices.map((choice) => ({ ...saved, ...choice })),
   } as Procedure;
-  const after = revalidateSearchParams(restored.params, restored.explicitBilling, updated, catalog);
+  const after = settleChoices(restored, updated, { ...catalog, snapshot_id: "new" });
   expect(after?.params).toMatchObject({ drug_unit: undefined, drug_type: undefined });
 });
 

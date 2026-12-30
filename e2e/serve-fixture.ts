@@ -3,6 +3,7 @@ import { once } from "node:events";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { PG_CONTAINER } from "../tests/postgres.js";
 
 export async function serveBrowserFixture({
   raw,
@@ -69,9 +70,13 @@ export async function serveBrowserFixture({
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const script = (name: string) => fileURLToPath(new URL(name, import.meta.url));
+  const block = new URL("../tests/native-block-duckdb.mjs", import.meta.url).href;
+  // The built server has no way to select the native reader, so it has its own test-only entry.
+  const native = ["--import", "tsx", "--import", block, script("./serve-native.ts")];
   process.exitCode = await serveBrowserFixture({
     raw: resolve("data/raw"),
-    build: ["--import", "tsx", fileURLToPath(new URL("./build-fixture.ts", import.meta.url))],
-    serve: ["dist/server/server/index.js"],
+    build: ["--import", "tsx", script(PG_CONTAINER ? "./build-native.ts" : "./build-fixture.ts")],
+    serve: PG_CONTAINER ? native : ["dist/server/server/index.js"],
   });
 }

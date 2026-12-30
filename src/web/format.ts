@@ -1,3 +1,9 @@
+import {
+  formatMedianUsd,
+  formatReportingPeriod,
+  plainBadge,
+  RELAXABLE_WORDS,
+} from "../shared/brief-claims.js";
 import type { AmountBasis } from "../shared/ingest-schemas.js";
 import { AMOUNT_BASES, BILLING_CLASSES, SETTINGS } from "../shared/policy.js";
 import type {
@@ -17,29 +23,55 @@ type CompareContext = Omit<CompareParams, keyof DrugBillingPair>;
 export type SearchParams = CompareContext &
   (DrugBillingPair | { drug_unit: undefined; drug_type: undefined });
 
-const usdFormat = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
-const usdCompact = new Intl.NumberFormat("en-US", {
-  style: "currency",
-  currency: "USD",
-  notation: "compact",
-  maximumFractionDigits: 1,
-});
-
-export const formatUsd = (n: number | null | undefined) =>
-  n === null || n === undefined ? "N/A" : usdFormat.format(n);
-export const formatUsdCompact = (n: number) => usdCompact.format(n);
-
-const ordinal = (n: number) => {
-  const s = ["th", "st", "nd", "rd"];
-  const v = n % 100;
-  return `${n}${s[(v - 20) % 10] ?? s[v] ?? s[0]}`;
+/** The choices the page makes for a person until they do. */
+export const PAGE_PICKS = ["insurance", "price", "billing"] as const;
+export type PagePick = (typeof PAGE_PICKS)[number];
+/** Choices, the data they were made in, and which of them the page picked. The rest are the person's own. */
+export type Choices = {
+  snapshot_id: string;
+  params: SearchParams;
+  picked?: readonly PagePick[];
 };
 
-/** 0 = cheapest file in the cohort. N/A without a rank or with fewer than two price files. */
-export function formatPercentileRank(rank: number | null, priceCohortN: number): string {
-  if (rank === null || priceCohortN < 2) return "N/A";
-  const pct = Math.round(rank * 100);
-  return pct === 0 ? "0th percentile (lowest)" : `${ordinal(pct)} percentile`;
+const usdFormat = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
+export const formatUsd = (n: number | null | undefined) =>
+  n === null || n === undefined ? "N/A" : usdFormat.format(n);
+const usdWhole = new Intl.NumberFormat("en-US", {
+  style: "currency",
+  currency: "USD",
+  maximumFractionDigits: 0,
+});
+const usdCompact = (maximumFractionDigits: number) =>
+  new Intl.NumberFormat("en-US", {
+    style: "currency",
+    currency: "USD",
+    notation: "compact",
+    minimumFractionDigits: 0,
+    maximumFractionDigits,
+  });
+const usdShort = usdCompact(3);
+const usdShortUnrounded = usdCompact(10);
+/**
+ * One label per tick, all different, and never rounder than the tick's place. Amounts from $10,000
+ * are shortened ("$10.5K") unless that would round one or save no room.
+ */
+export function formatUsdAxis(ticks: readonly number[]): string[] {
+  const decimals =
+    [2, 3, 4, 5].find((d) => new Set(ticks.map((n) => n.toFixed(d))).size === ticks.length) ?? 6;
+  const usdExact = new Intl.NumberFormat("en-US", {
+    style: "currency",
+    currency: "USD",
+    minimumFractionDigits: 2,
+    maximumFractionDigits: decimals,
+  });
+  const inFull = (n: number) => (Number.isInteger(n) ? usdWhole : usdExact).format(n);
+  const full = ticks.map(inFull);
+  const short = ticks.map((n) => (n >= 10_000 ? usdShort.format(n) : inFull(n)));
+  const longest = (labels: string[]) => Math.max(...labels.map((label) => label.length));
+  const rounded = ticks.some(
+    (n) => n >= 10_000 && usdShort.format(n) !== usdShortUnrounded.format(n),
+  );
+  return !rounded && longest(short) < longest(full) ? short : full;
 }
 
 const humanize = (s: string) =>
@@ -111,41 +143,24 @@ const BILLING_CLASS_LABEL: Record<string, string> = {
 };
 export const formatBillingClass = (c: string) => labelFor(BILLING_CLASS_LABEL, c);
 
-const RELAXABLE_LABEL: Record<RelaxableField, string> = {
-  setting: "Care setting",
-  billing_class: "Billing class",
-  methodology: "Rate methodology",
-  modifiers: "Billing modifiers",
-  drug_unit: "Drug unit",
-  drug_type: "Drug unit type",
-  code_set_signature: "Code bundle",
-};
-export const formatRelaxableField = (f: string) => labelFor(RELAXABLE_LABEL, f);
+const capital = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
+export const formatRelaxableField = (f: string) =>
+  Object.hasOwn(RELAXABLE_WORDS, f) ? capital(RELAXABLE_WORDS[f as RelaxableField]) : humanize(f);
 
 export const formatMethodology = (m: string | null) => (m === null ? "Not specified" : humanize(m));
 
-/** Server badges look like `methodology: case rate (requested fee schedule)`. */
-export function formatRelaxedBadge(badge: string): string {
-  const m = /^(\w+): (.*) \(requested (.*)\)$/.exec(badge);
-  if (!m) return badge;
-  const [, dim = "", value = "", requested = ""] = m;
-  const show = (v: string) => (v === "null" ? "not specified" : v);
-  if ((dim === "drug_unit" || dim === "drug_type") && requested === "null") {
-    return `${formatRelaxableField(dim)}: ${show(value)}`;
-  }
-  return `${formatRelaxableField(dim)}: ${show(value)} (you asked for ${show(requested)})`;
-}
+export const formatRelaxedBadge = (badge: string) => capital(plainBadge(badge));
 
 export const qualityUnits = {
   stars_1_to_5: "of 5 stars",
   percent: "%",
   rate_per_1000: "per 1,000",
   linear_mean_0_100: "of 100",
-  ratio: "(ratio)",
+  ratio: "",
 } as const;
 
 export function formatQualityValue(value: string, unit: QualityMeasure["score_unit"]) {
-  return value + (unit === "percent" ? "" : " ") + qualityUnits[unit];
+  return value + (unit === "percent" || unit === "ratio" ? "" : " ") + qualityUnits[unit];
 }
 
 export function formatQualityScore(q: QualityMeasure | null): string {
@@ -155,27 +170,51 @@ export function formatQualityScore(q: QualityMeasure | null): string {
   return formatQualityValue(value, q.score_unit);
 }
 
+/** A measure of one kind of care is offered for every procedure, so it never claims to match. */
 export function qualityContext(q: QualityMeasure) {
-  return `CMS · ${q.measure_label} · ${q.scope === "hospital_wide" ? "Hospital-wide" : "Procedure-specific"} · ${formatReportingPeriod(q.reporting_period)}`;
+  const scope =
+    q.scope === "hospital_wide"
+      ? "whole hospital"
+      : "one kind of care, which may not be the procedure you chose";
+  return `${q.measure_label}, from CMS, ${scope}, ${formatReportingPeriod(q.reporting_period)}`;
 }
+
+/** Price files can match while none belongs to a hospital, which leaves nothing to show. */
+export const hasHospitals = (c: ComparisonResult) =>
+  c.hospitals.length + c.unrated_hospitals.length > 0;
 
 export function unrankedPrices(c: ComparisonResult) {
   return c.price_cohort_n > 0 && c.cohort_p50 === null;
 }
 
-export function publishedAmount(h: HospitalResult, unranked: boolean) {
-  if (!unranked) return `Median published rate: ${formatUsd(h.mrf_median_usd)}`;
+/** Why the server left prices unranked, as the brief's caveat says it. */
+export const UNRANKED_REASON = "Drugs, drug quantities or unit types differ or are missing.";
+
+/** A hospital's median, exact enough to tell it from the others in the comparison. */
+export const medianUsd = (h: HospitalResult, c: ComparisonResult) =>
+  formatMedianUsd(h.mrf_median_usd, [...c.hospitals, ...c.unrated_hospitals]);
+
+export function publishedAmount(h: HospitalResult, c: ComparisonResult) {
+  if (!unrankedPrices(c)) {
+    const label = h.eligible_row_count === 1 ? "Only published rate" : "Median published rate";
+    return `${label}: ${medianUsd(h, c)}`;
+  }
   const range =
     h.mrf_min_usd === h.mrf_max_usd
       ? formatUsd(h.mrf_min_usd)
       : `${formatUsd(h.mrf_min_usd)}–${formatUsd(h.mrf_max_usd)}`;
-  return `Published amounts: ${range}. Drug units differ or are missing. No unit conversion.`;
+  return `Published amounts: ${range}. ${UNRANKED_REASON} No unit conversion was made.`;
 }
 
 export const formatDirection = (q: Pick<QualityMeasure, "direction">) =>
   q.direction === "lower_is_better" ? "lower is better" : "higher is better";
 
-export const formatReportingPeriod = (p: string) => p.replace(/\.\.|\//, " to ");
+export {
+  formatDay,
+  formatReportingPeriod,
+  priceRankText,
+  rankTied,
+} from "../shared/brief-claims.js";
 
 export function formatDrugBilling(
   { drug_unit: unit, drug_type: type }: DrugBillingPair,
@@ -194,27 +233,49 @@ export function formatDrugBilling(
   return `${unit} ${type}`;
 }
 
-export function compareContextLabel(p: CompareParams, includeCoverage = true): string {
-  return [
-    `${p.code_type} ${p.billing_code}`,
-    ...(includeCoverage
-      ? [formatPayer(p.payer_canonical, p.line_of_business), formatAmountBasis(p.amount_basis)]
-      : []),
-    formatSetting(p.setting),
-    p.relaxed_dimensions.includes("billing_class")
-      ? "Billing classes may vary"
-      : formatBillingClass(p.billing_class),
-    ...(p.modifiers !== null && !p.relaxed_dimensions.includes("modifiers")
-      ? [`Billing modifiers: ${p.modifiers}`]
-      : []),
-    ...(p.code_type === "NDC" ||
+/** A choice as it was asked for, or that it may vary once the match no longer holds it fixed. */
+export function relaxableChoice(
+  p: Pick<CompareParams, "setting" | "billing_class" | "methodology" | "relaxed_dimensions">,
+  field: "setting" | "billing_class" | "methodology",
+): string {
+  const asked = {
+    setting: formatSetting(p.setting),
+    billing_class: formatBillingClass(p.billing_class),
+    methodology: formatMethodology(p.methodology),
+  }[field];
+  if (!p.relaxed_dimensions.includes(field)) return asked;
+  return p[field] === null ? "May vary" : `May vary (you asked for ${asked})`;
+}
+
+/** The choices behind a comparison, each with its name. */
+export function contextFacts(p: CompareParams): [label: string, value: string][] {
+  const drug =
+    p.code_type === "NDC" ||
     p.drug_unit !== null ||
     p.drug_type !== null ||
-    p.relaxed_dimensions.some((d) => d === "drug_unit" || d === "drug_type")
-      ? [formatDrugBilling(p, p.relaxed_dimensions)]
+    p.relaxed_dimensions.some((d) => d === "drug_unit" || d === "drug_type");
+  return [
+    ["Code", `${p.code_type} ${p.billing_code}`],
+    ["Insurance", formatPayer(p.payer_canonical, p.line_of_business)],
+    ["Price type", formatAmountBasis(p.amount_basis)],
+    ["Setting", relaxableChoice(p, "setting")],
+    ["Fee", relaxableChoice(p, "billing_class")],
+    ...(p.relaxed_dimensions.includes("methodology")
+      ? [["How the rate was set", relaxableChoice(p, "methodology")] as [string, string]]
       : []),
-  ].join(" · ");
+    ...(p.modifiers !== null && !p.relaxed_dimensions.includes("modifiers")
+      ? [["Billing modifiers", p.modifiers] as [string, string]]
+      : []),
+    ...(drug
+      ? [["Drug billing", formatDrugBilling(p, p.relaxed_dimensions)] as [string, string]]
+      : []),
+  ];
 }
+
+export const compareContextLabel = (p: CompareParams) =>
+  contextFacts(p)
+    .map(([, value]) => value)
+    .join(", ");
 
 // ---- Deriving and syncing comparison parameters from the catalog ----
 
@@ -293,6 +354,14 @@ export function syncParamsForDrugBilling(params: CompareContext, proc?: Procedur
 export const isReadyToCompare = (params: SearchParams): params is CompareParams =>
   params.drug_unit !== undefined;
 
+/** Whether the data has prices for the chosen quantity and unit. An update can drop it. */
+export function isBillingOffered(params: CompareParams, proc: Procedure | undefined) {
+  const options = drugBillingOptions(proc, params);
+  return options.length > 0
+    ? options.some((pair) => drugBillingKey(pair) === drugBillingKey(params))
+    : params.drug_unit === null && params.drug_type === null;
+}
+
 /** Bases published by the hospital itself (not per payer), with their canonical payer. */
 const HOSPITAL_BASIS_PAYER: Partial<Record<AmountBasis, string>> = {
   discounted_cash: "self_pay",
@@ -301,6 +370,18 @@ const HOSPITAL_BASIS_PAYER: Partial<Record<AmountBasis, string>> = {
   deidentified_max: "hospital_standard",
 };
 const isPayerSpecificBasis = (b: string) => !(b in HOSPITAL_BASIS_PAYER);
+/** Who a price is for: someone paying cash, an insurer's members, or nobody in particular. */
+const payerKind = (b: AmountBasis) => HOSPITAL_BASIS_PAYER[b] ?? "plan";
+type InsuranceChoice = Pick<CompareParams, "payer_canonical" | "line_of_business">;
+const findPayer = (payers: readonly Payer[], chosen: InsuranceChoice | null) =>
+  payers.find(
+    (p) =>
+      p.payer_canonical === chosen?.payer_canonical &&
+      p.line_of_business === chosen.line_of_business,
+  );
+/** Whether the data has prices for the chosen insurance. An update can drop it. */
+export const isPayerOffered = (chosen: InsuranceChoice, payers: readonly Payer[]) =>
+  findPayer(payers, chosen) !== undefined;
 const isPlanPayer = (p: Payer) =>
   p.payer_canonical !== "self_pay" && p.payer_canonical !== "hospital_standard";
 
@@ -360,6 +441,7 @@ function contextForProcedure(
   proc: Procedure,
   catalog: Pick<CatalogResult, "payers" | "measures">,
   prev: SearchParams | null,
+  picked: readonly PagePick[] = [],
 ): CompareContext | null {
   const settings = asEnum(proc.available_settings, SETTINGS);
   const classes = asEnum(proc.available_billing_classes, BILLING_CLASSES);
@@ -367,18 +449,28 @@ function contextForProcedure(
   const hasCommercialPayer = catalog.payers.some(
     (p) => isPlanPayer(p) && p.line_of_business === "commercial",
   );
-  const prevPayer = catalog.payers.find(
-    (p) =>
-      p.payer_canonical === prev?.payer_canonical && p.line_of_business === prev?.line_of_business,
-  );
-  const basis = pick(
-    bases,
-    prev?.amount_basis,
-    hasCommercialPayer ? "negotiated_dollar" : null,
-    "discounted_cash",
-  );
+  const ownPayer = picked.includes("insurance") ? null : prev;
+  const own = picked.includes("price") ? ownPayer : prev;
+  const prevPayer = findPayer(catalog.payers, ownPayer);
+  if (bases.length === 0) return null;
+  // Paying cash or through insurance is the person's choice. When a procedure has no such price,
+  // say so instead of quietly showing someone else's.
+  const kept = own && bases.filter((b) => payerKind(b) === payerKind(own.amount_basis));
+  const basis =
+    own && kept?.length === 0
+      ? own.amount_basis
+      : pick(
+          kept ?? bases,
+          picked.includes("price") ? null : own?.amount_basis,
+          hasCommercialPayer ? "negotiated_dollar" : null,
+          "discounted_cash",
+        );
   if (!basis) return null;
-  const payer = payerForBasis(basis, catalog.payers, prevPayer) ?? catalog.payers[0];
+  // Insurance is the person's choice too: keep one the data no longer has, so the page can ask.
+  const payer =
+    ownPayer && !prevPayer
+      ? ownPayer
+      : (payerForBasis(basis, catalog.payers, prevPayer) ?? own ?? catalog.payers[0]);
   const measure =
     catalog.measures.find(
       (m) => m.measure_id === prev?.measure_id && m.reporting_period === prev?.reporting_period,
@@ -426,13 +518,49 @@ export function syncParamsForProcedure(
   return syncParamsForDrugBilling(context, proc);
 }
 
-export function revalidateSearchParams(
-  prev: SearchParams,
-  explicitBilling: boolean,
+/** Whether the data publishes the choices the page has no question for. */
+export const hasPublishedContext = (
+  params: SearchParams,
+  proc: Procedure,
+  catalog: Pick<CatalogResult, "measures">,
+) =>
+  catalog.measures.some(
+    (m) => m.measure_id === params.measure_id && m.reporting_period === params.reporting_period,
+  ) &&
+  (params.methodology === null || proc.available_methodologies.includes(params.methodology)) &&
+  syncParamsForDrugBilling(params, proc).modifiers === params.modifiers;
+
+/**
+ * The one rule for choices that come back: after new data, a reload, Back, or from a link.
+ * In the data they were made in, they stay as they are. In other data, the person's own choices
+ * stay even when it no longer has them, so the page can ask. What the page picked is picked again,
+ * as on a first visit.
+ */
+export function settleChoices(
+  before: Choices,
   proc: Procedure,
   catalog: CatalogResult,
-): { params: SearchParams; explicitBilling: boolean } | null {
-  const context = contextForProcedure(proc, catalog, prev);
+): Choices | null {
+  const { params: prev, picked = [] } = before;
+  const snapshot_id = catalog.snapshot_id;
+  const settled = (params: SearchParams, ownBilling: boolean): Choices => ({
+    snapshot_id,
+    params,
+    picked: PAGE_PICKS.filter((name) => (name === "billing" ? !ownBilling : picked.includes(name))),
+  });
+  // Older links don't say who chose. Without any options, nobody can have.
+  const ownBilling =
+    !picked.includes("billing") &&
+    isReadyToCompare(prev) &&
+    (drugBillingOptions(proc, prev).length > 0 || !isBillingOffered(prev, proc));
+  if (
+    before.snapshot_id === snapshot_id &&
+    hasSupportedBasis(proc) &&
+    hasPublishedContext(prev, proc, catalog)
+  )
+    return settled(prev, ownBilling);
+
+  const context = contextForProcedure(proc, catalog, prev, picked);
   if (!context) return null;
   const publishedMethods = drugBillingContexts(proc, context, false).map((r) => r.methodology);
   const methodology = pickMethodology(
@@ -443,8 +571,11 @@ export function revalidateSearchParams(
     context.amount_basis === prev.amount_basis ? prev.methodology : context.methodology,
   );
   const next = syncParamsForDrugBilling({ ...context, methodology }, proc);
-  // A sole option may have been selected explicitly on an earlier snapshot.
-  // Carry that intent only within the same billing context.
+  if (!ownBilling) return settled(next, false);
+  const { drug_unit, drug_type } = prev;
+  const kept = { ...next, drug_unit, drug_type };
+  // A quantity was chosen among the prices of one procedure, payer, method and so on. When the
+  // page had to change one of those, it asks again rather than carry the quantity over.
   const sameContext =
     prev.code_type === next.code_type &&
     prev.billing_code === next.billing_code &&
@@ -455,13 +586,29 @@ export function revalidateSearchParams(
     prev.billing_class === next.billing_class &&
     prev.methodology === next.methodology &&
     prev.modifiers === next.modifiers;
-  const selected =
-    explicitBilling && sameContext && isReadyToCompare(prev)
-      ? drugBillingOptions(proc, next).find((pair) => drugBillingKey(pair) === drugBillingKey(prev))
-      : undefined;
-  return selected
-    ? { params: { ...next, ...selected }, explicitBilling: true }
-    : { params: next, explicitBilling: false };
+  return isReadyToCompare(next) || sameContext || !isBillingOffered(kept, proc)
+    ? settled(kept, true)
+    : settled(next, false);
+}
+
+/** What the page has picked after the person changed one thing, by what came of it. */
+export function picksAfter(
+  picked: readonly PagePick[],
+  field: PagePick | "measure" | undefined,
+  before: InsuranceChoice,
+  { payer_canonical, line_of_business, amount_basis }: SearchParams,
+): PagePick[] {
+  const samePayer =
+    before.payer_canonical === payer_canonical && before.line_of_business === line_of_business;
+  return PAGE_PICKS.filter((name) => {
+    if (name === field) return false;
+    // The quantity is worked out again for everything but the quality measure.
+    if (name === "billing") return field !== "measure" || picked.includes(name);
+    // A price type can say who pays, such as cash. Otherwise the page finds the insurance for it.
+    if (name === "insurance" && field === "price")
+      return isPayerSpecificBasis(amount_basis) && (!samePayer || picked.includes(name));
+    return picked.includes(name);
+  });
 }
 
 /** Switch payer; Self-Pay forces discounted cash (methodology null), plans force a plan basis. */
@@ -507,11 +654,10 @@ export function syncParamsForAmountBasis(
   proc: Procedure | undefined,
   payers: readonly Payer[],
 ): SearchParams {
-  const prevPayer = payers.find(
-    (p) =>
-      p.payer_canonical === prev.payer_canonical && p.line_of_business === prev.line_of_business,
-  );
-  const payer = payerForBasis(basis, payers, prevPayer);
+  const prevPayer = findPayer(payers, prev);
+  // Only the person can replace an insurance the data no longer has.
+  const payer =
+    prevPayer || !isPayerSpecificBasis(basis) ? payerForBasis(basis, payers, prevPayer) : prev;
   return syncParamsForDrugBilling(
     {
       ...prev,

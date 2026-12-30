@@ -30,14 +30,21 @@ import {
   formatReportingPeriod,
   formatSetting,
   hasSupportedBasis,
+  isBillingOffered,
+  isPayerOffered,
   isReadyToCompare,
+  type PagePick,
   type Procedure,
+  relaxableChoice,
   type SearchParams,
   syncParamsForAmountBasis,
   syncParamsForDrugBilling,
   syncParamsForPayer,
   syncParamsForProcedure,
 } from "../format.js";
+
+const goneFromData = (choice: string) =>
+  `The updated data has no prices for ${choice}. Choose another option to see prices.`;
 
 const procKey = (p: Pick<Procedure, "code_type" | "billing_code">) =>
   `${p.code_type}|${p.billing_code}`;
@@ -48,7 +55,7 @@ function Field(props: { label: string; children: (id: string) => ReactNode }) {
   const id = useId();
   return (
     <div className="flex min-w-0 flex-col gap-1">
-      <label htmlFor={id} className="text-sm font-medium text-slate-700 dark:text-slate-200">
+      <label htmlFor={id} className="text-sm font-semibold text-slate-900 dark:text-slate-100">
         {props.label}
       </label>
       {props.children(id)}
@@ -59,7 +66,7 @@ function Field(props: { label: string; children: (id: string) => ReactNode }) {
 /** Keep native selection and type-ahead while allowing the selected label to wrap. */
 function WrappingSelect({ label, ...props }: ComponentProps<"select"> & { label: string }) {
   return (
-    <div className="input relative flex items-center gap-2 has-disabled:opacity-60 focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-teal-600">
+    <div className="input relative flex items-center gap-2 has-disabled:opacity-60 focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-teal-700 dark:focus-within:outline-teal-300">
       <span aria-hidden="true" className="min-w-0 flex-1">
         {label}
       </span>
@@ -77,7 +84,15 @@ function WrappingSelect({ label, ...props }: ComponentProps<"select"> & { label:
   );
 }
 
-type ApplyInterpreted = (proc: Procedure | undefined, params: SearchParams) => void;
+/** The most procedures one catalog answer holds, so there may be more. */
+const CATALOG_LIMIT = 25;
+
+type ApplyInterpreted = (
+  proc: Procedure | undefined,
+  params: SearchParams,
+  /** What the person's own words chose. */
+  field?: PagePick,
+) => void;
 
 const MODE_NOTE: Record<QueryInterpretResponse["mode"], string> = {
   ai: "Suggested by the AI helper from your words. Hospitals publish prices. CMS supplies quality ratings.",
@@ -120,12 +135,12 @@ export function InterpretConfirmationPanel(props: {
       className="space-y-3 rounded-lg border border-teal-300 bg-teal-50 p-3 text-sm dark:border-teal-700 dark:bg-teal-950"
     >
       <h3 className="font-semibold">Check these suggested filters</h3>
-      <p className="text-xs text-slate-700 dark:text-slate-200">
+      <p className="text-xs text-slate-900 dark:text-slate-100">
         {r.mode === "fallback_local" ? r.fallback_reason : MODE_NOTE[r.mode]}{" "}
         {r.mode === "ai" && r.disclosure}
       </p>
       <dl className="grid grid-cols-[max-content_1fr] gap-x-3 gap-y-1">
-        <dt className="font-medium">Procedure</dt>
+        <dt className="font-semibold">Procedure</dt>
         <dd className="min-w-0">
           {procedures.length === 0 &&
             "No matching procedure found. Try other words or search by name or code."}
@@ -151,11 +166,11 @@ export function InterpretConfirmationPanel(props: {
         </dd>
         {next && (
           <>
-            <dt className="font-medium">Insurance</dt>
+            <dt className="font-semibold">Insurance</dt>
             <dd>{formatPayer(next.payer_canonical, next.line_of_business)}</dd>
-            <dt className="font-medium">Price type</dt>
+            <dt className="font-semibold">Price type</dt>
             <dd>{formatAmountBasis(next.amount_basis)}</dd>
-            <dt className="font-medium">Care setting</dt>
+            <dt className="font-semibold">Care setting</dt>
             <dd aria-live="polite">
               {formatSetting(next.setting)}
               {setting &&
@@ -176,7 +191,13 @@ export function InterpretConfirmationPanel(props: {
           <button
             type="button"
             className="btn-primary"
-            onClick={() => props.onApply(candidate, next)}
+            onClick={() =>
+              props.onApply(
+                candidate,
+                next,
+                payer ? "insurance" : amount_basis ? "price" : undefined,
+              )
+            }
           >
             Apply these filters
           </button>
@@ -190,13 +211,13 @@ export function InterpretConfirmationPanel(props: {
 }
 
 const procLabel = (x: Procedure) =>
-  `${x.consumer_label ?? x.description ?? x.billing_code} · ${x.code_type} ${x.billing_code}`;
+  `${x.consumer_label ?? x.description ?? x.billing_code}, ${x.code_type} ${x.billing_code}`;
 
 const procedureOption = (x: Procedure) =>
-  `${procLabel(x)} · ${x.available_mrf_count} price file${x.available_mrf_count === 1 ? "" : "s"}`;
+  `${procLabel(x)}, ${x.available_mrf_count} price file${x.available_mrf_count === 1 ? "" : "s"}`;
 
 const measureOption = (m: CatalogResult["measures"][number]) =>
-  `${m.measure_label} · ${formatDirection(m)} (${formatReportingPeriod(m.reporting_period)}) · ${m.rated_ccn_count} rated`;
+  `${m.measure_label}, ${formatDirection(m)} (${formatReportingPeriod(m.reporting_period)}), ${m.rated_ccn_count} rated`;
 
 function PlainLanguageHelper(props: {
   ai: AiStatus | null | undefined;
@@ -210,11 +231,13 @@ function PlainLanguageHelper(props: {
 }) {
   const suggestRef = useRef<HTMLButtonElement>(null);
   const [text, setText] = useState("");
+  const [empty, setEmpty] = useState(false);
   const interpret = useMutation({
     mutationFn: (query: string) => interpretQueryApi({ query, snapshot_id: props.snapshotId }),
   });
   const submit = (e: FormEvent) => {
     e.preventDefault();
+    setEmpty(!text.trim());
     if (props.ai && !interpret.isPending && text.trim()) interpret.mutate(text.trim());
   };
   const errorMessage = interpret.isError ? friendlyError(interpret.error) : null;
@@ -222,7 +245,7 @@ function PlainLanguageHelper(props: {
   return (
     <div className="space-y-2">
       <form onSubmit={submit} className="grid gap-2 md:grid-cols-[1fr_auto]">
-        <Field label="Plain-language search helper (optional)">
+        <Field label="In your own words">
           {(id) => (
             <input
               id={id}
@@ -232,6 +255,7 @@ function PlainLanguageHelper(props: {
               placeholder="e.g. knee MRI, paying cash"
               onChange={(e) => {
                 interpret.reset();
+                setEmpty(false);
                 setText(e.target.value);
               }}
               className="input"
@@ -242,11 +266,16 @@ function PlainLanguageHelper(props: {
           type="submit"
           ref={suggestRef}
           className="btn-secondary self-end py-2"
-          disabled={!props.ai || interpret.isPending || !text.trim()}
+          disabled={!props.ai || interpret.isPending}
         >
           Suggest filters
         </button>
       </form>
+      {empty && (
+        <p role="alert" className="text-sm">
+          Type what you need first, such as knee MRI, paying cash.
+        </p>
+      )}
       {props.retryHealth ? (
         <p role="alert" className="text-sm">
           Search helper unavailable.{" "}
@@ -290,8 +319,8 @@ function PlainLanguageHelper(props: {
           catalog={props.catalog}
           params={props.params}
           selectedProc={props.selectedProc}
-          onApply={(proc, next) => {
-            props.onApply(proc, next);
+          onApply={(...applied) => {
+            props.onApply(...applied);
             suggestRef.current?.focus();
             interpret.reset();
           }}
@@ -319,7 +348,8 @@ export function SearchControls(props: {
   selectedProc: Procedure | undefined;
   onSelectProc: (p: Procedure) => void;
   params: SearchParams;
-  onChange: (p: SearchParams, field?: "billing" | "measure") => void;
+  /** With the one choice the person made, if the page also makes that one itself. */
+  onChange: (p: SearchParams, field?: PagePick | "measure") => void;
   /** Enables the plain-language helper; called only after the patient clicks Apply. */
   onApplyInterpreted?: ApplyInterpreted;
   ai?: AiStatus | null;
@@ -369,16 +399,21 @@ export function SearchControls(props: {
       return "Search paused. Your search will resume when you’re back online.";
     if (props.searching) return "Searching procedures…";
     if (props.procedures.length === 0) {
-      return "No procedures match your search. Your selection hasn’t changed.";
+      const query = props.search.trim();
+      return `No match${query ? ` for '${query}'` : ""}. Your procedure hasn't changed.`;
     }
-    const message = selectedMatch
-      ? `Selected procedure: ${procLabel(selectedMatch)}.`
-      : "Choose a match to update prices.";
-    return props.procedures.length > 3 ? `${message} See more in the Procedure menu.` : message;
+    const n = props.procedures.length;
+    const found =
+      n >= CATALOG_LIMIT ? `${n} or more matches.` : `${n} match${n === 1 ? "" : "es"}.`;
+    return n > 3 ? `${found} See more in the Procedure menu.` : found;
   }
 
+  const [searchOpen, setSearchOpen] = useState(false);
   const localSearchRef = useRef<HTMLInputElement>(null);
   const searchRef = props.searchInputRef ?? localSearchRef;
+  const validPayer = isPayerOffered(p, catalog.payers);
+  // Without its insurance, nothing can be said about a quantity.
+  const validBilling = !validPayer || !isReadyToCompare(p) || isBillingOffered(p, proc);
   const validBasis = AMOUNT_BASES.includes(p.amount_basis);
   const bases = withCurrent(proc?.available_amount_bases ?? [], p.amount_basis).filter(
     (basis): basis is AmountBasis => AMOUNT_BASES.some((value) => value === basis),
@@ -391,7 +426,7 @@ export function SearchControls(props: {
 
   return (
     <section aria-labelledby="search-heading" className="card p-0 print:hidden">
-      <div className="grid gap-5 p-4 md:grid-cols-2 md:gap-8 md:p-5">
+      <div className="grid gap-5 p-4 md:grid-cols-2 md:gap-8">
         <div className="min-w-0 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 id="search-heading" tabIndex={-1} className="section-heading">
@@ -400,64 +435,94 @@ export function SearchControls(props: {
             {props.onViewResults && (
               <button
                 type="button"
-                className="link min-h-9 text-sm md:hidden"
+                className="link tap text-sm md:hidden"
                 onClick={props.onViewResults}
               >
-                View results <span aria-hidden="true">↓</span>
+                View results
               </button>
             )}
           </div>
-          <Field label="Search procedures (name or code)">
-            {(id) => (
-              <div className="relative">
-                <svg
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="2"
-                  aria-hidden="true"
-                  className="pointer-events-none absolute top-1/2 left-3 size-5 -translate-y-1/2 text-teal-700 dark:text-teal-300"
-                >
-                  <circle cx="10.5" cy="10.5" r="7" />
-                  <path d="m16 16 5 5" strokeLinecap="round" />
-                </svg>
-                <input
-                  id={id}
-                  ref={searchRef}
-                  type="search"
-                  value={props.search}
-                  placeholder="e.g. colonoscopy, MRI, 45378"
-                  onChange={(e) => props.onSearch(e.target.value)}
-                  className="input pl-10"
-                />
-              </div>
-            )}
-          </Field>
-          {filtered && !props.searchFailed && (
-            <div className="space-y-1 text-sm">
-              <p role="status" className="text-slate-600 dark:text-slate-300">
-                {searchMessage()}
-              </p>
-              {!props.searching &&
-                props.procedures.slice(0, 3).map((match) => (
-                  <button
-                    key={procKey(match)}
-                    type="button"
-                    disabled={!hasSupportedBasis(match)}
-                    aria-pressed={match === selectedMatch}
-                    className="block w-full rounded-md border border-transparent bg-teal-50 px-3 py-2 text-left font-medium text-teal-900 hover:underline aria-pressed:border-current dark:bg-teal-950 dark:text-teal-100"
-                    onClick={() => {
-                      if (match !== selectedMatch) props.onSelectProc(match);
-                      procedureRef.current?.focus();
-                    }}
+          {/* Matches float over the page, so nothing below them moves. */}
+          {/* biome-ignore lint/a11y/noStaticElementInteractions: closes the list when focus leaves. */}
+          <div
+            className="relative"
+            onFocus={() => setSearchOpen(true)}
+            onBlur={(e) => {
+              if (!e.currentTarget.contains(e.relatedTarget)) setSearchOpen(false);
+            }}
+            onKeyDown={(e) => {
+              if (e.key !== "Escape") return;
+              // Focus first: it opens the list, and the focused match is about to go.
+              searchRef.current?.focus();
+              setSearchOpen(false);
+            }}
+          >
+            <Field label="Search procedures (name or code)">
+              {(id) => (
+                <div className="relative">
+                  <svg
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    aria-hidden="true"
+                    className="pointer-events-none absolute top-1/2 left-3 size-5 -translate-y-1/2 text-teal-700 dark:text-teal-300"
                   >
-                    {match === selectedMatch && <span aria-hidden="true">✓ </span>}
-                    {procLabel(match)}
-                    {!hasSupportedBasis(match) && " · Price unavailable"}
-                  </button>
-                ))}
-            </div>
-          )}
+                    <circle cx="10.5" cy="10.5" r="7" />
+                    <path d="m16 16 5 5" strokeLinecap="round" />
+                  </svg>
+                  <input
+                    id={id}
+                    ref={searchRef}
+                    type="search"
+                    value={props.search}
+                    placeholder="e.g. colonoscopy, MRI, 45378"
+                    onChange={(e) => {
+                      setSearchOpen(true);
+                      props.onSearch(e.target.value);
+                    }}
+                    className="input pl-10"
+                  />
+                </div>
+              )}
+            </Field>
+            {filtered &&
+              !props.searchFailed &&
+              (searchOpen || !props.search.trim() || props.searching) && (
+                // biome-ignore lint/a11y/noStaticElementInteractions: keeps focus in the search box while clicking a match.
+                <div
+                  onMouseDown={(e) => e.preventDefault()}
+                  className={
+                    props.search.trim()
+                      ? "absolute top-full right-0 left-0 z-20 mt-1 space-y-1 rounded-lg border border-slate-300 bg-white p-2 text-sm shadow-lg empty:hidden dark:border-slate-600 dark:bg-slate-900"
+                      : "space-y-1 pt-1 text-sm"
+                  }
+                >
+                  <p role="status" className="text-slate-600 dark:text-slate-300">
+                    {searchMessage()}
+                  </p>
+                  {!!props.search.trim() &&
+                    !props.searching &&
+                    props.procedures.slice(0, 3).map((match) => (
+                      <button
+                        key={procKey(match)}
+                        type="button"
+                        disabled={!hasSupportedBasis(match)}
+                        aria-pressed={match === selectedMatch}
+                        className="block w-full rounded-md border border-transparent bg-teal-50 px-3 py-2 text-left font-semibold text-slate-900 hover:underline aria-pressed:border-current dark:bg-teal-950 dark:text-teal-300"
+                        onClick={() => {
+                          if (match !== selectedMatch) props.onSelectProc(match);
+                          procedureRef.current?.focus();
+                        }}
+                      >
+                        {match === selectedMatch && <span aria-hidden="true">✓ </span>}
+                        {procLabel(match)}
+                        {!hasSupportedBasis(match) && ", price unavailable"}
+                      </button>
+                    ))}
+                </div>
+              )}
+          </div>
           <Field label="Procedure">
             {(id) => (
               <WrappingSelect
@@ -475,7 +540,7 @@ export function SearchControls(props: {
                 {procs.map((x) => (
                   <option key={procKey(x)} value={procKey(x)} disabled={!hasSupportedBasis(x)}>
                     {procedureOption(x)}
-                    {!hasSupportedBasis(x) && " · Price unavailable"}
+                    {!hasSupportedBasis(x) && ", price unavailable"}
                   </option>
                 ))}
               </WrappingSelect>
@@ -488,21 +553,20 @@ export function SearchControls(props: {
                 checked={props.cms70Only}
                 onChange={(e) => props.onCms70Only(e.target.checked)}
               />
-              CMS shoppable services only
+              Only common services that hospitals must price in advance
             </label>
-            {filtered && (
-              <button
-                type="button"
-                className="link min-h-9 text-sm"
-                onClick={() => {
-                  props.onSearch("");
-                  props.onCms70Only(false);
-                  searchRef.current?.focus();
-                }}
-              >
-                Clear search
-              </button>
-            )}
+            {/* Holds its place while hidden, so typing doesn't move the page. */}
+            <button
+              type="button"
+              className={`link tap text-sm ${filtered ? "" : "invisible"}`}
+              onClick={() => {
+                props.onSearch("");
+                props.onCms70Only(false);
+                searchRef.current?.focus();
+              }}
+            >
+              Clear search
+            </button>
           </div>
           {props.ai?.enabled && (
             <p role="note" className="text-sm text-slate-600 dark:text-slate-300">
@@ -511,7 +575,7 @@ export function SearchControls(props: {
           )}
           {props.onApplyInterpreted && (
             <details>
-              <summary className="filter-toggle">Plain-language search helper</summary>
+              <summary className="filter-toggle">Describe what you need</summary>
               <div className="pt-2">
                 <PlainLanguageHelper
                   key={props.helperVersion}
@@ -532,26 +596,40 @@ export function SearchControls(props: {
           <h2 className="section-heading">Coverage and price</h2>
           <Field label="Insurance">
             {(id) => (
-              <select
-                id={id}
-                className="input"
-                value={`${p.payer_canonical}|${p.line_of_business}`}
-                onChange={(e) => {
-                  const payer = catalog.payers.find(
-                    (x) => `${x.payer_canonical}|${x.line_of_business}` === e.target.value,
-                  );
-                  if (payer) onChange(syncParamsForPayer(p, payer, proc));
-                }}
-              >
-                {catalog.payers.map((x) => (
-                  <option
-                    key={`${x.payer_canonical}|${x.line_of_business}`}
-                    value={`${x.payer_canonical}|${x.line_of_business}`}
-                  >
-                    {formatPayer(x.payer_canonical, x.line_of_business)}
-                  </option>
-                ))}
-              </select>
+              <>
+                <select
+                  id={id}
+                  className="input"
+                  aria-invalid={!validPayer || undefined}
+                  aria-describedby={!validPayer ? `${id}-help` : undefined}
+                  value={validPayer ? `${p.payer_canonical}|${p.line_of_business}` : ""}
+                  onChange={(e) => {
+                    const payer = catalog.payers.find(
+                      (x) => `${x.payer_canonical}|${x.line_of_business}` === e.target.value,
+                    );
+                    if (payer) onChange(syncParamsForPayer(p, payer, proc), "insurance");
+                  }}
+                >
+                  {!validPayer && (
+                    <option value="" disabled>
+                      Choose your insurance
+                    </option>
+                  )}
+                  {catalog.payers.map((x) => (
+                    <option
+                      key={`${x.payer_canonical}|${x.line_of_business}`}
+                      value={`${x.payer_canonical}|${x.line_of_business}`}
+                    >
+                      {formatPayer(x.payer_canonical, x.line_of_business)}
+                    </option>
+                  ))}
+                </select>
+                {!validPayer && (
+                  <p id={`${id}-help`} role="alert" className="text-sm">
+                    {goneFromData(formatPayer(p.payer_canonical, p.line_of_business))}
+                  </p>
+                )}
+              </>
             )}
           </Field>
           <div className="grid gap-3 sm:grid-cols-2">
@@ -566,7 +644,8 @@ export function SearchControls(props: {
                     value={validBasis ? p.amount_basis : ""}
                     onChange={(e) => {
                       const basis = bases.find((value) => value === e.target.value);
-                      if (basis) onChange(syncParamsForAmountBasis(p, basis, proc, catalog.payers));
+                      if (basis)
+                        onChange(syncParamsForAmountBasis(p, basis, proc, catalog.payers), "price");
                     }}
                   >
                     {!validBasis && (
@@ -644,9 +723,14 @@ export function SearchControls(props: {
                   <select
                     id={id}
                     className="input"
-                    value={isReadyToCompare(p) && drugOptions.length > 0 ? drugBillingKey(p) : ""}
+                    value={
+                      isReadyToCompare(p) && validBilling && drugOptions.length > 0
+                        ? drugBillingKey(p)
+                        : ""
+                    }
                     disabled={drugOptions.length === 0}
-                    aria-describedby={drugChoiceNeeded ? `${id}-help` : undefined}
+                    aria-invalid={!validBilling || undefined}
+                    aria-describedby={drugChoiceNeeded || !validBilling ? `${id}-help` : undefined}
                     onChange={(e) => {
                       const option = drugOptions.find(
                         (pair) => drugBillingKey(pair) === e.target.value,
@@ -659,7 +743,7 @@ export function SearchControls(props: {
                     {drugOptions.length === 0 && (
                       <option value="">No options for these filters</option>
                     )}
-                    {drugOptions.length > 1 && (
+                    {(drugOptions.length > 1 || (drugOptions.length > 0 && !validBilling)) && (
                       <option value="" disabled>
                         Choose a {drugChoice}
                       </option>
@@ -679,24 +763,30 @@ export function SearchControls(props: {
                       Choose the {drugChoice} to compare prices.
                     </p>
                   )}
+                  {!validBilling && isReadyToCompare(p) && (
+                    <p id={`${id}-help`} role="alert" className="text-sm">
+                      {goneFromData(formatDrugBilling(p, p.relaxed_dimensions))}
+                    </p>
+                  )}
                 </>
               )}
             </Field>
           )}
           <fieldset className="space-y-1">
-            <legend className="sr-only">Comparability</legend>
+            <legend className="sr-only">Price matching</legend>
             <label className="flex min-h-9 items-center gap-2 text-sm">
               <input
+                id="inexact-prices"
                 type="checkbox"
                 checked={relaxed}
                 onChange={(e) => setTier(e.target.checked)}
               />
-              {relaxed ? "Relaxed comparability (opted in)" : "Allow relaxed comparability"}
+              Include prices that don't match exactly
             </label>
             {!relaxed && (
               <p className="text-xs text-slate-600 dark:text-slate-300">
-                Strict matching compares like-for-like rates. Relaxing it may mix different rate
-                types.
+                Only like-for-like prices are compared. Including others may mix different kinds of
+                rates.
               </p>
             )}
             {relaxed && (
@@ -705,8 +795,8 @@ export function SearchControls(props: {
                   role="note"
                   className="rounded-md border border-amber-300 bg-amber-50 p-2 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-100"
                 >
-                  Relaxed comparability may mix rate types that are not identical. Each relaxed
-                  match is badged on the hospital it affects.
+                  These prices may not be like-for-like. Each difference is marked on the hospital
+                  it affects.
                 </p>
                 <div className="flex flex-wrap gap-x-4 gap-y-1">
                   {COMPARABILITY_POLICY_V1.relaxable_fields.map((d) => {
@@ -718,7 +808,7 @@ export function SearchControls(props: {
                           type="checkbox"
                           checked={on}
                           disabled={last}
-                          title={last ? "Keep at least one, or switch back to Strict" : undefined}
+                          title={last ? "Keep at least one, or untick the box above" : undefined}
                           onChange={(e) => toggleDim(d, e.target.checked)}
                         />
                         {formatRelaxableField(d)}
@@ -731,21 +821,21 @@ export function SearchControls(props: {
           </fieldset>
         </div>
       </div>
-      <details className="border-t border-slate-200 px-4 py-2 md:px-5 dark:border-slate-700">
+      <details className="border-t border-slate-200 px-4 py-2 dark:border-slate-700">
         <summary className="filter-toggle">
           Billing and quality filters
           <span className="ml-2 font-normal text-slate-600 dark:text-slate-300">
             {[
-              formatBillingClass(p.billing_class),
-              p.methodology && formatMethodology(p.methodology),
+              relaxableChoice(p, "billing_class"),
+              p.methodology && relaxableChoice(p, "methodology"),
               measure && `${measure.measure_label} (${formatDirection(measure)})`,
             ]
               .filter(Boolean)
-              .join(" · ")}
+              .join(", ")}
           </span>
         </summary>
         <div className="grid gap-3 pt-2 pb-3 sm:grid-cols-2 lg:grid-cols-[1fr_1fr_2fr]">
-          <Field label="Billing class">
+          <Field label="Which fees are included">
             {(id) => (
               <select
                 id={id}
@@ -768,7 +858,7 @@ export function SearchControls(props: {
               </select>
             )}
           </Field>
-          <Field label="Rate methodology">
+          <Field label="How the rate was set">
             {(id) => (
               <select
                 id={id}

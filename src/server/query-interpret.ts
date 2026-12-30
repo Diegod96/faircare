@@ -1,6 +1,6 @@
-import type { DuckDBInstance } from "@duckdb/node-api";
 import type { AmountBasis, Setting } from "../shared/ingest-schemas.js";
 import {
+  CatalogQuerySchema,
   type CatalogResult,
   type QueryInterpretResponse,
   type QueryTerms,
@@ -14,8 +14,8 @@ import {
   readAiConfig,
 } from "./ai-config.js";
 import { warnAiFallback } from "./ai-log.js";
-import { runCatalogQuery } from "./catalog.js";
-import type { Snapshot } from "./manifest.js";
+import type { Release } from "./release-reader.js";
+import { renderCatalog } from "./render.js";
 
 type Payer = CatalogResult["payers"][number];
 
@@ -26,19 +26,30 @@ const words = (s: string) =>
     .filter(Boolean);
 const NON_PLAN_PAYERS = new Set(["self_pay", "hospital_standard"]);
 
-/** Plan payer whose canonical name shares the most (3+ letter) words with `hint`; null if none. */
+/**
+ * Plan payer whose canonical name shares the most (3+ letter) words with `hint`. Only a whole name,
+ * its words next to one another, breaks a tie. Null if there is none, or if payers are still equal.
+ */
 export function matchPayer(hint: string, payers: readonly Payer[]): Payer | null {
   const said = new Set(words(hint));
+  const text = ` ${words(hint).join(" ")} `;
   let best: Payer | null = null;
   let bestScore = 0;
+  let bestWhole = 0;
+  let isTied = false;
   for (const p of payers) {
     if (NON_PLAN_PAYERS.has(p.payer_canonical)) continue;
-    const hits = words(p.payer_canonical).filter((w) => w.length >= 3 && said.has(w)).length;
+    const name = words(p.payer_canonical);
+    const hits = name.filter((w) => w.length >= 3 && said.has(w)).length;
     const lobHits = words(p.line_of_business).filter((w) => w.length >= 3 && said.has(w)).length;
-    const score = hits === 0 ? 0 : hits * 2 + lobHits;
-    if (score > bestScore) [best, bestScore] = [p, score];
+    if (hits === 0) continue;
+    const score = hits * 2 + lobHits;
+    const whole = Number(text.includes(` ${name.join(" ")} `));
+    const better = score - bestScore || whole - bestWhole;
+    if (better > 0) [best, bestScore, bestWhole, isTied] = [p, score, whole, false];
+    else if (better === 0 && p.payer_canonical !== best?.payer_canonical) isTied = true;
   }
-  return best;
+  return isTied ? null : best;
 }
 
 function candidatesFor(
@@ -88,23 +99,26 @@ function fallbackReason(err: unknown): string {
 
 /**
  * One structured LLM call (when FAIRCARE_AI_MODEL is set) that only proposes search terms; every
- * candidate shown to the patient comes from DuckDB, and nothing is applied until they confirm.
+ * candidate shown to the patient comes from the release, and nothing is applied until they confirm.
  */
 export async function interpretQuery(opts: {
-  db: DuckDBInstance;
-  snapshot: Snapshot;
+  release: Release;
   query: string;
   cms70?: ShoppableCms70Config;
   env?: NodeJS.ProcessEnv;
   createChatModel?: ChatModelFactory;
   timeoutMs?: number;
 }): Promise<QueryInterpretResponse> {
-  const { db, snapshot, query, cms70 } = opts;
+  const { release, query, cms70 } = opts;
   const env = opts.env ?? process.env;
   const config = readAiConfig(env);
-  const catalogFor = (q: string) => runCatalogQuery(db, snapshot, { q, limit: 10 }, cms70);
+  const catalogFor = async (q: string) =>
+    renderCatalog(
+      release.snapshot,
+      await release.catalog(CatalogQuerySchema.parse({ q, limit: 10 }), cms70),
+    );
   const base = {
-    snapshot_id: snapshot.snapshot_id,
+    snapshot_id: release.snapshot.snapshot_id,
     raw_query: query,
     requires_confirmation: true as const,
     provider: config.provider,

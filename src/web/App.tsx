@@ -5,9 +5,24 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
-import { type ReactNode, useEffect, useId, useRef, useState } from "react";
-import { AMOUNT_BASES } from "../shared/policy.js";
-import type { ComparisonResult, HospitalResult, InsuranceMode } from "../shared/schemas.js";
+import {
+  memo,
+  type ReactNode,
+  useEffect,
+  useEffectEvent,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { AMOUNT_BASES, COMPARABILITY_POLICY_V1 } from "../shared/policy.js";
+import type {
+  ComparisonResult,
+  HospitalResult,
+  InsuranceMode,
+  RelaxableField,
+} from "../shared/schemas.js";
 import {
   ApiError,
   briefQueryKey,
@@ -18,6 +33,7 @@ import {
   fetchComparison,
   fetchHealth,
   friendlyError,
+  loadError,
   SNAPSHOT_UPDATED_MESSAGE,
 } from "./api.js";
 import { BriefAndScripts } from "./components/BriefAndScripts.js";
@@ -30,27 +46,33 @@ import { ProvenancePanel } from "./components/ProvenancePanel.js";
 import { SavedComparisons, useSavedComparisons } from "./components/SavedComparisons.js";
 import { SearchControls } from "./components/SearchControls.js";
 import {
-  compareContextLabel,
+  type Choices,
+  contextFacts,
   deriveInitialParams,
-  drugBillingKey,
-  drugBillingOptions,
   formatAmountBasis,
   formatPayer,
   formatRelaxableField,
   formatUsd,
+  hasHospitals,
   hasSupportedBasis,
   insuranceModeFor,
+  isBillingOffered,
+  isPayerOffered,
   isReadyToCompare,
+  PAGE_PICKS,
+  type PagePick,
   type Procedure,
   pickInitialProcedure,
+  picksAfter,
   qualityContext,
-  revalidateSearchParams,
   type SearchParams,
+  settleChoices,
   syncParamsForDrugBilling,
   syncParamsForProcedure,
+  UNRANKED_REASON,
   unrankedPrices,
 } from "./format.js";
-import { decodeComparison, isOffered } from "./saved.js";
+import { decodeComparison, isOffered, readTab, writeTab } from "./saved.js";
 
 // ---- Theme (System / Light / Dark) ----
 
@@ -82,7 +104,7 @@ function useTheme() {
 
 function ThemeSwitcher({ theme, onChange }: { theme: Theme; onChange: (t: Theme) => void }) {
   return (
-    <fieldset className="ml-auto inline-flex rounded-lg border border-slate-300 p-0.5 text-xs dark:border-slate-700 print:hidden">
+    <fieldset className="segmented ml-auto print:hidden">
       <legend className="sr-only">Color theme</legend>
       {(["system", "light", "dark"] as const).map((t) => (
         <button
@@ -90,11 +112,7 @@ function ThemeSwitcher({ theme, onChange }: { theme: Theme; onChange: (t: Theme)
           type="button"
           aria-pressed={theme === t}
           onClick={() => onChange(t)}
-          className={`min-h-8 rounded-md px-2.5 py-1 capitalize focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 ${
-            theme === t
-              ? "bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900"
-              : "text-slate-600 dark:text-slate-300"
-          }`}
+          className="segment capitalize"
         >
           {t}
         </button>
@@ -117,108 +135,169 @@ export function SyntheticDemoBanner() {
   );
 }
 
-/** State 4: always names the payer of the results still on screen, never the requested one. */
+/** State 4: always names what the results still on screen are, never only what was asked for. */
 export function PayerSwitchBanner(props: {
   displayedQuery: CompareParams;
   requestedQuery: CompareParams;
+  displayedName?: string;
+  requestedName?: string;
   paused?: boolean;
 }) {
-  const shown = formatPayer(
-    props.displayedQuery.payer_canonical,
-    props.displayedQuery.line_of_business,
-  );
-  const next = formatPayer(
-    props.requestedQuery.payer_canonical,
-    props.requestedQuery.line_of_business,
-  );
-  const previous = shown === next ? compareContextLabel(props.displayedQuery) : shown;
-  const label = props.paused
-    ? `Showing previous results for ${previous}. Comparison paused until you’re back online.`
-    : `Showing previous results for ${previous} while loading ${shown === next ? "your updated search" : next}…`;
+  const { displayedQuery: was, requestedQuery: asked } = props;
+  const shown = formatPayer(was.payer_canonical, was.line_of_business);
+  const next = formatPayer(asked.payer_canonical, asked.line_of_business);
+  const procedureChanged = !sameProcedure(was, asked);
+  const previous = procedureChanged
+    ? `Still showing ${props.displayedName ?? `${was.code_type} ${was.billing_code}`}.`
+    : shown === next
+      ? "Still showing your previous results."
+      : `Showing previous results for ${shown}`;
+  const loading = procedureChanged
+    ? (props.requestedName ?? `${asked.code_type} ${asked.billing_code}`)
+    : shown === next
+      ? "your updated search"
+      : next;
+  const label =
+    procedureChanged || shown === next
+      ? `${previous} ${
+          props.paused
+            ? `Loading ${loading} is paused until you’re back online.`
+            : `Loading ${loading}…`
+        }`
+      : props.paused
+        ? `${previous}. Comparison paused until you’re back online.`
+        : `${previous} while loading ${loading}…`;
   return (
     <p
       role="status"
       aria-live="polite"
-      className="sticky top-2 z-10 rounded-lg border border-sky-300 bg-sky-50 p-3 text-sm text-sky-900 shadow-sm dark:border-sky-700 dark:bg-sky-950 dark:text-sky-100"
+      className="sticky top-2 z-10 rounded-lg border border-sky-300 bg-sky-50 p-3 text-sm text-slate-900 shadow-sm dark:border-sky-700 dark:bg-sky-950 dark:text-slate-100"
     >
       {label}
     </p>
   );
 }
 
-export function SummaryChips({
-  comparison: c,
-  query,
-}: {
-  comparison: ComparisonResult;
-  query: CompareParams;
-}) {
+export function SummaryChips({ comparison: c }: { comparison: ComparisonResult }) {
   const sole = c.price_cohort_n === 1 ? (c.hospitals[0] ?? c.unrated_hospitals[0]) : undefined;
+  const hospitals = new Set([...c.hospitals, ...c.unrated_hospitals].map((h) => h.ccn)).size;
   return (
     <ul
-      className="flex flex-wrap items-center gap-x-4 gap-y-2 text-sm text-slate-700 dark:text-slate-200"
+      className="flex flex-wrap items-center gap-x-4 gap-y-2 text-sm text-slate-900 dark:text-slate-100"
       aria-label="Comparison summary"
     >
-      <li className="w-full">
-        {formatPayer(query.payer_canonical, query.line_of_business)} ·{" "}
-        {formatAmountBasis(query.amount_basis)}
-      </li>
-      <li className="font-semibold text-lg tabular-nums text-teal-800 dark:text-teal-200">
-        {sole && !unrankedPrices(c) && (
-          <span className="block">
-            {sole.mrf_min_usd === sole.mrf_max_usd
-              ? formatUsd(sole.mrf_min_usd)
-              : `${formatUsd(sole.mrf_min_usd)}–${formatUsd(sole.mrf_max_usd)}`}{" "}
-            · {sole.hospital_name}
-          </span>
-        )}
-        {unrankedPrices(c) ? (
-          "Prices not ranked"
-        ) : c.price_cohort_n >= 2 && c.cohort_p50 !== null ? (
-          `Median ${formatUsd(c.cohort_p50)}`
-        ) : c.price_cohort_n === 1 ? (
-          <span className="text-sm font-normal">Median N/A (single source)</span>
-        ) : (
-          "Median N/A"
-        )}
+      {(sole || unrankedPrices(c) || c.cohort_p50 !== null) && (
+        <li className="font-semibold text-xl tabular-nums text-teal-700 dark:text-teal-300">
+          {unrankedPrices(c)
+            ? "Prices not ranked"
+            : sole
+              ? `${
+                  sole.mrf_min_usd === sole.mrf_max_usd
+                    ? formatUsd(sole.mrf_min_usd)
+                    : `${formatUsd(sole.mrf_min_usd)} to ${formatUsd(sole.mrf_max_usd)}`
+                } at ${sole.hospital_name}`
+              : `Median ${formatUsd(c.cohort_p50)}`}
+        </li>
+      )}
+      <li>
+        {hospitals} hospital{hospitals === 1 ? "" : "s"}, {c.rated_ccn_count} with a quality rating,
+        from {c.price_cohort_n} price file{c.price_cohort_n === 1 ? "" : "s"}
       </li>
       <li>
-        {c.price_cohort_n} price file{c.price_cohort_n === 1 ? "" : "s"}
-      </li>
-      <li>
-        {c.rated_ccn_count} rated hospital{c.rated_ccn_count === 1 ? "" : "s"}
-      </li>
-      <li className="chip">
-        {c.policy_tier === "relaxed" ? "Relaxed comparability" : "Strict comparability"}
+        {c.policy_tier === "relaxed"
+          ? "Includes prices that don't match exactly"
+          : "Like-for-like prices only"}
       </li>
       {c.relaxed_dimensions.map((d) => (
         <li
           key={d}
           className="chip border-amber-300 bg-amber-50 text-amber-900 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-100"
         >
-          Relaxed: {formatRelaxableField(d)}
+          May differ: {formatRelaxableField(d).toLowerCase()}
         </li>
       ))}
     </ul>
   );
 }
 
-/** States 1–3: zero results, a single price source, or a single rated hospital. */
+/** What a wider match could still let differ, by what left rates out. */
+const wideningFields = (c: ComparisonResult) =>
+  COMPARABILITY_POLICY_V1.relaxable_fields.filter(
+    (field) =>
+      !c.relaxed_dimensions.includes(field) &&
+      c.excluded_counts.some(({ reason, count }) => count > 0 && reason === `${field}_mismatch`),
+  );
+
+/** States 1–3: nothing to show, a single price source, or a single rated hospital. */
 export function CohortStateNotice(props: {
   comparison: ComparisonResult;
+  /** The price type asked for, when no file has one for this procedure under any filter. */
+  missingPriceType?: string | null;
+  /** The same comparison with everything relaxed. Without it, nobody knows if widening helps. */
+  widest?: ComparisonResult;
   onReset?: () => void;
-  onTryRelaxed?: () => void;
+  onTryRelaxed?: (field: RelaxableField) => void;
 }) {
-  const c = props.comparison;
+  const { comparison: c, widest } = props;
+  const canWiden = !!widest && hasHospitals(widest);
+  // A rate counts under the first rule it fails. Only the widest match shows what else it fails.
+  const { excluded_counts } = widest && !canWiden ? widest : c;
+  const excluded = excluded_counts.filter((e) => e.count > 0);
+  const unmatched = c.price_cohort_n;
+  // Package prices are never comparable, so a wider match can't bring them in.
+  const packageOnly =
+    unmatched === 0 && excluded.length > 0 && excluded.every((e) => e.reason === "package_item");
+  const missing = unmatched === 0 && !packageOnly && props.missingPriceType;
+  const widening = missing || !canWiden ? [] : wideningFields(c);
+  // How a rate was set changes the least about what is paid for, so that goes first if it can help.
+  const firstWider = widening.find((field) => field === "methodology") ?? widening[0];
+  const otherInsurance = excluded.filter(
+    ({ reason }) => reason === "payer_canonical_mismatch" || reason === "line_of_business_mismatch",
+  ).length;
+  const otherPriceType = excluded.some(({ reason }) => reason === "amount_basis_mismatch");
+  const insuranceOnly =
+    unmatched === 0 &&
+    otherInsurance > 0 &&
+    otherInsurance + Number(otherPriceType) === excluded.length;
+  const advice = `Try another option${
+    !firstWider
+      ? ""
+      : c.policy_tier === "strict"
+        ? ", or widen the match"
+        : `, or also tick under Price matching: ${widening.map(formatRelaxableField).join(", ")}`
+  }.`;
   const box =
     "rounded-lg border border-slate-300 bg-white p-4 text-sm dark:border-slate-700 dark:bg-slate-900";
-  if (c.price_cohort_n === 0) {
+  if (!hasHospitals(c)) {
     return (
-      <section role="status" data-state="zero-results" className={`${box} space-y-3`}>
-        <h2 className="text-base font-semibold">No comparable prices found</h2>
+      <section
+        role="status"
+        data-state={unmatched ? "no-matched-hospital" : "zero-results"}
+        className={`${box} space-y-3`}
+      >
+        <h2 className="section-heading">
+          {unmatched ? "No hospital to show prices for" : "No comparable prices found"}
+        </h2>
         <p>
-          No hospital price file published a rate for this exact combination of procedure,
-          insurance, price type, setting, and billing class. Try another option, or widen the match.
+          {unmatched
+            ? `${unmatched} hospital price file${unmatched === 1 ? "" : "s"} matched, but ${
+                unmatched === 1 ? "it isn't" : "none is"
+              } linked to a hospital, so no prices can be shown. ${advice}`
+            : packageOnly
+              ? "Hospitals publish this procedure only as part of a package, so it has no price of its own to compare. Try another procedure."
+              : missing
+                ? `No hospital price file has this price type for this procedure: ${missing}. Change the insurance or price type to see the prices there are.`
+                : insuranceOnly
+                  ? `No hospital price file has a price${
+                      otherPriceType ? " of this type" : ""
+                    } for this insurance and this procedure. Try another insurance${
+                      otherPriceType ? " or price type" : ""
+                    }.`
+                  : `${
+                      excluded.length > 0
+                        ? "No published rates met the comparison rules"
+                        : "No hospital price file published a rate"
+                    } for this exact combination of procedure, insurance, price type, setting, and billing class. ${advice}`}
         </p>
         <div className="flex flex-wrap gap-2">
           {props.onReset && (
@@ -226,9 +305,13 @@ export function CohortStateNotice(props: {
               Reset search
             </button>
           )}
-          {c.policy_tier === "strict" && props.onTryRelaxed && (
-            <button type="button" className="btn-secondary" onClick={props.onTryRelaxed}>
-              Explore relaxed comparability
+          {c.policy_tier === "strict" && firstWider && props.onTryRelaxed && (
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => props.onTryRelaxed?.(firstWider)}
+            >
+              Include prices that don't match exactly
             </button>
           )}
         </div>
@@ -247,7 +330,7 @@ export function CohortStateNotice(props: {
       <p role="status" data-state="single-rated-hospital" className={box}>
         Only one hospital has a quality rating for this measure, so the price–quality chart is N/A.
         {!unrankedPrices(c) && (
-          <>Price percentiles still compare all {c.price_cohort_n} price files.</>
+          <> Price positions still compare all {c.price_cohort_n} price files.</>
         )}
       </p>
     );
@@ -265,14 +348,17 @@ export function ComparisonView(props: {
   procedureName?: string | null;
   comparison: ComparisonResult;
   query: CompareParams;
+  missingPriceType?: string | null;
+  widest?: ComparisonResult;
   selectedKey: string | null;
   onSelect: (key: string) => void;
   sourceFor?: HospitalResult | null;
   onViewSource?: (h: HospitalResult) => void;
   onCloseSource?: () => void;
   onReset?: () => void;
-  onTryRelaxed?: () => void;
+  onTryRelaxed?: (field: RelaxableField) => void;
   onRefreshSnapshot?: () => void;
+  aiOn?: boolean;
   insuranceMode?: InsuranceMode;
   onInsuranceModeChange?: (mode: InsuranceMode) => void;
   mapInitialStatus?: MapStatus;
@@ -280,6 +366,8 @@ export function ComparisonView(props: {
 }) {
   const { comparison: c, query, sourceFor, onCloseSource } = props;
   const sourceQuality = sourceFor?.quality;
+  // With any code set accepted, one code can cover different drugs, not only different units.
+  const mixedDrugs = unrankedPrices(c) && c.relaxed_dimensions.includes("code_set_signature");
   const hospitalsHeadingRef = useRef<HTMLHeadingElement>(null);
   const sourceTriggerRef = useRef<HTMLButtonElement>(null);
   const sourceRef = useRef<HTMLElement>(null);
@@ -287,7 +375,7 @@ export function ComparisonView(props: {
   useEffect(() => {
     if (sourceFor) {
       sourceRef.current?.focus({ preventScroll: true });
-      sourceRef.current?.scrollIntoView({ block: "start" });
+      sourceRef.current?.scrollIntoView({ block: "nearest" });
     }
   }, [sourceFor]);
 
@@ -310,33 +398,111 @@ export function ComparisonView(props: {
             >
               {props.procedureName || "Comparison results"}
             </h2>
-            <p className="text-sm text-slate-600 dark:text-slate-300">
-              {compareContextLabel(query, false)}
-            </p>
-            <SummaryChips comparison={c} query={query} />
-          </div>
-          {c.price_cohort_n > 0 && (
-            <button
-              type="button"
-              className="btn-primary justify-center gap-3 max-sm:w-full"
-              onClick={() => jumpTo("hospitals-heading")}
+            <dl
+              aria-label="Comparison choices"
+              className="flex flex-wrap gap-x-4 gap-y-1 text-sm text-slate-600 dark:text-slate-300"
             >
-              View hospitals <span aria-hidden="true">↓</span>
-            </button>
-          )}
+              {contextFacts(query).map(([label, value]) => (
+                <div key={label}>
+                  <dt className="inline font-semibold">{label}: </dt>
+                  <dd className="inline">{value}</dd>
+                </div>
+              ))}
+            </dl>
+            {hasHospitals(c) && <SummaryChips comparison={c} />}
+          </div>
         </div>
         {props.actions}
-        {c.price_cohort_n > 0 &&
-          c.relaxed_dimensions.some((d) => d === "drug_unit" || d === "drug_type") && (
-            <p role="note" className="text-sm text-amber-800 dark:text-amber-200">
-              This comparison can include different drug billing units. Prices are shown as
-              published, without converting them to a common unit.
+        {hasHospitals(c) &&
+          (mixedDrugs ||
+            c.relaxed_dimensions.some((d) => d === "drug_unit" || d === "drug_type")) && (
+            <p role="note" className="text-sm text-amber-900 dark:text-amber-100">
+              {mixedDrugs
+                ? UNRANKED_REASON
+                : "This comparison can include different drug billing units."}{" "}
+              Prices are shown as published, without converting them to a common unit.
             </p>
           )}
       </div>
-      <CohortStateNotice comparison={c} onReset={props.onReset} onTryRelaxed={props.onTryRelaxed} />
-      {c.price_cohort_n > 0 && (
+      <CohortStateNotice
+        comparison={c}
+        missingPriceType={props.missingPriceType}
+        widest={props.widest}
+        onReset={props.onReset}
+        onTryRelaxed={props.onTryRelaxed}
+      />
+      {hasHospitals(c) && (
         <>
+          <section aria-labelledby="hospitals-heading" className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <h2
+                id="hospitals-heading"
+                ref={hospitalsHeadingRef}
+                tabIndex={-1}
+                className="section-heading"
+              >
+                Hospitals
+              </h2>
+              <button
+                type="button"
+                className="link tap text-sm"
+                onClick={() => jumpTo("search-heading")}
+              >
+                Back to filters
+              </button>
+            </div>
+            <HospitalList
+              comparison={c}
+              billingClass={query.billing_class}
+              selectedKey={props.selectedKey}
+              sourceKey={sourceFor ? hospitalKey(sourceFor) : null}
+              sourcePanelId={sourcePanelId}
+              sourceTriggerRef={sourceTriggerRef}
+              onSelect={props.onSelect}
+              onViewSource={props.onViewSource ?? (() => {})}
+              sourcePanel={
+                sourceFor && (
+                  <section
+                    id={sourcePanelId}
+                    ref={sourceRef}
+                    aria-label="Price source"
+                    tabIndex={-1}
+                    data-source-panel
+                    className="card space-y-2 scroll-mt-4 print:hidden"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <h3 className="min-w-0 font-semibold">
+                        Source for {sourceFor.hospital_name}
+                      </h3>
+                      <button
+                        type="button"
+                        className="btn-secondary shrink-0 whitespace-nowrap"
+                        onClick={closeSource}
+                      >
+                        Close
+                      </button>
+                    </div>
+                    <p className="text-sm">
+                      Prices come from the hospital’s published file.{" "}
+                      {sourceQuality
+                        ? `Quality data: ${qualityContext(sourceQuality)}.`
+                        : "No CMS rating is available for this measure and period."}
+                    </p>
+                    <ProvenancePanel
+                      onRefreshSnapshot={props.onRefreshSnapshot}
+                      params={{
+                        snapshot_id: c.snapshot_id,
+                        mrf_id: sourceFor.mrf_id,
+                        ccn: sourceFor.ccn,
+                        code_type: query.code_type,
+                        billing_code: query.billing_code,
+                      }}
+                    />
+                  </section>
+                )
+              }
+            />
+          </section>
           <div
             className={
               c.price_cohort_n === 1 ? "print:hidden" : "grid gap-6 lg:grid-cols-3 print:hidden"
@@ -344,7 +510,7 @@ export function ComparisonView(props: {
           >
             {c.price_cohort_n > 1 && (
               <section aria-labelledby="chart-heading" className="card space-y-3 lg:col-span-2">
-                <h2 id="chart-heading" className="text-lg font-semibold">
+                <h2 id="chart-heading" className="section-heading">
                   Price vs. quality
                 </h2>
                 <ParetoChart
@@ -361,77 +527,13 @@ export function ComparisonView(props: {
               initialStatus={props.mapInitialStatus}
             />
           </div>
-          <section aria-labelledby="hospitals-heading" className="space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <h2
-                id="hospitals-heading"
-                ref={hospitalsHeadingRef}
-                tabIndex={-1}
-                className="section-heading"
-              >
-                Hospitals
-              </h2>
-              <button
-                type="button"
-                className="link min-h-10 text-sm"
-                onClick={() => jumpTo("search-heading")}
-              >
-                Back to filters <span aria-hidden="true">↑</span>
-              </button>
-            </div>
-            <HospitalList
-              comparison={c}
-              billingClass={query.billing_class}
-              selectedKey={props.selectedKey}
-              sourceKey={sourceFor ? hospitalKey(sourceFor) : null}
-              sourcePanelId={sourcePanelId}
-              sourceTriggerRef={sourceTriggerRef}
-              onSelect={props.onSelect}
-              onViewSource={props.onViewSource ?? (() => {})}
-            />
-            {sourceFor && (
-              <section
-                id={sourcePanelId}
-                ref={sourceRef}
-                aria-label="Price source"
-                tabIndex={-1}
-                className="card space-y-2 scroll-mt-4 print:hidden"
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <h3 className="min-w-0 font-semibold">Source for {sourceFor.hospital_name}</h3>
-                  <button
-                    type="button"
-                    className="btn-secondary shrink-0 whitespace-nowrap"
-                    onClick={closeSource}
-                  >
-                    Close
-                  </button>
-                </div>
-                <p className="text-sm">
-                  Prices come from the hospital’s published file.{" "}
-                  {sourceQuality
-                    ? `Quality data: ${qualityContext(sourceQuality)}.`
-                    : "No CMS rating is available for this measure and period."}
-                </p>
-                <ProvenancePanel
-                  onRefreshSnapshot={props.onRefreshSnapshot}
-                  params={{
-                    snapshot_id: c.snapshot_id,
-                    mrf_id: sourceFor.mrf_id,
-                    ccn: sourceFor.ccn,
-                    code_type: query.code_type,
-                    billing_code: query.billing_code,
-                  }}
-                />
-              </section>
-            )}
-          </section>
         </>
       )}
       <BriefAndScripts
         key={JSON.stringify(compareQueryKey(query, c.snapshot_id))}
         comparison={c}
         query={query}
+        aiOn={props.aiOn}
         insuranceMode={props.insuranceMode}
         onInsuranceModeChange={props.onInsuranceModeChange}
         onRefreshSnapshot={props.onRefreshSnapshot}
@@ -460,7 +562,7 @@ function LoadingLayout({ controls = false }: { controls?: boolean }) {
   return (
     <div aria-hidden="true" className="space-y-5 print:hidden">
       {controls ? (
-        <div className="card grid gap-6 md:grid-cols-2">
+        <div className="card grid min-h-[56.375rem] content-start gap-6 md:min-h-[27.0625rem] md:grid-cols-2 lg:min-h-[23.1875rem]">
           {["procedure", "coverage"].map((part) => (
             <div key={part} className="space-y-4">
               <div className="placeholder-block h-6 w-1/2" />
@@ -488,25 +590,27 @@ const isInvalidRequest = (error: unknown) => error instanceof ApiError && error.
 
 const BASE_CATALOG_KEY = ["catalog", "", false] as const;
 
-type SearchSelection = {
-  explicitBilling: boolean;
-  snapshotId: string;
-  params: SearchParams;
-  procedure: Procedure;
-};
-export function restoredSelection(
-  snapshotId: string,
-  procedure: Procedure,
-  params: CompareParams,
-): SearchSelection {
-  return {
-    snapshotId,
-    procedure,
-    params,
-    explicitBilling: drugBillingOptions(procedure, params).some(
-      (pair) => drugBillingKey(pair) === drugBillingKey(params),
-    ),
-  };
+type SearchSelection = Choices & { procedure: Procedure };
+
+/** Typing in the search draws the page again, but not the comparison. */
+const DrawnComparison = memo(ComparisonView);
+
+/** One set of functions for good, which always runs the newest version of each. */
+function useStable<T extends Record<string, (...args: never[]) => unknown>>(handlers: T): T {
+  const newest = useRef(handlers);
+  useLayoutEffect(() => {
+    newest.current = handlers;
+  });
+  const [stable] = useState(
+    () =>
+      Object.fromEntries(
+        Object.keys(handlers).map((name) => [
+          name,
+          (...args: never[]) => newest.current[name]?.(...args),
+        ]),
+      ) as T,
+  );
+  return stable;
 }
 
 type ResultSelection = { key: string | null; hospital: string | null; source: string | null };
@@ -581,9 +685,10 @@ export function App() {
   const [theme, setTheme] = useTheme();
   const [searchVersion, setSearchVersion] = useState(0);
   const searchInputRef = useRef<HTMLInputElement>(null);
-  const [searchInput, setSearchInput] = useState("");
-  const [search, setSearch] = useState("");
-  const [cms70Only, setCms70Only] = useState(false);
+  const [tab] = useState(readTab);
+  const [searchInput, setSearchInput] = useState(tab.search);
+  const [search, setSearch] = useState(tab.search.trim());
+  const [cms70Only, setCms70Only] = useState(tab.cms70Only);
   const [selection, setSelection] = useState<SearchSelection | null>(null);
   const [resultSelection, setResultSelection] = useState<ResultSelection>({
     key: null,
@@ -592,6 +697,8 @@ export function App() {
   });
   // A shared or saved comparison, pinned to its snapshot until the user changes a choice.
   const [link, setLink] = useState(readLink);
+  // The choices from before a reload, Back or Forward. A link wins over them.
+  const [kept, setKept] = useState(() => (readLink() ? null : tab.comparison));
   const saved = useSavedComparisons();
   const focusNext = useRef<"results-heading" | "search-heading" | null>(null);
   const [prevDerivedCoverage, setPrevDerivedCoverage] = useState<InsuranceMode | null>(null);
@@ -606,6 +713,7 @@ export function App() {
     queryKey: ["health"],
     queryFn: ({ signal }) => fetchHealth(signal),
   });
+  const ai = health.isError ? null : health.data?.data.ai;
   const base = useQuery({
     queryKey: BASE_CATALOG_KEY,
     queryFn: ({ signal }) => fetchCatalog({ q: "", cms70_only: false }, signal),
@@ -635,12 +743,13 @@ export function App() {
   const openingLink = linkServed && selection?.params !== linked.params ? linked : null;
   const linkBlocked = !!link && (!linkServed || !!openingLink);
   const previousSelection =
-    catalog && !link && selection?.snapshotId !== snapshotId ? selection : null;
-  const previousProc = openingLink?.params ?? previousSelection?.procedure;
-  const listedProc =
-    previousProc && catalog?.procedures.find((p) => sameProcedure(p, previousProc));
+    catalog && !link && selection?.snapshot_id !== snapshotId ? selection : null;
+  // Choices from elsewhere, to settle in the data on the page before it shows anything.
+  const incoming: Choices | null = openingLink ?? kept ?? previousSelection;
+  const wanted = incoming?.params;
+  const listedProc = wanted && catalog?.procedures.find((p) => sameProcedure(p, wanted));
   // The unfiltered catalog is limited, so a link or prior search selection may need an exact lookup.
-  const lookupProc = snapshotId && previousProc && !listedProc ? previousProc : null;
+  const lookupProc = snapshotId && wanted && !listedProc ? wanted : null;
   const revalidation = useQuery({
     queryKey: [
       "catalog",
@@ -663,35 +772,24 @@ export function App() {
             )
         : skipToken,
   });
-  if (catalog && previousSelection && (!lookupProc || revalidation.isSuccess)) {
-    const currentProc =
-      listedProc ??
-      revalidation.data?.data.procedures.find((p) => sameProcedure(p, previousSelection.procedure));
-    const currentParams =
-      currentProc &&
-      revalidateSearchParams(
-        previousSelection.params,
-        previousSelection.explicitBilling,
-        currentProc,
-        catalog,
-      );
-    setSelection(
-      currentProc && currentParams
-        ? { snapshotId: catalog.snapshot_id, procedure: currentProc, ...currentParams }
-        : null,
-    );
-  }
-  if (catalog && openingLink && (!lookupProc || revalidation.isSuccess)) {
-    const { params: linkParams } = openingLink;
+  if (catalog && incoming && (!lookupProc || revalidation.isSuccess)) {
     const procedure =
-      listedProc ?? revalidation.data?.data.procedures.find((p) => sameProcedure(p, linkParams));
-    if (procedure && hasSupportedBasis(procedure) && isOffered(linkParams, procedure, catalog)) {
-      setSelection(restoredSelection(catalog.snapshot_id, procedure, linkParams));
-    } else setLink("invalid");
+      listedProc ??
+      revalidation.data?.data.procedures.find((p) => sameProcedure(p, incoming.params));
+    const settled =
+      procedure &&
+      (!openingLink || isOffered(openingLink.params, procedure, catalog)) &&
+      settleChoices(incoming, procedure, catalog);
+    if (settled) setSelection({ ...settled, procedure });
+    else if (openingLink) setLink("invalid");
+    else setSelection(null);
+    if (kept) setKept(null);
   }
-  const currentSelection = selection?.snapshotId === snapshotId ? selection : null;
+  const currentSelection = selection?.snapshot_id === snapshotId ? selection : null;
+  // Until somebody chooses something, the page has picked everything.
+  const picked = currentSelection ? (currentSelection.picked ?? []) : PAGE_PICKS;
   const params =
-    !catalog || previousSelection || linkBlocked
+    !catalog || incoming || linkBlocked
       ? null
       : (currentSelection?.params ?? deriveInitialParams(catalog));
   const proc = currentSelection?.procedure ?? (catalog ? pickInitialProcedure(catalog) : undefined);
@@ -701,7 +799,9 @@ export function App() {
     sameProcedure(proc, params) &&
     hasSupportedBasis(proc) &&
     AMOUNT_BASES.includes(params.amount_basis) &&
-    isReadyToCompare(params)
+    isPayerOffered(params, catalog?.payers ?? []) &&
+    isReadyToCompare(params) &&
+    isBillingOffered(params, proc)
       ? params
       : null;
   const requestKey = readyParams ? compareQueryKey(readyParams, snapshotId) : null;
@@ -742,6 +842,32 @@ export function App() {
           (h) => hospitalKey(h) === resultSelection.source,
         )
       : null;
+  const missingPriceType =
+    displayed &&
+    proc &&
+    sameProcedure(proc, displayed.query) &&
+    !proc.available_amount_bases.includes(displayed.query.amount_basis)
+      ? formatAmountBasis(displayed.query.amount_basis)
+      : null;
+  // Before the page offers to widen a match that shows nothing, it asks whether that would help.
+  const widestQuery = displayed &&
+    !hasHospitals(displayed.data) &&
+    !missingPriceType &&
+    wideningFields(displayed.data).length > 0 && {
+      ...displayed.query,
+      tier: "relaxed" as const,
+      relaxed_dimensions: [...COMPARABILITY_POLICY_V1.relaxable_fields],
+    };
+  // Not under "compare": a failure here must not hide the page.
+  const widest = useQuery({
+    queryKey: ["widest", ...(widestQuery ? compareQueryKey(widestQuery, snapshotId) : [])],
+    queryFn:
+      widestQuery && canAct
+        ? ({ signal }) => fetchComparison(widestQuery, signal, snapshotId)
+        : skipToken,
+    retry: false,
+    staleTime: Number.POSITIVE_INFINITY,
+  });
   const refresh = () => {
     queryClient.resetQueries({ queryKey: BASE_CATALOG_KEY, exact: true });
     health.refetch();
@@ -773,14 +899,15 @@ export function App() {
     setLink(null);
     clearLink();
   };
-  const clearFilters = () => {
+  const setFilters = (text = "", commonOnly = false) => {
     setSearchVersion((version) => version + 1);
-    setSearchInput("");
-    setSearch("");
-    setCms70Only(false);
+    setSearchInput(text);
+    setSearch(text.trim());
+    setCms70Only(commonOnly);
   };
   const resetSearch = () => {
-    clearFilters();
+    setKept(null);
+    setFilters();
     leaveLink();
     setSelection(null);
     setCoverageOverride(null);
@@ -791,20 +918,33 @@ export function App() {
     focusNext.current = "search-heading";
   };
   const openLink = (next: ReturnType<typeof readLink>) => {
-    if (!next && !link) return;
     // The server may have moved on since this tab loaded its catalog.
     if (next && next !== "invalid" && next.snapshot_id !== snapshotId) refresh();
-    clearFilters();
+    const before = readTab();
+    setKept(next ? null : before.comparison);
+    setFilters(before.search, before.cms70Only);
     setLink(next);
     setSelection(null);
     setCoverageOverride(null);
     focusNext.current = "results-heading";
   };
-  useEffect(() => {
-    const onHashChange = () => openLink(readLink());
-    window.addEventListener("hashchange", onHashChange);
-    return () => window.removeEventListener("hashchange", onHashChange);
+  // Back, Forward and following a link all end here. A fragment that is no link changes nothing.
+  const onPopState = useEffectEvent(() => {
+    const next = readLink();
+    if (next || link || window.history.state) openLink(next);
   });
+  useEffect(() => {
+    const listener = () => onPopState();
+    window.addEventListener("popstate", listener);
+    return () => window.removeEventListener("popstate", listener);
+  }, []);
+  // Keep the choices with this step in the tab's history, for a reload, Back and Forward.
+  // Insurance stays out of the address.
+  useEffect(() => {
+    // Until the data has loaded and any earlier choices are back, there is nothing newer to keep.
+    if (!snapshotId || kept) return;
+    writeTab({ search, cms70Only, comparison: link ? null : currentSelection });
+  }, [snapshotId, kept, link, search, cms70Only, currentSelection]);
   // After opening a comparison or starting over, move focus once its destination has rendered.
   useEffect(() => {
     if (!focusNext.current || (focusNext.current === "results-heading" && !linkNotice && !canAct))
@@ -814,22 +954,90 @@ export function App() {
     focusNext.current = null;
     jumpTo(target);
   });
-  const procedureName =
-    displayed && proc && sameProcedure(proc, displayed.query)
-      ? (proc.consumer_label ?? proc.description)
-      : null;
-  const update = (next: SearchParams, nextProc = proc, explicitBilling = false) => {
-    if (snapshotId && nextProc && sameProcedure(nextProc, next) && hasSupportedBasis(nextProc)) {
+  // Names seen so far, so results still on screen keep theirs while another procedure loads.
+  const names = useRef(new Map<string, string>());
+  const codeOf = (p: Pick<Procedure, "code_type" | "billing_code">) =>
+    `${p.code_type} ${p.billing_code}`;
+  const selectedName = proc && (proc.consumer_label ?? proc.description);
+  if (proc && selectedName) names.current.set(codeOf(proc), selectedName);
+  const procedureName = displayed ? (names.current.get(codeOf(displayed.query)) ?? null) : null;
+  const update = (next: SearchParams, nextProc = proc, field?: PagePick | "measure") => {
+    if (
+      params &&
+      snapshotId &&
+      nextProc &&
+      sameProcedure(nextProc, next) &&
+      hasSupportedBasis(nextProc)
+    ) {
       leaveLink();
-      setSelection({ snapshotId, procedure: nextProc, params: next, explicitBilling });
+      setSelection({
+        snapshot_id: snapshotId,
+        procedure: nextProc,
+        params: next,
+        picked: picksAfter(picked, field, params, next),
+      });
     }
   };
+
+  const { onSave, ...onComparison } = useStable({
+    onSelect: (hospital: string) => {
+      if (canAct) setResultSelection((prev) => ({ ...prev, hospital }));
+    },
+    onViewSource: (h: HospitalResult) => {
+      const source = hospitalKey(h);
+      if (canAct) {
+        setResultSelection((prev) => ({
+          ...prev,
+          source: prev.source === source ? null : source,
+        }));
+      }
+    },
+    onCloseSource: () => setResultSelection((prev) => ({ ...prev, source: null })),
+    onReset: () => {
+      if (!canAct) return;
+      resetSearch();
+      searchInputRef.current?.focus();
+    },
+    onTryRelaxed: (field: RelaxableField) => {
+      if (!canAct || !displayed) return;
+      update(
+        syncParamsForDrugBilling(
+          { ...displayed.query, tier: "relaxed", relaxed_dimensions: [field] },
+          proc,
+        ),
+      );
+      // The button goes away, so focus moves to the box it ticked.
+      document.getElementById("inexact-prices")?.focus({ preventScroll: true });
+    },
+    onRefreshSnapshot: refresh,
+    onSave: (link: string) => {
+      const { code_type, billing_code } = displayed?.query ?? {};
+      const name = procedureName?.trim() || `${code_type} ${billing_code}`;
+      return saved.save({ name, saved_at: new Date().toISOString(), link });
+    },
+  });
+  const { onRefreshSnapshot } = onComparison;
+  const actions = useMemo(
+    () =>
+      displayed && (
+        <ComparisonActions
+          key={displayedKey}
+          current={canAct}
+          picked={picked}
+          comparison={displayed.data}
+          query={displayed.query}
+          onSave={onSave}
+          onRefreshSnapshot={onRefreshSnapshot}
+        />
+      ),
+    [displayed, displayedKey, canAct, picked, onSave, onRefreshSnapshot],
+  );
 
   if (retryPolicy)
     return (
       <main className="mx-auto max-w-6xl p-6">
         <ErrorCard
-          message="We couldn't verify financial assistance policies. Retry to reload the comparison."
+          message="We couldn't confirm the data behind this comparison, so it is hidden. Retry to reload it."
           action="Retry"
           onAction={retryPolicy}
         />
@@ -852,7 +1060,7 @@ export function App() {
       <main className="mx-auto max-w-6xl space-y-5 px-4 py-4">
         {isSynthetic && <SyntheticDemoBanner />}
         {base.isPending && (
-          <p role="status" className="text-sm">
+          <p role="status" className={base.isPaused ? "text-sm" : "sr-only"}>
             {base.isPaused
               ? "Loading procedures is paused until you’re back online."
               : "Loading procedures…"}
@@ -861,7 +1069,7 @@ export function App() {
         {base.isLoading && !linkNotice && <LoadingLayout controls />}
         {base.isError && (
           <ErrorCard
-            message={friendlyError(base.error)}
+            message={loadError(base.error, "The procedure list didn't load.")}
             action="Retry"
             onAction={() => base.refetch()}
           />
@@ -899,50 +1107,47 @@ export function App() {
               if (hasSupportedBasis(p)) update(syncParamsForProcedure(params, p, catalog), p);
             }}
             params={params}
-            onChange={(next, field) =>
-              update(
-                next,
-                proc,
-                field === "billing" || (field === "measure" && !!currentSelection?.explicitBilling),
-              )
-            }
-            ai={health.isError ? null : health.data?.data.ai}
-            onApplyInterpreted={(p, next) => update(next, p)}
+            onChange={(next, field) => update(next, proc, field)}
+            ai={ai}
+            onApplyInterpreted={(p, next, field) => {
+              // An earlier search would keep listing procedures that have nothing to do with this one.
+              setSearchInput("");
+              update(next, p, field);
+            }}
             onRefreshSnapshot={refresh}
           />
         )}
-        {currentSelection && !link && (
-          <p className="text-sm text-slate-600 dark:text-slate-300 print:hidden">
-            Refreshing this page resets your choices. Use Save or copy a link to reopen them.
-          </p>
-        )}
-        <SavedComparisons
-          items={saved.items}
-          snapshotId={snapshotId}
-          onOpen={(savedLink) => openLink(decodeComparison(savedLink))}
-          onRemove={saved.remove}
-        />
-        {lookupProc && (revalidation.isFetching || revalidation.isPaused) && (
+        <SavedComparisons items={saved.items} snapshotId={snapshotId} onRemove={saved.remove} />
+        {lookupProc && (revalidation.isPaused || (revalidation.isFetching && !kept)) && (
           <p role="status" className="text-sm">
-            {openingLink
-              ? revalidation.isPaused
-                ? "Opening this comparison is paused until you’re back online."
-                : "Opening this comparison…"
-              : revalidation.isPaused
-                ? "Procedure check paused. We’ll check the updated data when you’re back online."
-                : "Checking your procedure in the updated data…"}
+            {kept
+              ? "Restoring your comparison is paused until you’re back online."
+              : openingLink
+                ? revalidation.isPaused
+                  ? "Opening this comparison is paused until you’re back online."
+                  : "Opening this comparison…"
+                : revalidation.isPaused
+                  ? "Procedure check paused. We’ll check the updated data when you’re back online."
+                  : "Checking your procedure in the updated data…"}
           </p>
         )}
         {revalidationError && !linkNotice && (
           <ErrorCard
-            message={revalidationError}
+            message={
+              kept
+                ? loadError(
+                    revalidation.error,
+                    "Your earlier comparison didn't load. Your choices are still here.",
+                  )
+                : revalidationError
+            }
             action={revalidationError === SNAPSHOT_UPDATED_MESSAGE ? "Refresh" : "Retry"}
             onAction={() =>
               revalidationError === SNAPSHOT_UPDATED_MESSAGE ? refresh() : revalidation.refetch()
             }
           />
         )}
-        {catalog && !params && !previousSelection && !linkBlocked && (
+        {catalog && !params && !incoming && !linkBlocked && (
           <p className="card text-sm">
             {catalog.procedures.length
               ? "No supported price type is available for these procedures."
@@ -951,7 +1156,7 @@ export function App() {
         )}
         {searchFailed && !linkNotice && (
           <ErrorCard
-            message={`Procedure search failed: ${friendlyError(results.error)}`}
+            message={`Procedure search failed: ${loadError(results.error, "The procedure list didn't load.")}`}
             action={friendlyError(results.error) === SNAPSHOT_UPDATED_MESSAGE ? "Refresh" : "Retry"}
             onAction={() =>
               friendlyError(results.error) === SNAPSHOT_UPDATED_MESSAGE
@@ -962,13 +1167,16 @@ export function App() {
         )}
         {compareError && !linkNotice && (
           <ErrorCard
-            message={compareError}
+            message={loadError(
+              compare.error,
+              "Hospital prices didn't load. Your choices are still here.",
+            )}
             action={
               invalidRequest
                 ? "Review filters"
                 : compareError === SNAPSHOT_UPDATED_MESSAGE
                   ? "Refresh"
-                  : "Retry"
+                  : "Load prices again"
             }
             onAction={() =>
               invalidRequest
@@ -981,13 +1189,15 @@ export function App() {
         )}
         {switching && readyParams && (
           <PayerSwitchBanner
+            displayedName={procedureName ?? codeOf(displayed.query)}
+            requestedName={selectedName ?? codeOf(readyParams)}
             displayedQuery={displayed.query}
             requestedQuery={readyParams}
             paused={compare.isPaused}
           />
         )}
         {!displayed && readyParams && (compare.isFetching || compare.isPaused) && (
-          <p role="status" className="text-sm">
+          <p role="status" className={compare.isPaused ? "text-sm" : "sr-only"}>
             {compare.isPaused
               ? "Comparison paused until you’re back online."
               : "Loading hospital prices…"}
@@ -1003,60 +1213,19 @@ export function App() {
             aria-busy={switching}
             className={switching ? "opacity-60 motion-safe:transition-opacity" : ""}
           >
-            <ComparisonView
+            <DrawnComparison
               comparison={displayed.data}
               procedureName={procedureName}
               query={displayed.query}
-              actions={
-                <ComparisonActions
-                  key={displayedKey}
-                  current={canAct}
-                  comparison={displayed.data}
-                  query={displayed.query}
-                  onSave={(savedLink) =>
-                    saved.save({
-                      name:
-                        procedureName?.trim() ||
-                        `${displayed.query.code_type} ${displayed.query.billing_code}`,
-                      saved_at: new Date().toISOString(),
-                      link: savedLink,
-                    })
-                  }
-                  onRefreshSnapshot={refresh}
-                />
-              }
+              missingPriceType={missingPriceType}
+              widest={widest.data?.data}
+              actions={actions}
               selectedKey={canAct ? resultSelection.hospital : null}
-              onSelect={(hospital) => {
-                if (canAct) setResultSelection((prev) => ({ ...prev, hospital }));
-              }}
               sourceFor={sourceFor || null}
-              onViewSource={(h) => {
-                const source = hospitalKey(h);
-                if (canAct) {
-                  setResultSelection((prev) => ({
-                    ...prev,
-                    source: prev.source === source ? null : source,
-                  }));
-                }
-              }}
-              onCloseSource={() => setResultSelection((prev) => ({ ...prev, source: null }))}
-              onReset={() => {
-                if (!canAct) return;
-                resetSearch();
-                searchInputRef.current?.focus();
-              }}
-              onTryRelaxed={() => {
-                if (canAct)
-                  update(
-                    syncParamsForDrugBilling(
-                      { ...displayed.query, tier: "relaxed", relaxed_dimensions: ["methodology"] },
-                      proc,
-                    ),
-                  );
-              }}
+              {...onComparison}
+              aiOn={ai?.enabled}
               insuranceMode={activeCoverage ?? undefined}
               onInsuranceModeChange={setCoverageOverride}
-              onRefreshSnapshot={refresh}
             />
           </div>
         )}
@@ -1067,12 +1236,12 @@ export function App() {
             catalogMs: base.data?.elapsedMs ?? null,
             compareMs: displayed?.elapsedMs ?? null,
           }}
-          ai={health.data?.data.ai}
+          ai={ai}
           brief={briefDiag.data?.data}
           coverageMode={activeCoverage}
         />
         {displayed && <PrintDetails comparison={displayed.data} query={displayed.query} />}
-        <p className="text-xs text-slate-500 dark:text-slate-400">
+        <p className="text-xs text-slate-600 dark:text-slate-300">
           FairCare shows hospital-published prices and public CMS quality data. It is not medical,
           billing, or insurance advice; confirm costs with the hospital and your insurer.
         </p>

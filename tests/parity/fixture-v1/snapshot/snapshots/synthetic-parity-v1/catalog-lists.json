@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "lists_sha256": "5d519514dd714472bcbddc60115929872d735df9135de34b871b6a23c0cb776c",
+  "sources": {
+    "items": {
+      "bytes": 2669,
+      "footer_sha256": "a47054e29ad2d69b399a083c99e5ce8f1eceec8af5525b4e492e1c901167d987",
+      "sha256": "8e4cfeeaf42a02624539844bd5f5212925c62dc0fb12b370526a041bc73a3bd4"
+    },
+    "item_codes": {
+      "bytes": 2069,
+      "footer_sha256": "b3ca290ef2dcbe96300bddad8bc621d54c1071d2d8d660af65b5992ec07ee47b",
+      "sha256": "a7b53a4c3892f6a38d39ab9303145cbb3e7ed879b21834c5e83a97628366926c"
+    },
+    "rates": {
+      "bytes": 3562,
+      "footer_sha256": "5dbb89c2f219e8c8b19c0123697e09f7678e54d66cc40150afd64d201a1b1783",
+      "sha256": "e31e5babaad74b0b0e1c9b7d6ced6885221772c10cc7093fa105db96fb3ade5f"
+    }
+  }
+}

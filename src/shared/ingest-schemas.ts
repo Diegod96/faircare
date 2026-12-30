@@ -2,7 +2,7 @@ import { z } from "zod";
 import { AMOUNT_BASES, BILLING_CLASSES, SETTINGS } from "./policy.js";
 import type { Manifest } from "./schemas.js";
 
-export const NORMALIZER_VERSION = "2.1.0";
+export const NORMALIZER_VERSION = "2.1.1";
 
 export const AmountBasisSchema = z.enum(AMOUNT_BASES);
 export type AmountBasis = z.infer<typeof AmountBasisSchema>;

@@ -1,6 +1,8 @@
 import { createServer, request as forwardHttp, get } from "node:http";
 import { json } from "node:stream/consumers";
 import { expect, test as playwright } from "@playwright/test";
+import { READER_HEADER } from "../../tests/parity/label";
+import { PG_CONTAINER } from "../../tests/postgres";
 import { closeLoopback, listenOnLoopback } from "./loopback";
 
 export { expect };
@@ -19,13 +21,15 @@ export const isolatedTest = playwright.extend<{
 }>({
   serviceWorkers: "block",
   failOnBlockedBrowserRequests: [false, { option: true }],
-  browserGuard: async ({ baseURL, failOnBlockedBrowserRequests }, use) => {
+  browserGuard: async ({ baseURL, failOnBlockedBrowserRequests }, use, testInfo) => {
     const allowed = new URL(baseURL ?? "");
     if (allowed.protocol !== "http:" || allowed.hostname !== "127.0.0.1") {
       throw new Error("The FairCare browser fixture requires an HTTP origin on 127.0.0.1");
     }
 
     const blocked: string[] = [];
+    // Which release the server says answered. The built server only has DuckDB and sends no label.
+    const served = new Map<string, number>();
     const proxy = createServer((incoming, outgoing) => {
       const target = URL.parse(incoming.url ?? "");
       if (target?.protocol !== "http:" || target.origin !== allowed.origin) {
@@ -42,6 +46,10 @@ export const isolatedTest = playwright.extend<{
           headers: { ...incoming.headers, host: target.host, connection: "close" },
         },
         (response) => {
+          if (target.pathname.startsWith("/api/") && response.statusCode === 200) {
+            const label = String(response.headers[READER_HEADER] ?? "unlabelled");
+            served.set(label, (served.get(label) ?? 0) + 1);
+          }
           outgoing.writeHead(response.statusCode ?? 502, response.headers);
           response.on("error", () => outgoing.destroy());
           response.pipe(outgoing);
@@ -67,6 +75,13 @@ export const isolatedTest = playwright.extend<{
       await use({ server, blocked });
     } finally {
       await closeLoopback(proxy);
+      for (const [label, count] of served) {
+        testInfo.annotations.push({
+          type: "server answered by",
+          description: `${label} x${count}`,
+        });
+        expect(label).toMatch(PG_CONTAINER ? /^[0-9a-f]{64}$/ : /^unlabelled$/);
+      }
       if (failOnBlockedBrowserRequests) {
         expect(blocked, "unexpected browser requests (blocked)").toEqual([]);
       }

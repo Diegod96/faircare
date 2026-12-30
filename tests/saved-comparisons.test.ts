@@ -7,27 +7,32 @@ import type { CompareParams } from "../src/web/api.js";
 import { SavedComparisons } from "../src/web/components/SavedComparisons.js";
 import {
   compareContextLabel,
+  contextFacts,
   deriveInitialParams,
   drugBillingOptions,
   drugModifierOptions,
   isReadyToCompare,
   type Procedure,
-  revalidateSearchParams,
   type SearchParams,
+  settleChoices,
   syncParamsForAmountBasis,
   syncParamsForDrugBilling,
   syncParamsForPayer,
   syncParamsForProcedure,
 } from "../src/web/format.js";
 import {
+  comparisonKey,
   decodeComparison,
   describeChoices,
   encodeComparison,
   isOffered,
   parseSaved,
   readSaved,
+  readTab,
   SAVED_KEY,
+  type TabChoices,
   writeSaved,
+  writeTab,
 } from "../src/web/saved.js";
 import { CPT_00100_QUERY } from "./fixtures/worked-comparison/build-fixture.js";
 
@@ -57,6 +62,20 @@ describe("comparison links", () => {
     expect(decodeComparison(encodeComparison(state))).toEqual(state);
   });
 
+  it("says what the page picked, without making it another comparison", () => {
+    const picked = { ...shared, picked: ["insurance", "billing"] as const };
+    const said = encodeComparison(picked);
+    expect(decodeComparison(said)).toEqual(picked);
+    expect(comparisonKey(said)).toBe(link);
+    // A link from before says nothing, which means the person chose it all.
+    expect(link).not.toContain("picked");
+    expect(decodeComparison(link)).not.toHaveProperty("picked");
+    expect(encodeComparison({ ...shared, picked: [] })).toBe(link);
+    // Cutting it off must not turn a page pick into somebody's choice.
+    for (let end = said.indexOf("&picked"); end < said.lastIndexOf("="); end++)
+      expect(decodeComparison(said.slice(0, end))).toBe("invalid");
+  });
+
   it("ignores fragments that aren't comparisons", () => {
     expect(decodeComparison("")).toBeNull();
     expect(decodeComparison("#hospitals-heading")).toBeNull();
@@ -81,6 +100,8 @@ describe("comparison links", () => {
         p.set("relaxed_dimensions", "setting,payer_canonical");
       }),
     ],
+    ["an unknown page pick", edited((p) => p.set("picked", "billing,setting"))],
+    ["an empty list of page picks", edited((p) => p.set("picked", ""))],
     ["a cut-off link", link.slice(0, -40)],
     ["broken escapes", "#compare=%E0%A4%A"],
   ])("rejects %s", (_, hash) => {
@@ -95,6 +116,44 @@ describe("comparison links", () => {
         ["Data snapshot", "synthetic-worked-v1"],
       ]),
     );
+  });
+
+  it("says a relaxed choice may vary, apart from what was asked for", () => {
+    const relaxed: CompareParams = {
+      ...strict,
+      tier: "relaxed",
+      relaxed_dimensions: ["setting", "billing_class", "methodology"],
+    };
+    const setting = "May vary (you asked for Outpatient)";
+    const fee = "May vary (you asked for Facility (hospital) fee)";
+    const methodology = "May vary (you asked for Fee Schedule)";
+    expect(describeChoices({ ...shared, params: relaxed })).toEqual(
+      expect.arrayContaining([
+        ["Care setting", setting],
+        ["Which fees are included", fee],
+        ["How the rate was set", methodology],
+      ]),
+    );
+    expect(contextFacts(relaxed)).toEqual(
+      expect.arrayContaining([
+        ["Setting", setting],
+        ["Fee", fee],
+        ["How the rate was set", methodology],
+      ]),
+    );
+    // A choice that was not relaxed still reads as it was asked for.
+    const one: CompareParams = { ...relaxed, relaxed_dimensions: ["setting"] };
+    expect(contextFacts(one)).toEqual(
+      expect.arrayContaining([
+        ["Setting", setting],
+        ["Fee", "Facility (hospital) fee"],
+      ]),
+    );
+    expect(contextFacts(one).map(([label]) => label)).not.toContain("How the rate was set");
+    // Nothing was asked for when the hospital's own price has no method.
+    expect(
+      describeChoices({ ...shared, params: { ...relaxed, methodology: null } }),
+    ).toContainEqual(["How the rate was set", "May vary"]);
   });
 
   it("only accepts choices the snapshot offers", () => {
@@ -276,7 +335,11 @@ describe("choices a link may contain", () => {
     const wronglyRejected: string[] = [];
     for (const state of states) {
       if (isReadyToCompare(state) && !accepted(state)) wronglyRejected.push(JSON.stringify(state));
-      const after = revalidateSearchParams(state, false, find(state, refreshed), refreshed);
+      const after = settleChoices(
+        { snapshot_id: "before", params: state, picked: ["billing"] },
+        find(state, refreshed),
+        refreshed,
+      );
       if (after && isReadyToCompare(after.params) && !accepted(after.params, refreshed))
         wronglyRejected.push(`after refresh ${JSON.stringify(after.params)}`);
     }
@@ -394,7 +457,6 @@ describe("saved comparisons", () => {
       createElement(SavedComparisons, {
         items,
         snapshotId: null,
-        onOpen: () => {},
         onRemove: () => true,
       }),
     );
@@ -415,5 +477,92 @@ describe("saved comparisons", () => {
     });
     expect(readSaved()).toEqual([]);
     expect(writeSaved([])).toBe(false);
+  });
+});
+
+describe("this tab's choices", () => {
+  const comparison = {
+    snapshot_id: "demo",
+    params: {
+      code_type: "CPT",
+      billing_code: "00100",
+      setting: "outpatient",
+      billing_class: "facility",
+      amount_basis: "negotiated_dollar",
+      methodology: null,
+      modifiers: null,
+      drug_unit: null,
+      drug_type: null,
+      payer_canonical: "ibx",
+      line_of_business: "commercial",
+      measure_id: "PSI_90",
+      reporting_period: "2023-07-01/2025-06-30",
+      tier: "strict",
+      relaxed_dimensions: [],
+    },
+  } as const;
+  const empty = { search: "", cms70Only: false, comparison: null };
+  const entry = (state: unknown = null) => {
+    const history = {
+      state,
+      replaceState: (next: unknown) => {
+        history.state = structuredClone(next);
+      },
+    };
+    vi.stubGlobal("window", { history });
+  };
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("comes back as it was written", () => {
+    entry();
+    const choices = { search: "stay", cms70Only: true, comparison: { ...comparison } };
+    writeTab(choices as unknown as TabChoices);
+    expect(readTab()).toEqual(choices);
+  });
+
+  it("keeps a drug that waits for its quantity apart from one without a quantity", () => {
+    entry();
+    const without = { ...comparison, params: { ...comparison.params } };
+    const waiting = {
+      ...comparison,
+      params: { ...comparison.params, drug_unit: undefined, drug_type: undefined },
+      picked: ["billing"],
+    };
+    for (const comparison of [without, waiting]) {
+      const choices = { search: "", cms70Only: false, comparison } as unknown as TabChoices;
+      writeTab(choices);
+      expect(readTab()).toStrictEqual(choices);
+    }
+  });
+
+  it.each([
+    "not an object",
+    null,
+    [],
+    { search: 1, cms70Only: false },
+    { search: "x", cms70Only: "no" },
+  ])("ignores a damaged or unknown state: %j", (state) => {
+    entry(state);
+    expect(readTab()).toEqual(empty);
+  });
+
+  it("drops a comparison saved by another version and keeps the search", () => {
+    entry({ search: "x", cms70Only: false, link: "#compare=0&billing_code=00100" });
+    expect(readTab()).toEqual({ ...empty, search: "x" });
+  });
+
+  it("does not break when the browser refuses", () => {
+    vi.stubGlobal("window", {
+      history: {
+        get state() {
+          throw new Error("blocked");
+        },
+        replaceState: () => {
+          throw new Error("blocked");
+        },
+      },
+    });
+    expect(readTab()).toEqual(empty);
+    expect(() => writeTab(empty)).not.toThrow();
   });
 });

@@ -1,15 +1,18 @@
 import type { DuckDBConnection, DuckDBInstance } from "@duckdb/node-api";
 import type { z } from "zod";
 import {
+  type CatalogQuery,
   CatalogQuerySchema,
   type CatalogResult,
-  CatalogResultSchema,
   type ShoppableCms70Config,
 } from "../shared/schemas.js";
 import { catalogListsPath } from "./catalog-lists.js";
 import { createSnapshotViews, rows } from "./compare.js";
 import { sqlString, withConnection } from "./db.js";
 import type { Snapshot } from "./manifest.js";
+import { type CatalogRows, renderCatalog } from "./render.js";
+
+export { type CatalogRows, renderCatalog } from "./render.js";
 
 export type CatalogQueryInput = z.input<typeof CatalogQuerySchema>;
 
@@ -46,7 +49,7 @@ FROM (
 )`;
 
 // Inverted index: descriptions share few distinct words, so typo matching starts from the words.
-const WORD_INDEX_SQL = `
+export const WORD_INDEX_SQL = `
 SELECT word, list(description_id) AS description_ids
 FROM (
   SELECT description_id, unnest(list_distinct(${tokens("description")})) AS word
@@ -128,7 +131,7 @@ WHERE ${AVAILABLE_RATE} AND ${SELECTABLE_PAYER}
 GROUP BY ALL
 ORDER BY mrf_count DESC, r.payer_canonical, r.line_of_business`;
 
-const MEASURES_SQL = `
+export const MEASURES_SQL = `
 SELECT q.measure_id, q.measure_label, q.reporting_period, q.scope, q.direction, q.score_unit,
   count(DISTINCT q.facility_id)::INTEGER AS rated_ccn_count,
   count(DISTINCT m.mrf_id)::INTEGER AS rated_distinct_mrf_count
@@ -167,14 +170,15 @@ function sharedCatalog(db: DuckDBInstance, snapshot: Snapshot) {
   return ready;
 }
 
-/** Procedure/payer/measure pickers for the compare form, scored deterministically in DuckDB. */
-export async function runCatalogQuery(
-  db: DuckDBInstance,
-  snapshot: Snapshot,
-  queryInput: CatalogQueryInput,
+/**
+ * Ranks procedures through `catalog_procedures` and `catalog_words` tables and a `catalog_lists`
+ * view already on `conn`. The current CMS-70 labels are applied per request.
+ */
+export async function searchProcedures(
+  conn: DuckDBConnection,
+  query: CatalogQuery,
   cms70?: ShoppableCms70Config,
-): Promise<CatalogResult> {
-  const query = CatalogQuerySchema.parse(queryInput);
+): Promise<unknown[]> {
   const q = query.q?.trim().toLowerCase() || null;
   const cms70Rows = new Map<string, string>();
   for (const s of cms70?.services ?? []) {
@@ -185,46 +189,54 @@ export async function runCatalogQuery(
       }
     }
   }
+  await conn.run(
+    "CREATE OR REPLACE TEMP TABLE cms70 (code_type VARCHAR, billing_code VARCHAR, category VARCHAR, consumer_label VARCHAR)",
+  );
+  if (cms70Rows.size) {
+    await conn.run(
+      `INSERT INTO cms70 VALUES ${[...cms70Rows.values()].map((r) => `(${r})`).join(", ")}`,
+    );
+  }
+  const procedures = await rows<{ available_relaxed_drug_billing: unknown }>(conn, PROCEDURES_SQL, {
+    q,
+    like: q === null ? null : q.replace(/[\\%_]/g, "\\$&"),
+    code_type: query.code_type ?? null,
+    cms70_only: query.cms70_only,
+    limit: query.limit,
+  });
+  return procedures.map(({ available_relaxed_drug_billing, ...procedure }) =>
+    available_relaxed_drug_billing === null
+      ? procedure
+      : { ...procedure, available_relaxed_drug_billing },
+  );
+}
 
+/** Reads the catalog from a snapshot's Parquet files. */
+export async function readCatalogRows(
+  db: DuckDBInstance,
+  snapshot: Snapshot,
+  query: CatalogQuery,
+  cms70?: ShoppableCms70Config,
+): Promise<CatalogRows> {
   const lists = catalogListsPath(snapshot);
   const shared = await sharedCatalog(db, snapshot);
-  const { procedures, payers, measures } = await withConnection(db, async (conn) => {
+  return withConnection(db, async (conn) => {
     if (!shared) await createSnapshotViews(conn, snapshot);
     await conn.run(
       `CREATE OR REPLACE TEMP VIEW catalog_lists AS SELECT * FROM read_parquet(${sqlString(lists)})`,
     );
     const pickers = shared ?? (await buildCatalog(conn, true));
-    await conn.run(
-      "CREATE OR REPLACE TEMP TABLE cms70 (code_type VARCHAR, billing_code VARCHAR, category VARCHAR, consumer_label VARCHAR)",
-    );
-    if (cms70Rows.size) {
-      await conn.run(
-        `INSERT INTO cms70 VALUES ${[...cms70Rows.values()].map((r) => `(${r})`).join(", ")}`,
-      );
-    }
-    const procedures = await rows<{ available_relaxed_drug_billing: unknown }>(
-      conn,
-      PROCEDURES_SQL,
-      {
-        q,
-        like: q === null ? null : q.replace(/[\\%_]/g, "\\$&"),
-        code_type: query.code_type ?? null,
-        cms70_only: query.cms70_only,
-        limit: query.limit,
-      },
-    );
-    return { procedures, ...pickers };
+    return { procedures: await searchProcedures(conn, query, cms70), ...pickers };
   });
+}
 
-  return CatalogResultSchema.parse({
-    snapshot_id: snapshot.snapshot_id,
-    is_synthetic_demo: snapshot.is_synthetic_demo,
-    procedures: procedures.map(({ available_relaxed_drug_billing, ...procedure }) =>
-      available_relaxed_drug_billing === null
-        ? procedure
-        : { ...procedure, available_relaxed_drug_billing },
-    ),
-    payers,
-    measures,
-  });
+/** Procedure/payer/measure pickers for the compare form, scored deterministically in DuckDB. */
+export async function runCatalogQuery(
+  db: DuckDBInstance,
+  snapshot: Snapshot,
+  queryInput: CatalogQueryInput,
+  cms70?: ShoppableCms70Config,
+): Promise<CatalogResult> {
+  const query = CatalogQuerySchema.parse(queryInput);
+  return renderCatalog(snapshot, await readCatalogRows(db, snapshot, query, cms70));
 }

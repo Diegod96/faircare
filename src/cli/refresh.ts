@@ -191,13 +191,19 @@ export async function runRefresh(
     const verifiedPath = resolve(options.verifiedPath ?? "config/financial-aid-verified.json");
     const verifiedBytes = readFileSync(verifiedPath);
     const financialAid = FinancialAidConfigSchema.parse(JSON.parse(verifiedBytes.toString("utf8")));
-    const checkPolicyConfig = () => {
+    // A supplied path is opened as given: resolve() would drop a `..` after a symlink or missing folder.
+    const cms70Path = options.cms70Path ?? resolve("config/shoppable-cms70.json");
+    const cms70Bytes = readFileSync(cms70Path);
+    const cms70 = ShoppableCms70ConfigSchema.parse(JSON.parse(cms70Bytes.toString("utf8")));
+    // The price step parses the aliases, from the pinned copy below.
+    const aliasesPath = options.aliasesPath ?? resolve("config/payer-aliases.json");
+    const aliasesBytes = readFileSync(aliasesPath);
+    const checkConfigs = () => {
       assertConfigUnchanged(configPath, configBytes, "Hospital config");
       assertConfigUnchanged(verifiedPath, verifiedBytes, "Reviewed policy config");
+      assertConfigUnchanged(cms70Path, cms70Bytes, "CMS-70 config");
+      assertConfigUnchanged(aliasesPath, aliasesBytes, "Payer alias config");
     };
-    const cms70 = ShoppableCms70ConfigSchema.parse(
-      readJson(options.cms70Path ?? "config/shoppable-cms70.json"),
-    );
     const workDir = join(dataDir, ".refresh-stage");
     realDirectory(workDir);
     enter("staging-lock");
@@ -213,8 +219,10 @@ export async function runRefresh(
     mkdirSync(pinnedDir, { recursive: true });
     const pinnedConfigPath = join(pinnedDir, "hospitals.json");
     const pinnedVerifiedPath = join(pinnedDir, "financial-aid-verified.json");
+    const pinnedAliasesPath = join(pinnedDir, "payer-aliases.json");
     writeFileSync(pinnedConfigPath, configBytes, { flag: "wx" });
     writeFileSync(pinnedVerifiedPath, verifiedBytes, { flag: "wx" });
+    writeFileSync(pinnedAliasesPath, aliasesBytes, { flag: "wx" });
     const stageLog = (line: string) => log(`[staging] ${line.replaceAll("\n", "\n[staging] ")}`);
 
     enter("prices");
@@ -222,7 +230,7 @@ export async function runRefresh(
       {
         dataDir: stageDir,
         configPath: pinnedConfigPath,
-        aliasesPath: options.aliasesPath,
+        aliasesPath: pinnedAliasesPath,
         allowPartial: false,
         snapshotId: `${id}-prices`,
         log: stageLog,
@@ -246,7 +254,7 @@ export async function runRefresh(
     }
 
     enter("policies");
-    checkPolicyConfig();
+    checkConfigs();
     report.policy = await steps.policies(
       {
         dataDir: stageDir,
@@ -383,13 +391,13 @@ export async function runRefresh(
       })}\n`,
       { flag: "wx" },
     );
-    checkPolicyConfig();
     active = publishSnapshotFromStaging(dataDir, {
       snapshotId: id,
       stagingDir: candidateDir,
       normalizerVersion: candidate.normalizer_version,
       isSyntheticDemo: false,
       createdAt: candidate.created_at,
+      beforeCommit: checkConfigs,
     });
     if (previous) report.rollback_manifest = join(dataDir, "snapshots", id, ROLLBACK_MANIFEST_FILE);
     report.status = "activated";

@@ -3,10 +3,11 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { z } from "zod";
 import type { Snapshot } from "./manifest.js";
+import { ReleaseUnavailableError } from "./release-format.js";
 
 export const POLICY_LOOKUPS_FILENAME = "financial-aid-lookups.json";
 
-const PolicyLookupFailureSchema = z.strictObject({
+export const PolicyLookupFailureSchema = z.strictObject({
   outcome: z.enum(["failed", "blocked_url", "blocked_redirect"]),
   redirect_url_keys: z.array(z.string().regex(/^[0-9a-f]{64}$/)).optional(),
   requested_url_key: z
@@ -36,7 +37,9 @@ export function policyLookupUrlKey(value: string): string | null {
 }
 
 /** A missing sidecar represents a legacy snapshot with no recorded lookup failures. */
-export function loadPolicyLookupFailures(snapshot: Snapshot) {
+export function loadPolicyLookupFailures(snapshot: {
+  files: Pick<Snapshot["files"], "financial_aid_policies">;
+}) {
   const path = join(dirname(snapshot.files.financial_aid_policies), POLICY_LOOKUPS_FILENAME);
   let json: string;
   try {
@@ -45,5 +48,9 @@ export function loadPolicyLookupFailures(snapshot: Snapshot) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     json = "{}";
   }
-  return new Map(Object.entries(LookupFailuresSchema.parse(JSON.parse(json))));
+  try {
+    return new Map(Object.entries(LookupFailuresSchema.parse(JSON.parse(json))));
+  } catch {
+    throw new ReleaseUnavailableError(`Damaged ${POLICY_LOOKUPS_FILENAME}`);
+  }
 }
