@@ -46,13 +46,13 @@ The [reader contract](release-parity.md#reader-contract) applies in full: one ge
 | Code types in a release | 64 | 6 |
 | Files, inflated, and catalog rows of a request | 256 MiB | 114 MB, RC 250 for its most listed payer |
 | One catalog statement | 15 seconds | |
-| Comparisons at once, per reader | 4, those for a brief included. The rest wait in order. | |
+| Comparisons, and provenance for a whole code type, at once per reader | 4, those for a brief included. The rest wait in order. | |
 | Stored blocks held at once, per request | 8 MiB | |
 | Small JSON file that is kept | 4 MiB. A larger one is read on every request. | |
 
 Postgres checks the sizes of the manifest and the catalog rows inside the statement, so text over the limit never leaves it. Packing, loading and publishing keep to the limits on single files, blocks, rows and types, so a release over those isn't admitted. The manifest can set lower limits for its blocks, but no higher ones. A block is as large as it is so that RC 250, with 9.5 million prices, can name all of its blocks in one catalog row.
 
-**Comparisons take places.** Four RC 250 requests at once peak at 0.76 GB, and a function has 2 GB, so a fifth comparison waits until one ends. It has read the pointer by then, and answers from that release. Until it has a place it reads nothing more, and if its client leaves, it ends at once. There is no limit on how many wait or for how long. No other route waits.
+**The largest requests take places.** Those are comparisons, and code provenance for a code type without a billing code. Four RC 250 requests at once peak at 0.76 GB, four for the provenance of all CDM codes (14 MB each) at 1.22 GB, and those four sent together with four of RC 250 at 1.50 GB. A function has 2 GB, so a fifth waits until one ends. It has read the pointer by then, and answers from that release. Until it has a place it reads nothing more, and if its client leaves, it ends at once. There is no limit on how many wait or for how long. No other route waits.
 
 **Cancellation.** After the client leaves, no further statement or file read starts, and the answer is the usual 503. The signal is also passed to the catalog client, so a driver that can cancel a statement should. If it can't, the request still ends, but the statement may run on.
 
@@ -162,7 +162,11 @@ const app = createReaderApp({ reader: nativeReader(client, root), loadPolicyConf
 await app.request("/api/health");
 ```
 
-`nativeReader(client, root, { open })` reads the files from another place. `open` has the type of `readFrom` in `release-files.ts` and must make the same checks: the file's size, that it belongs to the release, exact lengths, and the signal.
+`nativeReader(client, root, { open })` reads the files from another place. `open` has the type of `readFrom` in `release-files.ts` and must make the same checks: the file's size, that it belongs to the release, exact lengths, and the signal. For a store on a network there are three more rules:
+
+- It gives up after a set time. A file read has no limit of its own, and one that never ends keeps its place for good.
+- It throws `ReleaseUnavailableError` for whatever goes wrong there. Any other error of a client library is a 500 instead of a 503.
+- It can take the size from the `Content-Range` of its first answer. Asking for the size first is one more request for each file.
 
 Pack beforehand in another process: `pnpm tsx src/cli/native-packer.ts <data directory> <release root>` prints the digest. The snapshot needs a `financial-aid-lookups.json`, which can be `{}`. For the next release pass the active publication ID instead of `null`. For a rollback also pass a new ID as the fifth argument.
 
@@ -170,9 +174,9 @@ Pack beforehand in another process: `pnpm tsx src/cli/native-packer.ts <data dir
 
 Commit `2cc9ebd` on the December 2026 snapshot (24,340,345 rates, 26 hospitals, 209,276 codes), locally on a Mac with Postgres 18.7 and the `pg` driver over TCP:
 
-- **Same answers.** All 2,646 requests had the same status, headers and body from both readers: every one of the 546 cohorts that pass the policy, strict and with one field relaxed; RC 250 for all 114 pairs of payer and line of business, strict and fully relaxed; 300 other pairs of code and payer; catalog, sources, briefs and errors. So had 947 more comparisons, on codes of every kind, in which only the code set may differ. Every code's counts, and each file's count, sum, lowest and highest price for it, were also compared in SQL.
+- **Same answers.** All 2,646 requests had the same status, headers and body from both readers: every one of the 546 cohorts that pass the policy, strict and with one field relaxed; RC 250 for all 114 pairs of payer and line of business, strict and fully relaxed; 300 other pairs of code and payer; catalog, sources, briefs and errors. So had 947 more comparisons, on codes of every kind, in which only the code set may differ, and 972 under catch-all codes. Every code's counts, and each file's count, sum, lowest and highest price for it, were also compared in SQL.
 - **Size.** 731 MB of files and 46 MB of Postgres, so three copies take 2.2 GB and about 0.14 GB.
-- **Memory.** At most 0.76 GB with four requests at once, RC 250 fully relaxed, and 0.82 GB while answering all 2,646.
+- **Memory.** At most 0.76 GB with four requests at once, RC 250 fully relaxed, 1.50 GB with the largest provenance requests beside them (above), and 0.82 GB while answering all 2,646.
 - **Speed.** Medians in ms, with the 95th percentile in brackets, over 5 to 160 requests. DuckDB has its default settings. The readers took turns, alone on the Mac. No answer is cached; "different" means that no request in a round repeats another.
 
   | Request | DuckDB, one at a time | New | DuckDB, four at once | New |
@@ -191,9 +195,13 @@ Commit `2cc9ebd` on the December 2026 snapshot (24,340,345 rates, 26 hospitals, 
 ## Before hosting
 
 - **Publish over a TCP connection.** Loading a release sends its catalog in one parameter, 46 MB for Philadelphia. An HTTP driver may limit the size of a request.
-- **`search.json` may be stored compressed.** It is 13.9 MB for Philadelphia. Its size and hash are of the bytes after decompression, so R2 can hold it compressed without another format, if whatever reads it hands over the decompressed bytes.
+- **`search.json` may be stored compressed.** It is 13.9 MB for Philadelphia. Its size and hash are of the bytes after decompression, so R2 can hold it compressed without another format, if whatever reads it hands over the decompressed bytes. The size it checks is the decompressed one, not R2's `Content-Length`, and it stops decompressing at the limit for a JSON file. The files that are read by range must not be compressed.
 - **Separate rights.** The reader's database role needs only `SELECT` on the four `native_` tables, and its R2 key only read. The publisher has a role and a key of its own.
 - **One writer.** Only the publisher's role may write to the four tables, and only through `loadNative` and `activateNative`. A row that someone adds by hand while a release is being published isn't noticed then. Afterwards the reader answers 503 for the codes it affects.
+- **Upload, confirm, admit.** `admitNative` checks the files under the root it is given, but requests will read the copy in R2. So the publisher uploads first, confirms each object's size and SHA-256 there, and only then admits. Otherwise a cut-off upload becomes active and answers 503.
+- **Cancellation has to be turned on.** Vercel passes on that a client has left only with `"supportsCancellation": true` for the function in `vercel.json`. Without it a comparison that nobody waits for keeps its place. Check once, hosted, that a dropped request frees it.
+- **One Postgres version.** CI uses 16. Choose Neon's version and use it in CI too.
+- **The way back** is the previous native release. DuckDB is one only after a hosted build with the real snapshot has worked ([large functions](vercel-deployment.md)).
 - **Synthetic by default.** The publish command, which doesn't exist yet, must refuse a release that isn't synthetic unless an explicit flag allows it.
 - **A new policy or format version** needs a new release, published together with the deploy. Rolling back past it needs the older deploy too.
 - **Packing a loaded snapshot again** with another result needs a new snapshot ID. The catalog refuses other bytes under an ID it has.
