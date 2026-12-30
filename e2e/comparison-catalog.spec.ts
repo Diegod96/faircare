@@ -860,6 +860,7 @@ apiTest(
     await expect(nothing).toContainText("or widen the match");
     await button.click();
     await expect(summary(page)).toContainText("May differ: which fees are included");
-    await expect(rated(page).getByText("$900.00", { exact: true })).toBeVisible();
+    // Two hospitals share the one price file that matches.
+    await expect(rated(page).getByText("$900.00", { exact: true })).toHaveCount(2);
   },
 );
