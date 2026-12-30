@@ -194,12 +194,24 @@ mapTest(
     await chart.getByRole("button", { name: `${south}: median` }).press("Enter");
     await expect(file(south)).toHaveAttribute("aria-pressed", "true");
 
-    // Any other hospital still has its own pin and card.
-    await map.getByRole("button", { name: /Summit.*Median published rate/ }).click();
-    await expect(radio("Summit Regional")).toBeChecked();
-    await expect(pin).toHaveAttribute("aria-pressed", "false");
-    await expect(files).toHaveCount(0);
-    await expect(map.locator(".maplibregl-popup")).toContainText("Summit");
+    // Any other hospital still has its own pin and card, from the list and by its pin. The pin is
+    // clicked while nothing is selected: on a small map the card of one hospital covers others.
+    const summit = map.getByRole("button", { name: /Summit.*Median published rate/ });
+    const onlySummit = async () => {
+      await expect(radio("Summit Regional")).toBeChecked();
+      await expect(summit).toHaveAttribute("aria-pressed", "true");
+      await expect(pin).toHaveAttribute("aria-pressed", "false");
+      await expect(files).toHaveCount(0);
+      await expect(map.locator(".maplibregl-popup")).toContainText("Summit");
+    };
+    await radio("Summit Regional").click();
+    await onlySummit();
+    await page.reload();
+    await map.scrollIntoViewIfNeeded();
+    await pin.click();
+    await expect(files.getByRole("button")).toHaveCount(2);
+    await summit.click();
+    await onlySummit();
   },
 );
 
