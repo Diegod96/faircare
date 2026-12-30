@@ -313,7 +313,7 @@ const INTACT_SQL = `(SELECT r.snapshot_id = $2
     AND encode(sha256(convert_to(r.manifest, 'UTF8')), 'hex') = r.digest
     AND (SELECT ${NODES_DIGEST_SQL}
       FROM (SELECT * FROM native_nodes WHERE native_nodes.digest = $1 FOR SHARE) n) = $3
-  FROM (SELECT * FROM native_releases WHERE digest = $1 FOR SHARE) r)`;
+  FROM (SELECT * FROM native_releases WHERE native_releases.digest = $1 FOR SHARE) r)`;
 
 /**
  * Publishes a loaded release, or rolls back to one: checks the stored rows, moves the pointer and

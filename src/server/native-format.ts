@@ -320,7 +320,7 @@ export function buildTree(entries: readonly CodeEntry[]) {
   }
 }
 
-/** Of rows in key order. `NODES_DIGEST_SQL` computes the same from what Postgres stores. */
+/** Of rows in key order. `NODES_DIGEST_SQL` computes the same from stored rows, named `n`. */
 export const nodesDigest = (nodes: readonly CatalogNode[]) =>
   sha256Hex(
     nodes
@@ -331,9 +331,9 @@ export const nodesDigest = (nodes: readonly CatalogNode[]) =>
       .join(""),
   );
 export const NODES_DIGEST_SQL = `encode(sha256(convert_to(string_agg(encode(sha256(convert_to(
-  level || '|' || octet_length(code_type) || '|' || octet_length(billing_code) || '|'
-    || code_type || billing_code || body, 'UTF8')), 'hex'), ''
-  ORDER BY level, code_type, billing_code), 'UTF8')), 'hex')`;
+  n.level || '|' || octet_length(n.code_type) || '|' || octet_length(n.billing_code) || '|'
+    || n.code_type || n.billing_code || n.body, 'UTF8')), 'hex'), ''
+  ORDER BY n.level, n.code_type, n.billing_code), 'UTF8')), 'hex')`;
 
 /**
  * The path of nodes to each code in $2, for release $1 with $3 levels. Rows that are too large, one
@@ -347,7 +347,7 @@ FROM (
   CROSS JOIN generate_series(0, $3::integer - 1) AS l(level)
   CROSS JOIN LATERAL (
     SELECT * FROM native_nodes
-    WHERE digest = $1::text AND native_nodes.level = l.level
+    WHERE native_nodes.digest = $1::text AND native_nodes.level = l.level
       AND (native_nodes.code_type, native_nodes.billing_code)
         <= (k.code_type COLLATE "C", k.billing_code COLLATE "C")
     ORDER BY native_nodes.code_type DESC, native_nodes.billing_code DESC LIMIT 1
