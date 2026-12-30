@@ -191,6 +191,7 @@ Commit `ce1ad5b` on the December 2026 snapshot (24,340,345 rates, 26 hospitals, 
 ## Before hosting
 
 - **Publish over a TCP connection.** Loading a release sends its catalog in one parameter, 46 MB for Philadelphia. An HTTP driver may limit the size of a request.
+- **`search.json` may be stored compressed.** It is 13.9 MB for Philadelphia. Its size and hash are of the bytes after decompression, so R2 can hold it compressed without another format, if whatever reads it hands over the decompressed bytes.
 - **Separate rights.** The reader's database role needs only `SELECT` on the four `native_` tables, and its R2 key only read. The publisher has a role and a key of its own.
 - **One writer.** Only the publisher's role may write to the four tables, and only through `loadNative` and `activateNative`. A row that someone adds by hand while a release is being published isn't noticed then. Afterwards the reader answers 503 for the codes it affects.
 - **Synthetic by default.** The publish command, which doesn't exist yet, must refuse a release that isn't synthetic unless an explicit flag allows it.
