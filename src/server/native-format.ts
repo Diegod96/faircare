@@ -19,6 +19,7 @@ import { PolicyLookupFailureSchema } from "./policy-lookups.js";
 import {
   all,
   checkAbort,
+  decode,
   type Location,
   parseLines,
   readFrom,
@@ -405,7 +406,7 @@ export async function readJson<K extends keyof NativeJson>(
   name: K,
 ): Promise<NativeJson[K]> {
   const data = await readVerified(location, name, manifest.files[name], open);
-  const value = parseJson(data.toString("utf8"));
+  const value = parseJson(decode(data));
   if (!NATIVE_JSON[name].safeParse(value).success) {
     throw new ReleaseUnavailableError("A release file has the wrong shape");
   }

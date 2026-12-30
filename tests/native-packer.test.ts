@@ -438,6 +438,27 @@ describe("verifyNative", () => {
           for (const type of types) if (type[0] === "CPT") type[0] = "CPU";
         }),
     ],
+    [
+      "a block of text that is not UTF-8",
+      "not valid",
+      (dir) => {
+        // One byte for another, so that only its meaning changes.
+        const path = join(dir, "lists.ndjson");
+        const data = readFileSync(path);
+        data[data.indexOf("facility")] = 0xff;
+        writeFileSync(path, data);
+      },
+    ],
+    [
+      "a file of text that is not UTF-8",
+      "not valid",
+      (dir) => {
+        const path = join(dir, "sources.json");
+        const data = readFileSync(path);
+        data[data.indexOf("Synthetic")] = 0xff;
+        writeFileSync(path, data);
+      },
+    ],
   ])("rejects %s, although every hash is right", async (_, message, edit) => {
     const { root } = copy();
     await expect(verifyNative(root, deriveNative(root, DIGEST, edit))).rejects.toThrow(message);

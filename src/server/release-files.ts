@@ -1,4 +1,5 @@
 /** Verified reads of immutable release files and sanitized catalog calls, shared by the readers that use Postgres. No DuckDB. */
+import { isUtf8 } from "node:buffer";
 import { constants } from "node:fs";
 import { lstat, open, realpath } from "node:fs/promises";
 import { join } from "node:path";
@@ -116,10 +117,17 @@ export async function all<T extends readonly unknown[]>(work: T) {
   return Promise.all(work);
 }
 
+/** Decoding alone would quietly replace whatever is not UTF-8. */
+export function decode(data: Buffer) {
+  if (!isUtf8(data)) throw new ReleaseUnavailableError("Release text is not valid UTF-8");
+  return data.toString("utf8");
+}
+
 /** JSON escapes newlines inside strings, so every raw one ends a row. */
 export function parseLines(data: Buffer): unknown[] {
+  const text = decode(data);
   try {
-    return JSON.parse(`[${data.toString("utf8").trimEnd().replaceAll("\n", ",")}]`);
+    return JSON.parse(`[${text.trimEnd().replaceAll("\n", ",")}]`);
   } catch {
     throw new ReleaseUnavailableError("Release rows are not valid JSON");
   }
