@@ -775,6 +775,8 @@ describe("drug billing selection", () => {
 // The five frozen consumer states
 // ---------------------------------------------------------------------------------------------
 
+/** What the widest match answers when it does find a price. */
+const wider = () => comparison({ price_cohort_n: 1, hospitals: [hospital("990101", 1000)] });
 const view = (c: ComparisonResult, query: CompareParams = IBX, extra = {}) =>
   html(
     createElement(ComparisonView, {
@@ -784,6 +786,7 @@ const view = (c: ComparisonResult, query: CompareParams = IBX, extra = {}) =>
       onSelect: noop,
       onReset: noop,
       onTryRelaxed: noop,
+      widest: wider(),
       ...extra,
     }),
   );
@@ -846,6 +849,24 @@ describe("frozen consumer states", () => {
     expect(relaxed(["methodology"])).not.toContain("widen the match");
     // Everything that left a rate out may already differ, though other things may not yet.
     expect(relaxed(["methodology", "setting"])).toContain("Try another option.");
+  });
+
+  it("State 1: promises nothing until a wider match is known to have a price", () => {
+    const without = (...reasons: string[]) =>
+      comparison({ excluded_counts: reasons.map((reason) => ({ reason, count: 1 })) });
+    const payer = "payer_canonical_mismatch";
+    const c = without("billing_class_mismatch", payer);
+    const said = (widest?: ComparisonResult) => text(view(c, IBX, { widest }));
+    const offer = /widen the match|don't match exactly/;
+    expect(said(wider())).toMatch(offer);
+    expect(said()).toContain("No published rates met the comparison rules");
+    expect(said()).not.toMatch(offer);
+    // Rates that also belong to another insurance count under the first rule they fail.
+    const none = said(without(payer));
+    expect(none).toContain("Try another insurance.");
+    expect(none).not.toMatch(offer);
+    // A file that belongs to no hospital has no price to show either.
+    expect(said({ ...without(payer), price_cohort_n: 1 })).not.toMatch(offer);
   });
 
   it("State 1: names the insurance when that alone left every rate out", () => {

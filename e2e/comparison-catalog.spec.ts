@@ -751,3 +751,115 @@ for (const between of ["a reload", "a saved comparison"] as const) {
     },
   );
 }
+
+/** Payer A has a facility and a professional rate for the stay. Payer B has anesthesia only. */
+function twoPayers() {
+  const change = (item: string, changes: Record<number, string>) => {
+    const row = fixtureRates.find((r) => r[1] === item) ?? [];
+    return row.map((value, i) => changes[i] ?? value) as (typeof fixtureRates)[number];
+  };
+  return withRates([
+    ...fixtureRates,
+    change("I7", { 0: "R20", 2: "professional" }),
+    change("I3", { 0: "R21", 6: "synthetic_payer_b" }),
+  ]);
+}
+const chooseStayWithPayerB = async (page: Page) => {
+  await procedure(page).selectOption("MS-DRG|001");
+  await insurance(page).selectOption({ label: "Synthetic Payer B (Commercial)" });
+};
+const nothingMatched = (page: Page) => page.locator('[data-state="zero-results"]');
+const widen = (page: Page) =>
+  page.getByRole("button", { name: "Include prices that don't match exactly" });
+
+apiTest(
+  "names the insurance when every rate belongs to another one, whatever else differs",
+  async ({ page, baseURL, buildSnapshot }) => {
+    const app = await buildSnapshot("synthetic-two-payers", twoPayers());
+    await serveFrom(page, baseURL, () => app);
+    await page.goto("/");
+    await expect(summary(page)).toContainText("Median $1,100.00");
+    await chooseStayWithPayerB(page);
+    await expect(nothingMatched(page)).toContainText(
+      "No hospital price file has a price for this insurance and this procedure. Try another insurance.",
+    );
+    await expect(nothingMatched(page)).not.toContainText("widen the match");
+    await expect(widen(page)).toHaveCount(0);
+  },
+);
+
+apiTest(
+  "offers to widen the match only once a wider match is known to have a price",
+  async ({ page, baseURL, buildSnapshot }) => {
+    const app = await buildSnapshot("synthetic-two-payers", twoPayers());
+    const comparisons = await serveFrom(page, baseURL, () => app);
+    let answer = () => {};
+    let mode: "hold" | "fail" | "answer" = "hold";
+    const wider = () => comparisons.filter((q) => q.get("tier") === "relaxed");
+    const asked: string[] = [];
+    await page.route(
+      (url) => apiAt(baseURL)(url) && url.searchParams.get("tier") === "relaxed",
+      async (route) => {
+        asked.push(route.request().url());
+        if (mode === "hold")
+          await new Promise<void>((resolve) => {
+            answer = resolve;
+          });
+        if (mode === "fail") await route.fulfill({ status: 503, json: { error: "failed" } });
+        else await route.fallback();
+      },
+    );
+    const nothing = nothingMatched(page);
+    const button = widen(page);
+    const promise = /widen the match|also tick/;
+    await page.goto("/");
+    await expect(summary(page)).toContainText("Median $1,100.00");
+    await chooseStayWithPayerB(page);
+    await expect(nothing).toContainText("No published rates met the comparison rules");
+    await expect.poll(() => asked.length).toBe(1);
+    await expect(nothing).not.toContainText(promise);
+    await expect(button).toHaveCount(0);
+
+    mode = "answer";
+    answer();
+    await expect(nothing).toContainText(
+      "No hospital price file has a price for this insurance and this procedure. Try another insurance.",
+    );
+    await expect(nothing).not.toContainText(promise);
+    await expect(button).toHaveCount(0);
+    expect(wider()).toHaveLength(1);
+    expect(asked).toHaveLength(1);
+
+    // A failed question leaves the offer out and the rest of the page as it is.
+    mode = "fail";
+    await page.reload();
+    await expect.poll(() => asked.length).toBe(2);
+    await expect(nothing).toContainText("Try another option.");
+    await expect(nothing).not.toContainText(promise);
+    await expect(button).toHaveCount(0);
+    await expect(page.getByRole("alert").filter({ hasNotText: "The map" })).toHaveCount(0);
+    await expect(insurance(page).locator("option:checked")).toHaveText(
+      "Synthetic Payer B (Commercial)",
+    );
+
+    // Payer A's professional rate can be widened to, so there the offer appears and works.
+    mode = "answer";
+    await insurance(page).selectOption({ label: "Synthetic Payer A (Commercial)" });
+    await expect(summary(page)).toContainText("$75,000.00");
+    expect(asked).toHaveLength(2);
+    const setting = page.getByRole("combobox", { name: "Care setting" });
+    await procedure(page).selectOption("CPT|00100");
+    await expect(summary(page)).toContainText("Median $1,100.00");
+    await expect(setting).toHaveValue("outpatient");
+    expect(asked).toHaveLength(2);
+    await page.getByText("Billing and quality filters").click();
+    await page
+      .getByRole("combobox", { name: "Which fees are included" })
+      .selectOption("professional");
+    await insurance(page).selectOption({ label: "Synthetic Payer B (Commercial)" });
+    await expect(nothing).toContainText("or widen the match");
+    await button.click();
+    await expect(summary(page)).toContainText("May differ: which fees are included");
+    await expect(rated(page).getByText("$900.00", { exact: true })).toBeVisible();
+  },
+);

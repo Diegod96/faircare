@@ -210,29 +210,35 @@ export function SummaryChips({ comparison: c }: { comparison: ComparisonResult }
   );
 }
 
+/** What a wider match could still let differ, by what left rates out. */
+const wideningFields = (c: ComparisonResult) =>
+  COMPARABILITY_POLICY_V1.relaxable_fields.filter(
+    (field) =>
+      !c.relaxed_dimensions.includes(field) &&
+      c.excluded_counts.some(({ reason, count }) => count > 0 && reason === `${field}_mismatch`),
+  );
+
 /** States 1–3: nothing to show, a single price source, or a single rated hospital. */
 export function CohortStateNotice(props: {
   comparison: ComparisonResult;
   /** The price type asked for, when no file has one for this procedure under any filter. */
   missingPriceType?: string | null;
+  /** The same comparison with everything relaxed. Without it, nobody knows if widening helps. */
+  widest?: ComparisonResult;
   onReset?: () => void;
   onTryRelaxed?: (field: RelaxableField) => void;
 }) {
-  const c = props.comparison;
-  const excluded = c.excluded_counts.filter((e) => e.count > 0);
+  const { comparison: c, widest } = props;
+  const canWiden = !!widest && hasHospitals(widest);
+  // A rate counts under the first rule it fails. Only the widest match shows what else it fails.
+  const { excluded_counts } = widest && !canWiden ? widest : c;
+  const excluded = excluded_counts.filter((e) => e.count > 0);
   const unmatched = c.price_cohort_n;
   // Package prices are never comparable, so a wider match can't bring them in.
   const packageOnly =
     unmatched === 0 && excluded.length > 0 && excluded.every((e) => e.reason === "package_item");
   const missing = unmatched === 0 && !packageOnly && props.missingPriceType;
-  // A wider match can only bring in rates that were left out over something it lets differ.
-  const widening = missing
-    ? []
-    : COMPARABILITY_POLICY_V1.relaxable_fields.filter(
-        (field) =>
-          !c.relaxed_dimensions.includes(field) &&
-          excluded.some(({ reason }) => reason === `${field}_mismatch`),
-      );
+  const widening = missing || !canWiden ? [] : wideningFields(c);
   // How a rate was set changes the least about what is paid for, so that goes first if it can help.
   const firstWider = widening.find((field) => field === "methodology") ?? widening[0];
   const otherInsurance = excluded.filter(
@@ -333,6 +339,7 @@ export function ComparisonView(props: {
   comparison: ComparisonResult;
   query: CompareParams;
   missingPriceType?: string | null;
+  widest?: ComparisonResult;
   selectedKey: string | null;
   onSelect: (key: string) => void;
   sourceFor?: HospitalResult | null;
@@ -410,6 +417,7 @@ export function ComparisonView(props: {
       <CohortStateNotice
         comparison={c}
         missingPriceType={props.missingPriceType}
+        widest={props.widest}
         onReset={props.onReset}
         onTryRelaxed={props.onTryRelaxed}
       />
@@ -803,6 +811,32 @@ export function App() {
           (h) => hospitalKey(h) === resultSelection.source,
         )
       : null;
+  const missingPriceType =
+    displayed &&
+    proc &&
+    sameProcedure(proc, displayed.query) &&
+    !proc.available_amount_bases.includes(displayed.query.amount_basis)
+      ? formatAmountBasis(displayed.query.amount_basis)
+      : null;
+  // Before the page offers to widen a match that shows nothing, it asks whether that would help.
+  const widestQuery = displayed &&
+    !hasHospitals(displayed.data) &&
+    !missingPriceType &&
+    wideningFields(displayed.data).length > 0 && {
+      ...displayed.query,
+      tier: "relaxed" as const,
+      relaxed_dimensions: [...COMPARABILITY_POLICY_V1.relaxable_fields],
+    };
+  // Not under "compare": a failure here must not hide the page.
+  const widest = useQuery({
+    queryKey: ["widest", ...(widestQuery ? compareQueryKey(widestQuery, snapshotId) : [])],
+    queryFn:
+      widestQuery && canAct
+        ? ({ signal }) => fetchComparison(widestQuery, signal, snapshotId)
+        : skipToken,
+    retry: false,
+    staleTime: Number.POSITIVE_INFINITY,
+  });
   const refresh = () => {
     queryClient.resetQueries({ queryKey: BASE_CATALOG_KEY, exact: true });
     health.refetch();
@@ -1098,13 +1132,8 @@ export function App() {
               comparison={displayed.data}
               procedureName={procedureName}
               query={displayed.query}
-              missingPriceType={
-                proc &&
-                sameProcedure(proc, displayed.query) &&
-                !proc.available_amount_bases.includes(displayed.query.amount_basis)
-                  ? formatAmountBasis(displayed.query.amount_basis)
-                  : null
-              }
+              missingPriceType={missingPriceType}
+              widest={widest.data?.data}
               actions={
                 <ComparisonActions
                   key={displayedKey}
