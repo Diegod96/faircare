@@ -2,7 +2,7 @@ import { compareText } from "./compare-text.js";
 import type { AmountBasis } from "./ingest-schemas.js";
 import {
   billingScopeNote,
-  isDrugCode,
+  namesDrug,
   COMPARABILITY_POLICY_V1 as POLICY,
   unrankedPrices,
 } from "./policy.js";
@@ -186,9 +186,9 @@ export function buildBriefClaims(
   // The cohort also counts price files matched to no hospital, which the comparison can't show.
   const matched = new Set(all.map((h) => h.mrf_id)).size;
   const unmatched = n - matched;
-  // With any code set accepted, a code that is no drug itself can cover several.
+  // With any code set accepted, a code that names no drug itself can cover several.
   const mixesDrugs =
-    comparison.relaxed_dimensions.includes("code_set_signature") && !isDrugCode(query);
+    comparison.relaxed_dimensions.includes("code_set_signature") && !namesDrug(query);
   const basis = BASIS_LABEL[query.amount_basis];
   const code = `${query.code_type} ${query.billing_code}`;
   type ClaimInput = Omit<BriefClaim, "source" | "ccn" | "mrf_id" | "requires"> &

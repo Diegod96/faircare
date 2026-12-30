@@ -1240,6 +1240,7 @@ describe("Phase 3 normalizer code hygiene", () => {
       ["short NDC 1 EA", { code: "61100001", type: "NDC" }, "1", "EA"],
       ["real 2.5 ML", { code: "45385", type: "CPT" }, "2.5", "ML"],
       ["J-code 1 EA", { code: "J0171", type: "HCPCS" }, "1", "EA"],
+      ["lower-case J-code 1 EA", { code: "j0171", type: "HCPCS" }, "1", "EA"],
       ["FDA NDC 1 EA", { code: "00002-0800-01", type: "NDC" }, "1", "EA"],
     ];
     for (const [description, code, drugUnit, drugType] of cases) {
@@ -1265,6 +1266,7 @@ describe("Phase 3 normalizer code hygiene", () => {
       "short NDC 1 EA": [null, null],
       "real 2.5 ML": ["2.5", "ML"],
       "J-code 1 EA": ["1", "EA"],
+      "lower-case J-code 1 EA": ["1", "EA"],
       "FDA NDC 1 EA": ["1", "EA"],
     });
   });
