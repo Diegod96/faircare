@@ -193,7 +193,10 @@ async function* streamRows(conn: DuckDBConnection, sql: string): AsyncGenerator<
   }
 }
 
-/** Refuses columns whose type would make JavaScript and DuckDB compare their values differently. */
+/**
+ * Refuses columns whose type would make JavaScript and DuckDB compare their values differently.
+ * Queries find a column whatever its capitals, so this does too.
+ */
 async function checkColumns(conn: DuckDBConnection) {
   for (const [table, columns] of Object.entries(PARQUET_TABLE_COLUMNS)) {
     const found = await rows<{ column_name: string; column_type: string }>(
@@ -201,7 +204,7 @@ async function checkColumns(conn: DuckDBConnection) {
       `DESCRIBE SELECT * FROM ${table}`,
     );
     for (const { column_name, column_type } of found) {
-      const expected = columns[column_name];
+      const expected = columns[column_name.toLowerCase()];
       if (expected !== undefined && expected !== column_type) {
         throw new Error(`${table}.${column_name} is ${column_type}, not ${expected}`);
       }

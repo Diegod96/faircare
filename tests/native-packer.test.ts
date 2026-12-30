@@ -289,6 +289,19 @@ describe("packNative", () => {
     expect(readdirSync(root)).toEqual([]);
   });
 
+  it("rejects amounts with fractions of a cent, however their column is capitalized", async () => {
+    const snapshot = await snapshotWith({
+      rates: `SELECT * RENAME (amount_usd AS AMOUNT_USD) FROM (
+        SELECT * REPLACE (CASE WHEN item_id = 'N3' THEN 85.005 ELSE amount_usd END::DECIMAL(15,3)
+          AS amount_usd) FROM rates)`,
+    });
+    const root = temp();
+    await expect(packSmall(snapshot, root)).rejects.toThrow(
+      "rates.AMOUNT_USD is DECIMAL(15,3), not DECIMAL(14,2)",
+    );
+    expect(readdirSync(root)).toEqual([]);
+  });
+
   it("rejects prices that do not match the catalog lists receipt", async () => {
     const dir = temp();
     cpSync(SNAPSHOT_DIR, dir, { recursive: true });
