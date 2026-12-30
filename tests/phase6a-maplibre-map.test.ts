@@ -274,6 +274,20 @@ describe("HospitalMap", () => {
     expect(offline.match(/<button type="button" aria-pressed=/g)).toHaveLength(4);
   });
 
+  it("tells the price files of one hospital apart in the fallback list and summary", () => {
+    const c = cohort(false);
+    const [first] = c.hospitals as [HospitalResult];
+    const files = ["North", "South"].map((campus) => ({
+      ...first,
+      mrf_id: campus,
+      campus_names: [`${campus} Campus`],
+    }));
+    const out = map({ ...c, hospitals: files }, "South:990101", { initialStatus: "offline" });
+    for (const campus of ["North", "South"])
+      expect(text(out)).toContain(`${first.hospital_name} (${campus} Campus)`);
+    expect(text(out)).toContain(`${first.hospital_name} (South Campus), Synthetic Health`);
+  });
+
   it("names no winner when confidence intervals overlap", () => {
     const c = cohort(true);
     expect(c.quality_distinguishable).toBe(false);

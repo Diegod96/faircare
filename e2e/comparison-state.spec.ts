@@ -589,3 +589,58 @@ test("typing stores the search once it pauses and never listens for links again"
   expect(after.stored).toHaveLength(before.stored.length + 1);
   expect(after.listeners).toBe(1);
 });
+
+test("Back and reload bring back a drug that waits for its quantity, and the open question", async ({
+  page,
+}) => {
+  const procedure = page.getByRole("combobox", { name: "Procedure", exact: true });
+  const billing = page.getByRole("combobox", { name: "Drug billing unit and type" });
+  const fees = page.getByRole("combobox", { name: "Which fees are included" });
+  const measure = page.getByRole("combobox", { name: "CMS quality measure" });
+  const summary = page.getByRole("list", { name: "Comparison summary" });
+  await expect(summary).toContainText("Median $1,100.00");
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await procedure.selectOption(`NDC|${ndc}`);
+  await page.getByRole("searchbox").fill("injectable");
+  await expect.poll(() => page.evaluate(() => JSON.stringify(history.state))).toContain("inject");
+  const drugRequests: string[] = [];
+  page.on("request", (r) => /\/api\/compare.*00002/.test(r.url()) && drugRequests.push(r.url()));
+  const waits = async () => {
+    await expect(procedure).toHaveValue(`NDC|${ndc}`);
+    await expect(billing).toHaveValue("");
+    await expect(billing.getByRole("option")).toHaveText([
+      "Choose a billing unit and type",
+      "1 ML",
+      "10 ML",
+    ]);
+    await expect(page.getByText("Choose the billing unit and type to compare")).toBeVisible();
+    await expect(page.getByRole("searchbox")).toHaveValue("injectable");
+    await expect(fees).toHaveValue("facility");
+    await expect(measure).toHaveValue(/^PSI_90/);
+    await expect(summary).toHaveCount(0);
+    for (const name of ["Save", "Share"])
+      await expect(page.getByRole("button", { name, exact: true })).toHaveCount(0);
+    expect(new URL(page.url()).hash).toBe("");
+    expect(drugRequests).toEqual([]);
+  };
+  await page.getByText("Billing and quality filters").click();
+  await waits();
+
+  await page.getByText("Saved comparisons (1)", { exact: true }).click();
+  await page.getByRole("list", { name: "Saved comparisons" }).getByRole("link").click();
+  await expect(summary).toContainText("Median $1,100.00");
+  await page.goBack();
+  await waits();
+  await page.goForward();
+  await expect(summary).toContainText("Median $1,100.00");
+  await page.goBack();
+  await waits();
+  await page.reload();
+  await page.getByText("Billing and quality filters").click();
+  await waits();
+
+  await billing.selectOption({ label: "10 ML" });
+  await expect(page.getByText("$45.00", { exact: true }).first()).toBeVisible();
+  // Choosing keeps the person where they are.
+  await expect(page.locator("#results-heading")).not.toBeFocused();
+});

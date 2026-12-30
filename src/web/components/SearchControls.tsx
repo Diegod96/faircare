@@ -30,8 +30,10 @@ import {
   formatReportingPeriod,
   formatSetting,
   hasSupportedBasis,
+  isBillingOffered,
   isPayerOffered,
   isReadyToCompare,
+  type PagePick,
   type Procedure,
   relaxableChoice,
   type SearchParams,
@@ -40,6 +42,9 @@ import {
   syncParamsForPayer,
   syncParamsForProcedure,
 } from "../format.js";
+
+const goneFromData = (choice: string) =>
+  `The updated data has no prices for ${choice}. Choose another option to see prices.`;
 
 const procKey = (p: Pick<Procedure, "code_type" | "billing_code">) =>
   `${p.code_type}|${p.billing_code}`;
@@ -82,7 +87,12 @@ function WrappingSelect({ label, ...props }: ComponentProps<"select"> & { label:
 /** The most procedures one catalog answer holds, so there may be more. */
 const CATALOG_LIMIT = 25;
 
-type ApplyInterpreted = (proc: Procedure | undefined, params: SearchParams) => void;
+type ApplyInterpreted = (
+  proc: Procedure | undefined,
+  params: SearchParams,
+  /** What the person's own words chose. */
+  field?: PagePick,
+) => void;
 
 const MODE_NOTE: Record<QueryInterpretResponse["mode"], string> = {
   ai: "Suggested by the AI helper from your words. Hospitals publish prices. CMS supplies quality ratings.",
@@ -181,7 +191,13 @@ export function InterpretConfirmationPanel(props: {
           <button
             type="button"
             className="btn-primary"
-            onClick={() => props.onApply(candidate, next)}
+            onClick={() =>
+              props.onApply(
+                candidate,
+                next,
+                payer ? "insurance" : amount_basis ? "price" : undefined,
+              )
+            }
           >
             Apply these filters
           </button>
@@ -303,8 +319,8 @@ function PlainLanguageHelper(props: {
           catalog={props.catalog}
           params={props.params}
           selectedProc={props.selectedProc}
-          onApply={(proc, next) => {
-            props.onApply(proc, next);
+          onApply={(...applied) => {
+            props.onApply(...applied);
             suggestRef.current?.focus();
             interpret.reset();
           }}
@@ -332,7 +348,8 @@ export function SearchControls(props: {
   selectedProc: Procedure | undefined;
   onSelectProc: (p: Procedure) => void;
   params: SearchParams;
-  onChange: (p: SearchParams, field?: "billing" | "measure") => void;
+  /** With the one choice the person made, if the page also makes that one itself. */
+  onChange: (p: SearchParams, field?: PagePick | "measure") => void;
   /** Enables the plain-language helper; called only after the patient clicks Apply. */
   onApplyInterpreted?: ApplyInterpreted;
   ai?: AiStatus | null;
@@ -395,6 +412,8 @@ export function SearchControls(props: {
   const localSearchRef = useRef<HTMLInputElement>(null);
   const searchRef = props.searchInputRef ?? localSearchRef;
   const validPayer = isPayerOffered(p, catalog.payers);
+  // Without its insurance, nothing can be said about a quantity.
+  const validBilling = !validPayer || !isReadyToCompare(p) || isBillingOffered(p, proc);
   const validBasis = AMOUNT_BASES.includes(p.amount_basis);
   const bases = withCurrent(proc?.available_amount_bases ?? [], p.amount_basis).filter(
     (basis): basis is AmountBasis => AMOUNT_BASES.some((value) => value === basis),
@@ -588,7 +607,7 @@ export function SearchControls(props: {
                     const payer = catalog.payers.find(
                       (x) => `${x.payer_canonical}|${x.line_of_business}` === e.target.value,
                     );
-                    if (payer) onChange(syncParamsForPayer(p, payer, proc));
+                    if (payer) onChange(syncParamsForPayer(p, payer, proc), "insurance");
                   }}
                 >
                   {!validPayer && (
@@ -607,9 +626,7 @@ export function SearchControls(props: {
                 </select>
                 {!validPayer && (
                   <p id={`${id}-help`} role="alert" className="text-sm">
-                    The updated data has no prices for{" "}
-                    {formatPayer(p.payer_canonical, p.line_of_business)}. Choose another option to
-                    see prices.
+                    {goneFromData(formatPayer(p.payer_canonical, p.line_of_business))}
                   </p>
                 )}
               </>
@@ -627,7 +644,8 @@ export function SearchControls(props: {
                     value={validBasis ? p.amount_basis : ""}
                     onChange={(e) => {
                       const basis = bases.find((value) => value === e.target.value);
-                      if (basis) onChange(syncParamsForAmountBasis(p, basis, proc, catalog.payers));
+                      if (basis)
+                        onChange(syncParamsForAmountBasis(p, basis, proc, catalog.payers), "price");
                     }}
                   >
                     {!validBasis && (
@@ -705,9 +723,14 @@ export function SearchControls(props: {
                   <select
                     id={id}
                     className="input"
-                    value={isReadyToCompare(p) && drugOptions.length > 0 ? drugBillingKey(p) : ""}
+                    value={
+                      isReadyToCompare(p) && validBilling && drugOptions.length > 0
+                        ? drugBillingKey(p)
+                        : ""
+                    }
                     disabled={drugOptions.length === 0}
-                    aria-describedby={drugChoiceNeeded ? `${id}-help` : undefined}
+                    aria-invalid={!validBilling || undefined}
+                    aria-describedby={drugChoiceNeeded || !validBilling ? `${id}-help` : undefined}
                     onChange={(e) => {
                       const option = drugOptions.find(
                         (pair) => drugBillingKey(pair) === e.target.value,
@@ -720,7 +743,7 @@ export function SearchControls(props: {
                     {drugOptions.length === 0 && (
                       <option value="">No options for these filters</option>
                     )}
-                    {drugOptions.length > 1 && (
+                    {(drugOptions.length > 1 || (drugOptions.length > 0 && !validBilling)) && (
                       <option value="" disabled>
                         Choose a {drugChoice}
                       </option>
@@ -738,6 +761,11 @@ export function SearchControls(props: {
                       className="text-xs text-slate-600 dark:text-slate-300"
                     >
                       Choose the {drugChoice} to compare prices.
+                    </p>
+                  )}
+                  {!validBilling && isReadyToCompare(p) && (
+                    <p id={`${id}-help`} role="alert" className="text-sm">
+                      {goneFromData(formatDrugBilling(p, p.relaxed_dimensions))}
                     </p>
                   )}
                 </>

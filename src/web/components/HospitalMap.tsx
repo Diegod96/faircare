@@ -9,7 +9,7 @@ import { Component, type ReactNode, useEffect, useRef, useState } from "react";
 import type { ComparisonResult, HospitalResult } from "../../shared/schemas.js";
 import { formatDirection, formatQualityScore, publishedAmount, qualityContext } from "../format.js";
 import { useHospitalNavigation } from "./hospitalNavigation.js";
-import { hospitalKey } from "./ParetoChart.js";
+import { hospitalKey, hospitalNames } from "./ParetoChart.js";
 
 export type MapStatus = "ready" | "offline";
 
@@ -52,8 +52,8 @@ const markerKind = (h: HospitalResult): MarkerKind =>
   h.quality?.score_numeric == null ? "unrated" : "rated";
 // Pins sit on the map, which is light in both themes; the key's dots sit on the themed card.
 const KIND_PIN: Record<MarkerKind, string> = {
-  rated: "border-white bg-slate-600",
-  unrated: "border-slate-600 bg-white",
+  rated: "border-white bg-slate-600 text-white",
+  unrated: "border-slate-600 bg-white text-slate-900",
 };
 const KIND_DOT: Record<MarkerKind, string> = {
   rated: "border-slate-600 bg-slate-600 dark:border-slate-300 dark:bg-slate-300",
@@ -99,11 +99,12 @@ function qualityText({ quality }: HospitalResult) {
     : null;
 }
 
-function HospitalSummary({ h, comparison }: { h: HospitalResult; comparison: ComparisonResult }) {
+function HospitalSummary(props: { h: HospitalResult; name: string; comparison: ComparisonResult }) {
+  const { h, comparison } = props;
   return (
     <div className="space-y-1 rounded-lg border border-teal-600 bg-teal-50 p-3 text-sm dark:bg-teal-950">
       <p className="font-semibold">
-        {h.hospital_name}
+        {props.name}
         {h.health_system ? `, ${h.health_system}` : ""}
       </p>
       <p>{publishedAmount(h, comparison)}</p>
@@ -131,12 +132,26 @@ export function HospitalMap({
   const boxRef = useRef<HTMLDivElement>(null);
   const all = [...comparison.hospitals, ...comparison.unrated_hospitals];
   const navigate = useHospitalNavigation(all.map(hospitalKey), selectedKey);
+  const fileNames = hospitalNames(all);
+  const nameOf = (h: HospitalResult) => fileNames[all.indexOf(h)] as string;
   const plottable = getPlottableHospitals(comparison);
+  // One pin per hospital, however many price files it has.
+  const places = [...new Set(plottable.map((h) => h.ccn))].map((ccn) =>
+    plottable.filter((h) => h.ccn === ccn),
+  );
   const bounds = computeMapBounds(plottable);
   const located = new Set(plottable.map((h) => h.ccn));
   const unlocated = new Set(all.filter((h) => !located.has(h.ccn)).map((h) => h.ccn)).size;
   const selected = all.find((h) => hospitalKey(h) === selectedKey);
   const selectedPoint = plottable.find((h) => hospitalKey(h) === selectedKey);
+  // The hospital whose pin was opened to choose a price file, until another choice is made.
+  const [opened, setOpened] = useState<{ ccn: string; selectedKey: string | null } | null>(null);
+  const openCcn = opened?.selectedKey === selectedKey ? opened.ccn : selectedPoint?.ccn;
+  const files = places.find(([h]) => h?.ccn === openCcn) ?? [];
+  const filesRef = useRef<HTMLFieldSetElement>(null);
+  useEffect(() => {
+    if (opened) filesRef.current?.querySelector("button")?.focus();
+  }, [opened]);
   const goOffline = () => setStatus("offline");
 
   // The map's 1.7 MB load only when its box is about to come into view.
@@ -164,6 +179,7 @@ export function HospitalMap({
   // Refit the cohort when bounds change; only pan on an explicit selection change so a retained
   // selectedKey across filter switches never cancels fitBounds.
   useEffect(() => {
+    const bounds: MapBounds | null = JSON.parse(boundsKey);
     const boundsChanged = prevBoundsRef.current !== boundsKey;
     const selectedChanged = prevSelectedRef.current !== selectedKey;
     prevBoundsRef.current = boundsKey;
@@ -183,7 +199,7 @@ export function HospitalMap({
     } else if (selectedChanged && selectedPoint) {
       map.easeTo({ ...motion, center: [selectedPoint.longitude, selectedPoint.latitude] });
     }
-  }, [boundsKey, selectedKey, selectedPoint, bounds]);
+  }, [boundsKey, selectedKey, selectedPoint]);
 
   return (
     <section
@@ -230,12 +246,13 @@ export function HospitalMap({
                 style={{ width: "100%", height: "100%" }}
               >
                 <NavigationControl position="top-right" showCompass={false} />
-                {plottable.map((h) => {
-                  const key = hospitalKey(h);
-                  const isSelected = key === selectedKey;
+                {places.map((place) => {
+                  const [h] = place as [PlottableHospital];
+                  const isSelected = selectedPoint?.ccn === h.ccn;
+                  const several = place.length > 1;
                   return (
                     <Marker
-                      key={key}
+                      key={h.ccn}
                       longitude={h.longitude}
                       latitude={h.latitude}
                       style={{ zIndex: isSelected ? 2 : 1 }}
@@ -244,12 +261,20 @@ export function HospitalMap({
                         type="button"
                         aria-pressed={isSelected}
                         tabIndex={-1}
-                        aria-label={`${h.hospital_name}, ${publishedAmount(h, comparison)}`}
-                        onClick={() => onSelect(key)}
-                        className={`block size-6 rounded-full border-2 shadow ${KIND_PIN[markerKind(h)]} ${
+                        aria-label={`${h.hospital_name}, ${
+                          several ? `${place.length} price files` : publishedAmount(h, comparison)
+                        }`}
+                        onClick={() =>
+                          several
+                            ? setOpened({ ccn: h.ccn, selectedKey })
+                            : onSelect(hospitalKey(h))
+                        }
+                        className={`block size-6 rounded-full border-2 font-semibold text-xs shadow ${KIND_PIN[markerKind(h)]} ${
                           isSelected ? "ring-4 ring-teal-500" : ""
                         }`}
-                      />
+                      >
+                        {several && place.length}
+                      </button>
                     </Marker>
                   );
                 })}
@@ -262,9 +287,7 @@ export function HospitalMap({
                     closeOnClick={false}
                     style={{ zIndex: 3 }}
                   >
-                    <p className="text-sm font-semibold text-slate-900">
-                      {selectedPoint.hospital_name}
-                    </p>
+                    <p className="text-sm font-semibold text-slate-900">{nameOf(selectedPoint)}</p>
                     <p className="text-xs text-slate-900">
                       {publishedAmount(selectedPoint, comparison)}
                     </p>
@@ -274,6 +297,27 @@ export function HospitalMap({
             </MapErrorBoundary>
           )}
         </div>
+      )}
+      {status === "ready" && files.length > 1 && (
+        <fieldset ref={filesRef} className="min-w-0 space-y-2">
+          <legend className="text-sm font-semibold">
+            {files[0]?.hospital_name}, {files.length} price files. Choose one
+          </legend>
+          {files.map((h) => {
+            const key = hospitalKey(h);
+            return (
+              <button
+                key={key}
+                type="button"
+                aria-pressed={key === selectedKey}
+                className="btn-secondary w-full text-left aria-pressed:border-teal-600 aria-pressed:bg-teal-50 dark:aria-pressed:bg-teal-950"
+                onClick={() => onSelect(key)}
+              >
+                {nameOf(h)}, {publishedAmount(h, comparison)}
+              </button>
+            );
+          })}
+        </fieldset>
       )}
       <ul className="flex flex-wrap gap-x-3 gap-y-1 text-xs text-slate-600 dark:text-slate-300">
         <li className="flex items-center gap-1">
@@ -319,7 +363,7 @@ export function HospitalMap({
                       aria-hidden="true"
                       className={`size-3 shrink-0 rounded-full border-2 ${KIND_DOT[markerKind(h)]}`}
                     />
-                    <span className="min-w-0 break-words">{h.hospital_name}</span>
+                    <span className="min-w-0 break-words">{nameOf(h)}</span>
                   </button>
                 </li>
               );
@@ -329,7 +373,9 @@ export function HospitalMap({
         </>
       )}
       <div aria-live="polite">
-        {selected && <HospitalSummary h={selected} comparison={comparison} />}
+        {selected && (
+          <HospitalSummary h={selected} name={nameOf(selected)} comparison={comparison} />
+        )}
       </div>
     </section>
   );

@@ -5,7 +5,17 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
-import { type ReactNode, useEffect, useEffectEvent, useId, useRef, useState } from "react";
+import {
+  memo,
+  type ReactNode,
+  useEffect,
+  useEffectEvent,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { AMOUNT_BASES, COMPARABILITY_POLICY_V1 } from "../shared/policy.js";
 import type {
   ComparisonResult,
@@ -36,10 +46,9 @@ import { ProvenancePanel } from "./components/ProvenancePanel.js";
 import { SavedComparisons, useSavedComparisons } from "./components/SavedComparisons.js";
 import { SearchControls } from "./components/SearchControls.js";
 import {
+  type Choices,
   contextFacts,
   deriveInitialParams,
-  drugBillingKey,
-  drugBillingOptions,
   formatAmountBasis,
   formatPayer,
   formatRelaxableField,
@@ -47,25 +56,23 @@ import {
   hasHospitals,
   hasSupportedBasis,
   insuranceModeFor,
+  isBillingOffered,
   isPayerOffered,
   isReadyToCompare,
+  PAGE_PICKS,
+  type PagePick,
   type Procedure,
   pickInitialProcedure,
+  picksAfter,
   qualityContext,
-  revalidateSearchParams,
   type SearchParams,
+  settleChoices,
   syncParamsForDrugBilling,
   syncParamsForProcedure,
   UNRANKED_REASON,
   unrankedPrices,
 } from "./format.js";
-import {
-  decodeComparison,
-  isOffered,
-  isOfferedApartFromPayer,
-  readTab,
-  writeTab,
-} from "./saved.js";
+import { decodeComparison, isOffered, readTab, writeTab } from "./saved.js";
 
 // ---- Theme (System / Light / Dark) ----
 
@@ -213,29 +220,35 @@ export function SummaryChips({ comparison: c }: { comparison: ComparisonResult }
   );
 }
 
+/** What a wider match could still let differ, by what left rates out. */
+const wideningFields = (c: ComparisonResult) =>
+  COMPARABILITY_POLICY_V1.relaxable_fields.filter(
+    (field) =>
+      !c.relaxed_dimensions.includes(field) &&
+      c.excluded_counts.some(({ reason, count }) => count > 0 && reason === `${field}_mismatch`),
+  );
+
 /** States 1–3: nothing to show, a single price source, or a single rated hospital. */
 export function CohortStateNotice(props: {
   comparison: ComparisonResult;
   /** The price type asked for, when no file has one for this procedure under any filter. */
   missingPriceType?: string | null;
+  /** The same comparison with everything relaxed. Without it, nobody knows if widening helps. */
+  widest?: ComparisonResult;
   onReset?: () => void;
   onTryRelaxed?: (field: RelaxableField) => void;
 }) {
-  const c = props.comparison;
-  const excluded = c.excluded_counts.filter((e) => e.count > 0);
+  const { comparison: c, widest } = props;
+  const canWiden = !!widest && hasHospitals(widest);
+  // A rate counts under the first rule it fails. Only the widest match shows what else it fails.
+  const { excluded_counts } = widest && !canWiden ? widest : c;
+  const excluded = excluded_counts.filter((e) => e.count > 0);
   const unmatched = c.price_cohort_n;
   // Package prices are never comparable, so a wider match can't bring them in.
   const packageOnly =
     unmatched === 0 && excluded.length > 0 && excluded.every((e) => e.reason === "package_item");
   const missing = unmatched === 0 && !packageOnly && props.missingPriceType;
-  // A wider match can only bring in rates that were left out over something it lets differ.
-  const widening = missing
-    ? []
-    : COMPARABILITY_POLICY_V1.relaxable_fields.filter(
-        (field) =>
-          !c.relaxed_dimensions.includes(field) &&
-          excluded.some(({ reason }) => reason === `${field}_mismatch`),
-      );
+  const widening = missing || !canWiden ? [] : wideningFields(c);
   // How a rate was set changes the least about what is paid for, so that goes first if it can help.
   const firstWider = widening.find((field) => field === "methodology") ?? widening[0];
   const otherInsurance = excluded.filter(
@@ -336,6 +349,7 @@ export function ComparisonView(props: {
   comparison: ComparisonResult;
   query: CompareParams;
   missingPriceType?: string | null;
+  widest?: ComparisonResult;
   selectedKey: string | null;
   onSelect: (key: string) => void;
   sourceFor?: HospitalResult | null;
@@ -413,6 +427,7 @@ export function ComparisonView(props: {
       <CohortStateNotice
         comparison={c}
         missingPriceType={props.missingPriceType}
+        widest={props.widest}
         onReset={props.onReset}
         onTryRelaxed={props.onTryRelaxed}
       />
@@ -575,25 +590,27 @@ const isInvalidRequest = (error: unknown) => error instanceof ApiError && error.
 
 const BASE_CATALOG_KEY = ["catalog", "", false] as const;
 
-type SearchSelection = {
-  explicitBilling: boolean;
-  snapshotId: string;
-  params: SearchParams;
-  procedure: Procedure;
-};
-export function restoredSelection(
-  snapshotId: string,
-  procedure: Procedure,
-  params: CompareParams,
-): SearchSelection {
-  return {
-    snapshotId,
-    procedure,
-    params,
-    explicitBilling: drugBillingOptions(procedure, params).some(
-      (pair) => drugBillingKey(pair) === drugBillingKey(params),
-    ),
-  };
+type SearchSelection = Choices & { procedure: Procedure };
+
+/** Typing in the search draws the page again, but not the comparison. */
+const DrawnComparison = memo(ComparisonView);
+
+/** One set of functions for good, which always runs the newest version of each. */
+function useStable<T extends Record<string, (...args: never[]) => unknown>>(handlers: T): T {
+  const newest = useRef(handlers);
+  useLayoutEffect(() => {
+    newest.current = handlers;
+  });
+  const [stable] = useState(
+    () =>
+      Object.fromEntries(
+        Object.keys(handlers).map((name) => [
+          name,
+          (...args: never[]) => newest.current[name]?.(...args),
+        ]),
+      ) as T,
+  );
+  return stable;
 }
 
 type ResultSelection = { key: string | null; hospital: string | null; source: string | null };
@@ -724,16 +741,15 @@ export function App() {
   const linked = link === "invalid" ? null : link;
   const linkServed = !!linked && linked.snapshot_id === snapshotId;
   const openingLink = linkServed && selection?.params !== linked.params ? linked : null;
-  const restoring = !link && kept && kept.snapshot_id === snapshotId ? kept : null;
-  const opening = openingLink ?? restoring;
   const linkBlocked = !!link && (!linkServed || !!openingLink);
   const previousSelection =
-    catalog && !link && selection?.snapshotId !== snapshotId ? selection : null;
-  const previousProc = opening?.params ?? previousSelection?.procedure;
-  const listedProc =
-    previousProc && catalog?.procedures.find((p) => sameProcedure(p, previousProc));
+    catalog && !link && selection?.snapshot_id !== snapshotId ? selection : null;
+  // Choices from elsewhere, to settle in the data on the page before it shows anything.
+  const incoming: Choices | null = openingLink ?? kept ?? previousSelection;
+  const wanted = incoming?.params;
+  const listedProc = wanted && catalog?.procedures.find((p) => sameProcedure(p, wanted));
   // The unfiltered catalog is limited, so a link or prior search selection may need an exact lookup.
-  const lookupProc = snapshotId && previousProc && !listedProc ? previousProc : null;
+  const lookupProc = snapshotId && wanted && !listedProc ? wanted : null;
   const revalidation = useQuery({
     queryKey: [
       "catalog",
@@ -756,51 +772,24 @@ export function App() {
             )
         : skipToken,
   });
-  if (catalog && previousSelection && (!lookupProc || revalidation.isSuccess)) {
-    const currentProc =
-      listedProc ??
-      revalidation.data?.data.procedures.find((p) => sameProcedure(p, previousSelection.procedure));
-    const currentParams =
-      currentProc &&
-      revalidateSearchParams(
-        previousSelection.params,
-        previousSelection.explicitBilling,
-        currentProc,
-        catalog,
-      );
-    setSelection(
-      currentProc && currentParams
-        ? { snapshotId: catalog.snapshot_id, procedure: currentProc, ...currentParams }
-        : null,
-    );
-  }
-  if (catalog && openingLink && (!lookupProc || revalidation.isSuccess)) {
-    const { params: linkParams } = openingLink;
+  if (catalog && incoming && (!lookupProc || revalidation.isSuccess)) {
     const procedure =
-      listedProc ?? revalidation.data?.data.procedures.find((p) => sameProcedure(p, linkParams));
-    if (procedure && hasSupportedBasis(procedure) && isOffered(linkParams, procedure, catalog)) {
-      setSelection(restoredSelection(catalog.snapshot_id, procedure, linkParams));
-    } else setLink("invalid");
+      listedProc ??
+      revalidation.data?.data.procedures.find((p) => sameProcedure(p, incoming.params));
+    const settled =
+      procedure &&
+      (!openingLink || isOffered(openingLink.params, procedure, catalog)) &&
+      settleChoices(incoming, procedure, catalog);
+    if (settled) setSelection({ ...settled, procedure });
+    else if (openingLink) setLink("invalid");
+    else setSelection(null);
+    if (kept) setKept(null);
   }
-  if (catalog && kept) {
-    if (!restoring) setKept(null);
-    else if (!lookupProc || revalidation.isSuccess) {
-      const { params: wanted } = restoring;
-      const procedure =
-        listedProc ?? revalidation.data?.data.procedures.find((p) => sameProcedure(p, wanted));
-      if (
-        procedure &&
-        hasSupportedBasis(procedure) &&
-        isOfferedApartFromPayer(wanted, procedure, catalog)
-      ) {
-        setSelection(restoredSelection(catalog.snapshot_id, procedure, wanted));
-      }
-      setKept(null);
-    }
-  }
-  const currentSelection = selection?.snapshotId === snapshotId ? selection : null;
+  const currentSelection = selection?.snapshot_id === snapshotId ? selection : null;
+  // Until somebody chooses something, the page has picked everything.
+  const picked = currentSelection ? (currentSelection.picked ?? []) : PAGE_PICKS;
   const params =
-    !catalog || previousSelection || linkBlocked || restoring
+    !catalog || incoming || linkBlocked
       ? null
       : (currentSelection?.params ?? deriveInitialParams(catalog));
   const proc = currentSelection?.procedure ?? (catalog ? pickInitialProcedure(catalog) : undefined);
@@ -811,7 +800,8 @@ export function App() {
     hasSupportedBasis(proc) &&
     AMOUNT_BASES.includes(params.amount_basis) &&
     isPayerOffered(params, catalog?.payers ?? []) &&
-    isReadyToCompare(params)
+    isReadyToCompare(params) &&
+    isBillingOffered(params, proc)
       ? params
       : null;
   const requestKey = readyParams ? compareQueryKey(readyParams, snapshotId) : null;
@@ -852,6 +842,32 @@ export function App() {
           (h) => hospitalKey(h) === resultSelection.source,
         )
       : null;
+  const missingPriceType =
+    displayed &&
+    proc &&
+    sameProcedure(proc, displayed.query) &&
+    !proc.available_amount_bases.includes(displayed.query.amount_basis)
+      ? formatAmountBasis(displayed.query.amount_basis)
+      : null;
+  // Before the page offers to widen a match that shows nothing, it asks whether that would help.
+  const widestQuery = displayed &&
+    !hasHospitals(displayed.data) &&
+    !missingPriceType &&
+    wideningFields(displayed.data).length > 0 && {
+      ...displayed.query,
+      tier: "relaxed" as const,
+      relaxed_dimensions: [...COMPARABILITY_POLICY_V1.relaxable_fields],
+    };
+  // Not under "compare": a failure here must not hide the page.
+  const widest = useQuery({
+    queryKey: ["widest", ...(widestQuery ? compareQueryKey(widestQuery, snapshotId) : [])],
+    queryFn:
+      widestQuery && canAct
+        ? ({ signal }) => fetchComparison(widestQuery, signal, snapshotId)
+        : skipToken,
+    retry: false,
+    staleTime: Number.POSITIVE_INFINITY,
+  });
   const refresh = () => {
     queryClient.resetQueries({ queryKey: BASE_CATALOG_KEY, exact: true });
     health.refetch();
@@ -924,20 +940,11 @@ export function App() {
   }, []);
   // Keep the choices with this step in the tab's history, for a reload, Back and Forward.
   // Insurance stays out of the address.
-  const tabSnapshot = currentSelection?.snapshotId;
-  const tabParams = currentSelection?.params;
   useEffect(() => {
     // Until the data has loaded and any earlier choices are back, there is nothing newer to keep.
     if (!snapshotId || kept) return;
-    writeTab({
-      search,
-      cms70Only,
-      comparison:
-        !link && tabSnapshot && tabParams && isReadyToCompare(tabParams)
-          ? { snapshot_id: tabSnapshot, params: tabParams }
-          : null,
-    });
-  }, [snapshotId, kept, link, search, cms70Only, tabSnapshot, tabParams]);
+    writeTab({ search, cms70Only, comparison: link ? null : currentSelection });
+  }, [snapshotId, kept, link, search, cms70Only, currentSelection]);
   // After opening a comparison or starting over, move focus once its destination has rendered.
   useEffect(() => {
     if (!focusNext.current || (focusNext.current === "results-heading" && !linkNotice && !canAct))
@@ -954,12 +961,77 @@ export function App() {
   const selectedName = proc && (proc.consumer_label ?? proc.description);
   if (proc && selectedName) names.current.set(codeOf(proc), selectedName);
   const procedureName = displayed ? (names.current.get(codeOf(displayed.query)) ?? null) : null;
-  const update = (next: SearchParams, nextProc = proc, explicitBilling = false) => {
-    if (snapshotId && nextProc && sameProcedure(nextProc, next) && hasSupportedBasis(nextProc)) {
+  const update = (next: SearchParams, nextProc = proc, field?: PagePick | "measure") => {
+    if (
+      params &&
+      snapshotId &&
+      nextProc &&
+      sameProcedure(nextProc, next) &&
+      hasSupportedBasis(nextProc)
+    ) {
       leaveLink();
-      setSelection({ snapshotId, procedure: nextProc, params: next, explicitBilling });
+      setSelection({
+        snapshot_id: snapshotId,
+        procedure: nextProc,
+        params: next,
+        picked: picksAfter(picked, field, params, next),
+      });
     }
   };
+
+  const { onSave, ...onComparison } = useStable({
+    onSelect: (hospital: string) => {
+      if (canAct) setResultSelection((prev) => ({ ...prev, hospital }));
+    },
+    onViewSource: (h: HospitalResult) => {
+      const source = hospitalKey(h);
+      if (canAct) {
+        setResultSelection((prev) => ({
+          ...prev,
+          source: prev.source === source ? null : source,
+        }));
+      }
+    },
+    onCloseSource: () => setResultSelection((prev) => ({ ...prev, source: null })),
+    onReset: () => {
+      if (!canAct) return;
+      resetSearch();
+      searchInputRef.current?.focus();
+    },
+    onTryRelaxed: (field: RelaxableField) => {
+      if (!canAct || !displayed) return;
+      update(
+        syncParamsForDrugBilling(
+          { ...displayed.query, tier: "relaxed", relaxed_dimensions: [field] },
+          proc,
+        ),
+      );
+      // The button goes away, so focus moves to the box it ticked.
+      document.getElementById("inexact-prices")?.focus({ preventScroll: true });
+    },
+    onRefreshSnapshot: refresh,
+    onSave: (link: string) => {
+      const { code_type, billing_code } = displayed?.query ?? {};
+      const name = procedureName?.trim() || `${code_type} ${billing_code}`;
+      return saved.save({ name, saved_at: new Date().toISOString(), link });
+    },
+  });
+  const { onRefreshSnapshot } = onComparison;
+  const actions = useMemo(
+    () =>
+      displayed && (
+        <ComparisonActions
+          key={displayedKey}
+          current={canAct}
+          picked={picked}
+          comparison={displayed.data}
+          query={displayed.query}
+          onSave={onSave}
+          onRefreshSnapshot={onRefreshSnapshot}
+        />
+      ),
+    [displayed, displayedKey, canAct, picked, onSave, onRefreshSnapshot],
+  );
 
   if (retryPolicy)
     return (
@@ -1035,26 +1107,20 @@ export function App() {
               if (hasSupportedBasis(p)) update(syncParamsForProcedure(params, p, catalog), p);
             }}
             params={params}
-            onChange={(next, field) =>
-              update(
-                next,
-                proc,
-                field === "billing" || (field === "measure" && !!currentSelection?.explicitBilling),
-              )
-            }
+            onChange={(next, field) => update(next, proc, field)}
             ai={ai}
-            onApplyInterpreted={(p, next) => {
+            onApplyInterpreted={(p, next, field) => {
               // An earlier search would keep listing procedures that have nothing to do with this one.
               setSearchInput("");
-              update(next, p);
+              update(next, p, field);
             }}
             onRefreshSnapshot={refresh}
           />
         )}
         <SavedComparisons items={saved.items} snapshotId={snapshotId} onRemove={saved.remove} />
-        {lookupProc && (revalidation.isPaused || (revalidation.isFetching && !restoring)) && (
+        {lookupProc && (revalidation.isPaused || (revalidation.isFetching && !kept)) && (
           <p role="status" className="text-sm">
-            {restoring
+            {kept
               ? "Restoring your comparison is paused until you’re back online."
               : openingLink
                 ? revalidation.isPaused
@@ -1068,7 +1134,7 @@ export function App() {
         {revalidationError && !linkNotice && (
           <ErrorCard
             message={
-              restoring
+              kept
                 ? loadError(
                     revalidation.error,
                     "Your earlier comparison didn't load. Your choices are still here.",
@@ -1081,7 +1147,7 @@ export function App() {
             }
           />
         )}
-        {catalog && !params && !previousSelection && !linkBlocked && !restoring && (
+        {catalog && !params && !incoming && !linkBlocked && (
           <p className="card text-sm">
             {catalog.procedures.length
               ? "No supported price type is available for these procedures."
@@ -1147,70 +1213,19 @@ export function App() {
             aria-busy={switching}
             className={switching ? "opacity-60 motion-safe:transition-opacity" : ""}
           >
-            <ComparisonView
+            <DrawnComparison
               comparison={displayed.data}
               procedureName={procedureName}
               query={displayed.query}
-              missingPriceType={
-                proc &&
-                sameProcedure(proc, displayed.query) &&
-                !proc.available_amount_bases.includes(displayed.query.amount_basis)
-                  ? formatAmountBasis(displayed.query.amount_basis)
-                  : null
-              }
-              actions={
-                <ComparisonActions
-                  key={displayedKey}
-                  current={canAct}
-                  comparison={displayed.data}
-                  query={displayed.query}
-                  onSave={(savedLink) =>
-                    saved.save({
-                      name:
-                        procedureName?.trim() ||
-                        `${displayed.query.code_type} ${displayed.query.billing_code}`,
-                      saved_at: new Date().toISOString(),
-                      link: savedLink,
-                    })
-                  }
-                  onRefreshSnapshot={refresh}
-                />
-              }
+              missingPriceType={missingPriceType}
+              widest={widest.data?.data}
+              actions={actions}
               selectedKey={canAct ? resultSelection.hospital : null}
-              onSelect={(hospital) => {
-                if (canAct) setResultSelection((prev) => ({ ...prev, hospital }));
-              }}
               sourceFor={sourceFor || null}
-              onViewSource={(h) => {
-                const source = hospitalKey(h);
-                if (canAct) {
-                  setResultSelection((prev) => ({
-                    ...prev,
-                    source: prev.source === source ? null : source,
-                  }));
-                }
-              }}
-              onCloseSource={() => setResultSelection((prev) => ({ ...prev, source: null }))}
-              onReset={() => {
-                if (!canAct) return;
-                resetSearch();
-                searchInputRef.current?.focus();
-              }}
-              onTryRelaxed={(field) => {
-                if (!canAct) return;
-                update(
-                  syncParamsForDrugBilling(
-                    { ...displayed.query, tier: "relaxed", relaxed_dimensions: [field] },
-                    proc,
-                  ),
-                );
-                // The button goes away, so focus moves to the box it ticked.
-                document.getElementById("inexact-prices")?.focus({ preventScroll: true });
-              }}
+              {...onComparison}
               aiOn={ai?.enabled}
               insuranceMode={activeCoverage ?? undefined}
               onInsuranceModeChange={setCoverageOverride}
-              onRefreshSnapshot={refresh}
             />
           </div>
         )}

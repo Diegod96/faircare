@@ -7,7 +7,7 @@ import {
   friendlyError,
   SNAPSHOT_UPDATED_MESSAGE,
 } from "../api.js";
-import { formatDay, hasHospitals } from "../format.js";
+import { formatDay, hasHospitals, type PagePick } from "../format.js";
 import { describeChoices, encodeComparison } from "../saved.js";
 import { ProvenanceDetails, provenanceQueryKey } from "./ProvenancePanel.js";
 import type { SaveResult } from "./SavedComparisons.js";
@@ -69,12 +69,14 @@ export function ComparisonActions(
   props: Shown & {
     /** False once the user has asked for a different comparison than the one still shown. */
     current: boolean;
+    /** What the page picked itself, so a link can say so. */
+    picked?: readonly PagePick[];
     onSave: (link: string) => SaveResult;
     onRefreshSnapshot: () => void;
   },
 ) {
-  const { comparison, query } = props;
-  const link = encodeComparison({ snapshot_id: comparison.snapshot_id, params: query });
+  const { comparison, query, picked } = props;
+  const link = encodeComparison({ snapshot_id: comparison.snapshot_id, params: query, picked });
   const shareUrl = () => `${window.location.origin}${window.location.pathname}${link}`;
   const [message, setMessage] = useState<ReactNode>(null);
   const [sharing, setSharing] = useState(false);

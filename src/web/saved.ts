@@ -7,22 +7,24 @@ import {
 import type { CatalogResult } from "../shared/schemas.js";
 import type { CompareParams } from "./api.js";
 import {
-  drugBillingKey,
-  drugBillingOptions,
+  type Choices,
   formatAmountBasis,
   formatDrugBilling,
   formatLob,
   formatPayer,
   formatRelaxableField,
   formatReportingPeriod,
+  hasPublishedContext,
+  isBillingOffered,
   isPayerOffered,
+  isReadyToCompare,
+  PAGE_PICKS,
   type Procedure,
   relaxableChoice,
-  syncParamsForDrugBilling,
 } from "./format.js";
 
 /** The one shareable form of a comparison: its choices and data snapshot, never search text or prices. */
-export type SharedComparison = { snapshot_id: string; params: CompareParams };
+export type SharedComparison = Choices & { params: CompareParams };
 
 const VERSION = "1";
 const PREFIX = "#compare=";
@@ -48,15 +50,20 @@ const inPolicyOrder = (names: readonly string[]) =>
   COMPARABILITY_POLICY_V1.relaxable_fields.filter((field) => names.includes(field));
 
 /** `#compare=1&…`. Browsers never send a URL fragment to the server. */
-export function encodeComparison({ snapshot_id, params }: SharedComparison): string {
+export function encodeComparison({ snapshot_id, params, picked }: SharedComparison): string {
   const values = { ...params, snapshot_id };
   return `#${new URLSearchParams([
     ["compare", VERSION],
     ...REQUIRED.map((key) => [key, values[key]]),
     ...NULLABLE.map((key) => [key, values[key] ?? ""]),
+    // Left out when everything is the person's own choice, as in links from before it existed.
+    ...(picked?.length ? [["picked", picked.join(",")]] : []),
     ["relaxed_dimensions", inPolicyOrder(params.relaxed_dimensions).join(",")],
   ])}`;
 }
+
+/** Equal for links to the same comparison, whoever made its choices. */
+export const comparisonKey = (link: string) => link.replace(/&picked=[^&]*/, "");
 
 const oneOf = <T extends string>(allowed: readonly T[], value: string | undefined) =>
   allowed.find((item) => item === value);
@@ -68,8 +75,10 @@ export function decodeComparison(hash: string): SharedComparison | "invalid" | n
   const values: Partial<Record<string, string>> = Object.fromEntries(entries);
   if (
     values.compare !== VERSION ||
-    entries.length !== KEYS.size ||
-    entries.some(([key, value]) => !KEYS.has(key) || value.length > MAX_VALUE_LENGTH) ||
+    entries.length !== KEYS.size + (values.picked === undefined ? 0 : 1) ||
+    entries.some(
+      ([key, value]) => !(KEYS.has(key) || key === "picked") || value.length > MAX_VALUE_LENGTH,
+    ) ||
     [...KEYS].some((key) => values[key] === undefined) ||
     REQUIRED.some((key) => !values[key])
   )
@@ -81,12 +90,15 @@ export function decodeComparison(hash: string): SharedComparison | "invalid" | n
   const tier = oneOf(["strict", "relaxed"], values.tier);
   const names = values.relaxed_dimensions ? values.relaxed_dimensions.split(",") : [];
   const relaxed = inPolicyOrder(names);
+  const pickedNames = values.picked?.split(",") ?? [];
+  const picked = PAGE_PICKS.filter((name) => pickedNames.includes(name));
   if (
     !setting ||
     !billingClass ||
     !basis ||
     !tier ||
     relaxed.length !== names.length ||
+    picked.length !== pickedNames.length ||
     (tier === "relaxed") !== relaxed.length > 0
   )
     return "invalid";
@@ -109,6 +121,7 @@ export function decodeComparison(hash: string): SharedComparison | "invalid" | n
       tier,
       relaxed_dimensions: relaxed,
     },
+    ...(picked.length > 0 && { picked }),
   };
 }
 
@@ -117,26 +130,10 @@ export const isOffered = (
   params: CompareParams,
   proc: Procedure,
   catalog: Pick<CatalogResult, "payers" | "measures">,
-) => isPayerOffered(params, catalog.payers) && isOfferedApartFromPayer(params, proc, catalog);
-
-/** The same, for choices whose insurance the page can still ask for. */
-export function isOfferedApartFromPayer(
-  params: CompareParams,
-  proc: Procedure,
-  catalog: Pick<CatalogResult, "measures">,
-): boolean {
-  const billing = drugBillingOptions(proc, params);
-  return (
-    catalog.measures.some(
-      (m) => m.measure_id === params.measure_id && m.reporting_period === params.reporting_period,
-    ) &&
-    (params.methodology === null || proc.available_methodologies.includes(params.methodology)) &&
-    syncParamsForDrugBilling(params, proc).modifiers === params.modifiers &&
-    (billing.length > 0
-      ? billing.some((pair) => drugBillingKey(pair) === drugBillingKey(params))
-      : params.drug_unit === null && params.drug_type === null)
-  );
-}
+) =>
+  isPayerOffered(params, catalog.payers) &&
+  isBillingOffered(params, proc) &&
+  hasPublishedContext(params, proc, catalog);
 
 /** Every choice in a link, in plain language. Also printed with the comparison. */
 export function describeChoices(
@@ -233,7 +230,8 @@ export function parseSaved(text: string): (SavedEntry & { comparison: SharedComp
 export type TabChoices = {
   search: string;
   cms70Only: boolean;
-  comparison: SharedComparison | null;
+  /** Also one that still waits for a drug quantity, which can't be saved or shared. */
+  comparison: Choices | null;
 };
 
 /** What the page last showed at this step of Back and Forward. Damaged state counts as nothing. */
@@ -242,10 +240,13 @@ export function readTab(): TabChoices {
   try {
     const item: unknown = window.history.state;
     if (typeof item !== "object" || item === null) return empty;
-    const { search, cms70Only, link } = item as Partial<Record<string, unknown>>;
+    const { search, cms70Only, link, waiting } = item as Partial<Record<string, unknown>>;
     if (typeof search !== "string" || typeof cms70Only !== "boolean") return empty;
-    const comparison = typeof link === "string" ? decodeComparison(link) : null;
-    return { search, cms70Only, comparison: comparison === "invalid" ? null : comparison };
+    const decoded = typeof link === "string" ? decodeComparison(link) : null;
+    const comparison: Choices | null = decoded === "invalid" ? null : decoded;
+    if (comparison && waiting === true)
+      comparison.params = { ...comparison.params, drug_unit: undefined, drug_type: undefined };
+    return { search, cms70Only, comparison };
   } catch {
     return empty;
   }
@@ -254,8 +255,15 @@ export function readTab(): TabChoices {
 /** Kept in the same versioned form as a link, but never put in the address. */
 export function writeTab({ search, cms70Only, comparison }: TabChoices): void {
   try {
-    const link = comparison && encodeComparison(comparison);
-    window.history.replaceState({ search, cms70Only, link }, "");
+    const waiting = !!comparison && !isReadyToCompare(comparison.params);
+    const { drug_unit = null, drug_type = null } = comparison?.params ?? {};
+    const link =
+      comparison &&
+      encodeComparison({
+        ...comparison,
+        params: { ...comparison.params, drug_unit, drug_type },
+      });
+    window.history.replaceState({ search, cms70Only, link, waiting }, "");
   } catch {
     // The browser refuses too many changes in a row: a reload shows the last one it took.
   }
