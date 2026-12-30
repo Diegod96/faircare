@@ -574,8 +574,9 @@ function describeHospital(
     parts.push("not beaten on both price and quality");
   }
   if (!unranked && h.pareto_nondominated === false) {
+    // It can be the hospital's own.
     parts.push(
-      "another hospital has a lower price for the same rating or a better rating at no higher price",
+      "another price file has a lower price for the same rating or a better rating at no higher price",
     );
   }
   if (h.quality_note) parts.push(qualityNoteText(h.quality_note).replace("These", "these"));

@@ -974,8 +974,26 @@ describe("buildBriefClaims", () => {
       "same Synthetic star rating",
     );
     expect(claims.find((c) => c.id === "claim:hospital:990201")?.text).toContain(
-      "another hospital has a lower price for the same rating or a better rating at no higher price",
+      "another price file has a lower price for the same rating or a better rating at no higher price",
     );
+  });
+
+  it("says that a price file is beaten, not by whom, when it can be the hospital's own", () => {
+    const four = { ...qm("990101", 4, null), direction: "higher_is_better" as const };
+    const claims = buildBriefClaims(
+      comparisonOf(
+        [
+          hr("990101", "MA", 1000, four),
+          hr("990101", "MB", 2000, four),
+          hr("990201", "MC", 3000, { ...four, facility_id: "990201" }),
+        ],
+        [],
+      ),
+      Q,
+    );
+    const text = claims.find((c) => c.id === "claim:hospital:990101:MB")?.text;
+    expect(text).toContain("another price file has a lower price for the same rating");
+    expect(text).not.toContain("another hospital");
   });
 
   it("explains a better rating at the same price only when intervals separate", () => {
