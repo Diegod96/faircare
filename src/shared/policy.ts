@@ -9,39 +9,27 @@ export function isFdaNdc(code: { code_type: string; billing_code: string }) {
   return code.code_type === "NDC" && /^\d{10,11}$/.test(code.billing_code.replace(/-/g, ""));
 }
 
-/** Codes for whatever has no code of its own, by their official text. One covers many drugs. */
-const CATCH_ALL = new Set([
-  "CPT:90399", // Unlisted immune globulin
-  "CPT:90749", // Unlisted vaccine
-  "HCPCS:A4641", // Diagnostic radiopharmaceutical, not otherwise classified
-  "HCPCS:A9150", // Non-prescription drugs
-  "HCPCS:A9152", // Single vitamin, not otherwise specified
-  "HCPCS:A9153", // Multiple vitamins, not otherwise specified
-  "HCPCS:A9270", // Non-covered item or service
-  "HCPCS:A9597", // PET radiopharmaceutical for tumors, not otherwise classified
-  "HCPCS:A9598", // PET radiopharmaceutical, not for tumors, not otherwise classified
-  "HCPCS:A9698", // Contrast material, not otherwise classified
-  "HCPCS:A9699", // Therapeutic radiopharmaceutical, not otherwise classified
-  "HCPCS:C9399", // Unclassified drugs or biologicals
-  "HCPCS:J3490", // Unclassified drugs
-  "HCPCS:J3590", // Unclassified biologics
-  "HCPCS:J3591", // Unclassified drug for dialysis
-  "HCPCS:J7199", // Clotting factor, not otherwise classified
-  "HCPCS:J7599", // Immunosuppressive drug, not otherwise classified
-  "HCPCS:J7699", // Inhalation drugs, not otherwise classified
-  "HCPCS:J7799", // Other drugs given through equipment, not otherwise classified
-  "HCPCS:J7999", // Compounded drug, not otherwise classified
-  "HCPCS:J8498", // Rectal antiemetic, not otherwise specified
-  "HCPCS:J8499", // Oral drug, not otherwise specified
-  "HCPCS:J8597", // Oral antiemetic, not otherwise specified
-  "HCPCS:J8999", // Oral cancer drug, not otherwise specified
-  "HCPCS:J9999", // Cancer drugs, not otherwise classified
-  "HCPCS:Q0181", // Unspecified oral antiemetic
-  "HCPCS:Q4082", // Drug or biological, not otherwise classified
-  "HCPCS:Q9977", // Compounded drug, not otherwise classified
-]);
+/**
+ * Codes that say only that a drug or item has no code of its own, so one covers many.
+ *
+ * From CMS's HCPCS file for January 2027 (updated November 24, 2026): in its list of codes "not
+ * otherwise classified", each J, Q or C code and each other drug whose text gives no dose. A9150
+ * (non-prescription drugs), A9270 (non-covered item) and J0799 are only in its full list. The two
+ * CPT codes are the unlisted immune globulin and vaccine. A release has no official code texts to
+ * tell by, so compare this with each new file:
+ * https://www.cms.gov/medicare/coding-billing/healthcare-common-procedure-system/quarterly-update
+ */
+const CATCH_ALL = new Set(
+  [
+    "90399 90749",
+    "A4641 A9150 A9152 A9153 A9270 A9597 A9598 A9599 A9698 A9699",
+    "C1889 C2698 C2699 C9399",
+    "J0799 J3490 J3590 J3591 J7199 J7599 J7699 J7799 J7999 J8498 J8499 J8597 J8999 J9999",
+    "P9099 Q0181 Q0507 Q0508 Q0509 Q2039 Q4050 Q4051 Q4082 Q4100 Q4431 Q4432 Q4433 Q5009 Q9977",
+  ].flatMap((codes) => codes.split(" ")),
+);
 export function isCatchAll(code: { code_type: string; billing_code: string }) {
-  return CATCH_ALL.has(`${code.code_type}:${code.billing_code}`.toUpperCase());
+  return /^(CPT|HCPCS)$/.test(code.code_type) && CATCH_ALL.has(code.billing_code.toUpperCase());
 }
 
 /** Whether the code itself says which drug it is. */

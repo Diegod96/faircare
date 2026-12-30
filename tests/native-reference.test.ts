@@ -805,6 +805,9 @@ describe("prices that a brief could describe wrongly", () => {
     ["C9399", "HCPCS", false],
     ["A9270", "HCPCS", false],
     ["90749", "CPT", false],
+    ["Q2039", "HCPCS", false],
+    // "Not otherwise specified" too, but of one drug, by its dose.
+    ["J7192", "HCPCS", true],
     ["J0003", "HCPCS", true],
     ["90715", "CPT", true],
   ])(
