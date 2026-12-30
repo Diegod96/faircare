@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { inspect } from "node:util";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { activateNative, admitNative } from "../src/cli/native-release.js";
+import { activateNative, admitNative, loadNative } from "../src/cli/native-release.js";
 import { loadManifest } from "../src/server/manifest.js";
 import { nativeReader } from "../src/server/native-reader.js";
 import type { CatalogClient } from "../src/server/release-files.js";
@@ -229,6 +229,36 @@ describe.each([
         // The loser stays loaded and can still be published over what it now expects.
         await admitNative(catalog, root, V3, "rollback");
         expect((await catalog.published()).active).toBe(V3);
+      },
+      TIMEOUT,
+    );
+
+    it(
+      "keeps the release to go back to, however often the active one is repaired",
+      async () => {
+        const catalog = await active();
+        await admitNative(catalog, root, V2, V1);
+        let expected = V2;
+        for (const repair of ["repair-1", "repair-2"]) {
+          await catalog.misdirectPointer(V1);
+          await admitNative(catalog, root, V2, expected, repair);
+          expect(await catalog.pointer()).toEqual([{ digest: V2, previous_digest: V1 }]);
+          expected = repair;
+        }
+        await admitNative(catalog, root, V1, expected, "rollback");
+        expect(await catalog.pointer()).toEqual([{ digest: V1, previous_digest: V2 }]);
+      },
+      TIMEOUT,
+    );
+
+    it(
+      "names no release to go back to after repairing the only one published",
+      async () => {
+        const catalog = await active();
+        await loadNative(catalog, root, V2);
+        await catalog.misdirectPointer(V2);
+        await admitNative(catalog, root, V1, V1, "repair");
+        expect(await catalog.pointer()).toEqual([{ digest: V1, previous_digest: null }]);
       },
       TIMEOUT,
     );
