@@ -385,6 +385,7 @@ test("keeps this tab's comparison when its procedure can't be looked up after a 
   await procedure.selectOption("MS-DRG|001");
   await search.fill("stay");
   await expect(summary).toContainText("$75,000.00 at Synthetic Summit Regional Hospital");
+  await expect.poll(stored).toContain("stay");
   const kept = await stored();
   expect(kept).toContain("billing_code=001");
 
@@ -427,4 +428,44 @@ test("keeps this tab's comparison when its procedure can't be looked up after a 
   await expect(procedure).toHaveValue("CPT|00100");
   await expect(search).toHaveValue("stay");
   await expect.poll(stored).not.toContain("billing_code");
+});
+
+test("typing stores the search once it pauses and never listens for links again", async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    const seen = { stored: [] as string[], listeners: 0 };
+    Object.assign(window, { seen });
+    const { setItem } = Storage.prototype;
+    Storage.prototype.setItem = function (key, value) {
+      if (key === "faircare-tab-choices") seen.stored.push(value);
+      setItem.call(this, key, value);
+    };
+    const { addEventListener } = window;
+    window.addEventListener = (...args: Parameters<typeof addEventListener>) => {
+      if (String(args[0]) === "hashchange") seen.listeners++;
+      addEventListener.apply(window, args);
+    };
+  });
+  type Seen = { stored: string[]; listeners: number };
+  const seen = () => page.evaluate(() => (window as unknown as { seen: Seen }).seen);
+  await page.reload();
+  await expect(page.getByRole("list", { name: "Comparison summary" })).toBeVisible();
+  const before = await seen();
+  expect(before.listeners).toBe(1);
+
+  // Five keys inside one task, so no pause can fall between them.
+  const during = await page.getByRole("searchbox").evaluate((input) => {
+    const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+    for (const value of ["a", "an", "ane", "anes", "anest"]) {
+      set?.call(input, value);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    return (window as unknown as { seen: Seen }).seen.stored.length;
+  });
+  expect(during).toBe(before.stored.length);
+  await expect.poll(async () => (await seen()).stored.at(-1)).toContain("anest");
+  const after = await seen();
+  expect(after.stored).toHaveLength(before.stored.length + 1);
+  expect(after.listeners).toBe(1);
 });

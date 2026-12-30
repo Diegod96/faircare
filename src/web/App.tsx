@@ -5,7 +5,7 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
-import { type ReactNode, useEffect, useId, useRef, useState } from "react";
+import { type ReactNode, useEffect, useEffectEvent, useId, useRef, useState } from "react";
 import { AMOUNT_BASES } from "../shared/policy.js";
 import type { ComparisonResult, HospitalResult, InsuranceMode } from "../shared/schemas.js";
 import {
@@ -831,11 +831,12 @@ export function App() {
     setCoverageOverride(null);
     focusNext.current = "results-heading";
   };
+  const onHashChange = useEffectEvent(() => openLink(readLink()));
   useEffect(() => {
-    const onHashChange = () => openLink(readLink());
-    window.addEventListener("hashchange", onHashChange);
-    return () => window.removeEventListener("hashchange", onHashChange);
-  });
+    const listener = () => onHashChange();
+    window.addEventListener("hashchange", listener);
+    return () => window.removeEventListener("hashchange", listener);
+  }, []);
   // Keep this tab's choices for a reload. Insurance stays in storage, never in the address.
   const tabSnapshot = currentSelection?.snapshotId;
   const tabParams = currentSelection?.params;
@@ -843,14 +844,14 @@ export function App() {
     // Until the data has loaded and any earlier choices are back, there is nothing newer to keep.
     if (!snapshotId || kept || link) return;
     writeTab({
-      search: searchInput,
+      search,
       cms70Only,
       comparison:
         tabSnapshot && tabParams && isReadyToCompare(tabParams)
           ? { snapshot_id: tabSnapshot, params: tabParams }
           : null,
     });
-  }, [snapshotId, kept, link, searchInput, cms70Only, tabSnapshot, tabParams]);
+  }, [snapshotId, kept, link, search, cms70Only, tabSnapshot, tabParams]);
   // After opening a comparison or starting over, move focus once its destination has rendered.
   useEffect(() => {
     if (!focusNext.current || (focusNext.current === "results-heading" && !linkNotice && !canAct))
