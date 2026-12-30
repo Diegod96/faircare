@@ -94,8 +94,9 @@ export const readVerified = (
   release: Location,
   name: string,
   { bytes, sha256 }: { bytes: number; sha256: string },
+  open = readFrom,
 ) =>
-  readFrom(
+  open(
     release,
     name,
     (size) => size === bytes,

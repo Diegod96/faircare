@@ -3,6 +3,8 @@
  * publication faults. Runs on a stand-in catalog, and on Postgres when FAIRCARE_PARITY_PG names a
  * disposable container.
  */
+
+import { randomBytes } from "node:crypto";
 import {
   cpSync,
   mkdirSync,
@@ -36,11 +38,14 @@ import {
   MAX_BLOCK_BYTES,
   MAX_NODE_BYTES,
   NATIVE_FILES,
+  type NativeManifest,
   nativeManifestText,
   parseNativeManifest,
+  readBlocks,
 } from "../src/server/native-format.js";
 import { type NativeCatalogClient, nativeReader } from "../src/server/native-reader.js";
 import { POLICY_LOOKUPS_FILENAME } from "../src/server/policy-lookups.js";
+import { readFrom } from "../src/server/release-files.js";
 import {
   MAX_MANIFEST_BYTES,
   ReleaseUnavailableError,
@@ -1096,4 +1101,167 @@ it.each([
   const query = { ...J0001, code_type: "CPT", billing_code: "00100" };
   const { comparison } = await nativeReader(client, root)();
   await expect(comparison(query)).rejects.toThrow("The request needs too much of the release");
+});
+
+/** `readFrom`, noting what is opened and read. `during` runs inside each read, before its bytes. */
+function watchFiles() {
+  const seen = {
+    opened: [] as string[],
+    reads: [] as string[],
+    /** The most reads that were under way together. */
+    together: 0,
+    during: async (_name: string) => {},
+  };
+  let running = 0;
+  const open: typeof readFrom = (location, name, acceptsSize, use) => {
+    seen.opened.push(name);
+    return readFrom(location, name, acceptsSize, (read, size) =>
+      use(async (offset, bytes) => {
+        seen.reads.push(name);
+        seen.together = Math.max(seen.together, ++running);
+        try {
+          await seen.during(name);
+          return await read(offset, bytes);
+        } finally {
+          running--;
+        }
+      }, size),
+    );
+  };
+  const clear = () => Object.assign(seen, { opened: [], reads: [], together: 0 });
+  return { seen, open, clear };
+}
+
+describe("reads", () => {
+  let root: string;
+  let catalog: TestCatalog;
+  beforeEach(async () => {
+    root = mkdtempSync(join(tmpdir(), "faircare-native-reads-"));
+    cpSync(join(packed, DIGEST), join(root, DIGEST), { recursive: true });
+    catalog = memoryCatalog();
+    await admitNative(catalog, root, DIGEST, null);
+  });
+  afterEach(() => rmSync(root, { recursive: true, force: true }));
+  const blocksOf = (code: string) => {
+    const entry = readEntries(join(root, DIGEST)).find((e) => e[1] === code);
+    if (!entry) throw new Error("No such code");
+    return { eligibility: entry[3], prices: entry[5] };
+  };
+
+  it("reads neighbouring blocks of a comparison at once, one read per file", async () => {
+    const { eligibility, prices } = blocksOf("J0001");
+    expect([eligibility.length, prices.length]).toEqual([3, 3]);
+    const { seen, open } = watchFiles();
+    const reader = nativeReader(catalog, root, { open });
+    expect((await answerCase({ reader }, drug)).status).toBe(200);
+    // Every file goes through `open`, the whole ones too. Two of the price blocks have the payer.
+    const files = ["eligibility.ndjson", "prices.ndjson", "quality.json", "sources.json"];
+    expect(seen.opened.toSorted()).toEqual(files);
+    expect(seen.reads.toSorted()).toEqual(files);
+  });
+
+  it("reads scattered blocks of a search side by side", async () => {
+    const { seen, open } = watchFiles();
+    const reader = nativeReader(catalog, root, { open });
+    const scattered = { name: "scattered", path: "/api/catalog?q=service&limit=4" };
+    expect((await answerCase({ reader }, scattered)).status).toBe(200);
+    expect(seen.opened.toSorted()).toEqual(["lists.ndjson", "pickers.json", "search.json"]);
+    seen.together = 0;
+    seen.reads = [];
+    expect((await answerCase({ reader }, scattered)).status).toBe(200);
+    // Blocks 0 and 1 are neighbours, and 4 is apart.
+    expect(seen.reads.filter((name) => name === "lists.ndjson")).toHaveLength(2);
+    expect(seen.together).toBe(2);
+  });
+
+  it("answers 503 for a damaged block in the middle of one read", async () => {
+    const { eligibility } = blocksOf("J0001");
+    const path = join(root, DIGEST, "eligibility.ndjson");
+    const data = readFileSync(path);
+    const at = (eligibility[1]?.[0] as number) + 2;
+    data[at] = ~Number(data[at]);
+    writeFileSync(path, data);
+    const { seen, open } = watchFiles();
+    const reader = nativeReader(catalog, root, { open });
+    const { status, body } = await answerCase({ reader }, drug);
+    expect({ status, body }).toEqual(UNAVAILABLE);
+    expect(seen.reads.filter((name) => name === "eligibility.ndjson")).toHaveLength(1);
+    expect(seen.opened).not.toContain("prices.ndjson");
+  });
+
+  it.each([
+    ["one read", [0, 1, 2], 1],
+    ["reads side by side", [0, 2], 2],
+  ])("gives others a turn between the blocks of %s, and stops if the client left", async (...c) => {
+    const [, wanted, reads] = c;
+    const { eligibility } = blocksOf("J0001");
+    const named = wanted.map((n) => eligibility[n] as (typeof eligibility)[0]);
+    const manifest = await verifyNative(root, DIGEST);
+    const { seen, open } = watchFiles();
+    const controller = new AbortController();
+    const location = { root, digest: DIGEST, signal: controller.signal };
+    const used: number[] = [];
+    const reading = readBlocks({ location, manifest, open }, "eligibility", named, (_, i) => {
+      used.push(i);
+      setImmediate(() => controller.abort());
+    });
+    await expect(reading).rejects.toThrow("The request was cancelled");
+    expect(used).toEqual([0]);
+    expect(seen.reads).toHaveLength(reads);
+  });
+
+  describe("of large blocks", () => {
+    /** Blocks of 3 MiB as stored, side by side in a file of their own. */
+    const BYTES = 3 * 1024 * 1024;
+    const large = () => {
+      const stored = Array.from({ length: 3 }, (_, n) => {
+        const text = randomBytes(BYTES).toString("base64");
+        return deflateSync(`${JSON.stringify(["CPT", String(n), { text }])}\n`);
+      });
+      let offset = 0;
+      const blocks = stored.map((data): [number, number, string, number] => {
+        offset += data.length;
+        return [offset - data.length, data.length, sha256Hex(data), 1];
+      });
+      writeFileSync(join(root, DIGEST, "lists.ndjson"), Buffer.concat(stored));
+      const manifest = {
+        limits: { block_rows: 8, block_bytes: MAX_BLOCK_BYTES },
+        files: { "lists.ndjson": { bytes: offset } },
+      } as NativeManifest;
+      return { blocks, files: { location: { root, digest: DIGEST }, manifest } };
+    };
+
+    it("never holds more than one block's limit of stored bytes", async () => {
+      const { blocks, files } = large();
+      const { seen, open } = watchFiles();
+      const used: unknown[] = [];
+      await readBlocks({ ...files, open }, "lists", blocks, (rows, i, bytes) => {
+        used.push([i, rows[0]?.[1], bytes > BYTES, seen.reads.length]);
+      });
+      // Two fit together. The third is read once they have been handed over.
+      expect(used).toEqual([
+        [0, "0", true, 1],
+        [1, "1", true, 1],
+        [2, "2", true, 2],
+      ]);
+      expect(seen.together).toBe(1);
+    });
+
+    it("refuses a block outside its file before memory is reserved for it", async () => {
+      const { blocks, files } = large();
+      const last = blocks[2] as (typeof blocks)[0];
+      const reserved = vi.spyOn(Buffer, "alloc");
+      try {
+        // Beyond the end, as the neighbour of a block that is right and on its own.
+        for (const offset of [last[0] + last[1], 4 * BYTES]) {
+          const wrong: typeof blocks = [last, [offset, BYTES, last[2], 1]];
+          await expect(readBlocks(files, "lists", wrong, () => {})).rejects.toThrow("truncated");
+        }
+        const sizes = reserved.mock.calls.map(([size]) => size);
+        expect(Math.max(0, ...sizes)).toBeLessThanOrEqual(last[1]);
+      } finally {
+        reserved.mockRestore();
+      }
+    });
+  });
 });

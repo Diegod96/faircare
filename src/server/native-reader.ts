@@ -38,6 +38,7 @@ import {
   type CatalogClient,
   checkAbort,
   type Location,
+  readFrom,
 } from "./release-files.js";
 import { MAX_MANIFEST_BYTES, ReleaseUnavailableError, sha256Hex } from "./release-format.js";
 import type { Release, ReleaseReader } from "./release-reader.js";
@@ -111,12 +112,16 @@ type IndexBuild = {
 };
 
 /** Has a signal of its own, because the request that starts it can leave before the others. */
-function startIndex(location: Location, manifest: NativeManifest): IndexBuild {
+function startIndex(
+  location: Location,
+  manifest: NativeManifest,
+  open: typeof readFrom,
+): IndexBuild {
   const stop = new AbortController();
   const { signal } = stop;
   const build = async () => {
     const { blocks, rows } = await readJson(
-      { location: { ...location, signal }, manifest },
+      { location: { ...location, signal }, manifest, open },
       "search.json",
     );
     const index = await buildSearchIndex(rows, () => checkAbort(signal));
@@ -139,7 +144,7 @@ function orCancelled<T>(work: Promise<T>, signal: AbortSignal | undefined): Prom
 export function nativeReader(
   client: NativeCatalogClient,
   root: string,
-  { queryTimeoutMs = QUERY_TIMEOUT_MS } = {},
+  { queryTimeoutMs = QUERY_TIMEOUT_MS, open = readFrom } = {},
 ): ReleaseReader {
   // The active release's verified procedures, never an answer. Its digest names its exact content.
   let indexed: IndexBuild | undefined;
@@ -167,7 +172,7 @@ WHERE octet_length(r.manifest) <= ${MAX_MANIFEST_BYTES}
     if (active.snapshot_id !== manifest.snapshot.snapshot_id) {
       throw new ReleaseUnavailableError("The catalog names another snapshot");
     }
-    const files = { location: { root, digest, signal }, manifest };
+    const files = { location: { root, digest, signal }, manifest, open };
 
     let spent = Buffer.byteLength(String(active.manifest));
     const spend = (bytes: number) => {
@@ -197,7 +202,7 @@ WHERE octet_length(r.manifest) <= ${MAX_MANIFEST_BYTES}
     const search = async () => {
       if (indexed?.digest !== digest) {
         spend(manifest.files["search.json"].bytes);
-        const started = startIndex({ root, digest }, manifest);
+        const started = startIndex({ root, digest }, manifest, open);
         indexed = started;
         const settled = (keep: boolean) => {
           started.isDone = true;
