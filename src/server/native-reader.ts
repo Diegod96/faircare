@@ -62,7 +62,8 @@ export const QUERY_TIMEOUT_MS = 15_000;
 const MAX_KEPT_BYTES = 4 * 1024 * 1024;
 // ponytail: one number, for a function with 2 GB, where Node's heap gets about 1 GB. Measure before
 // raising it: a release of Philadelphia, a fresh server for each mix, `--max-old-space-size=1024`,
-// and as many of the heaviest requests at once. Four peak at 1.11 GB, and still pass with 768 MB.
+// and twice as many of the heaviest requests. With four at a time, eight peak at 1.11 GB, and
+// still pass with 768 MB.
 const MAX_LARGE_READS = 4;
 
 /**

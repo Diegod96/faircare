@@ -206,7 +206,7 @@ Commit `2cc9ebd` on the December 2026 snapshot (24,340,345 rates, 26 hospitals, 
 - **Synthetic by default.** The publish command, which doesn't exist yet, must refuse a release that isn't synthetic unless an explicit flag allows it.
 - **Before each deploy** pack the active snapshot with the new code, on the same Node version. Another digest means that the rules a release holds have changed, so it needs a new policy or format version. A test asks for one when the shared rules change, but it doesn't cover the packer's own queries.
 - **A new policy or format version** needs a new release under a new snapshot ID, because the catalog keeps one release per snapshot and refuses other bytes under an ID it has. Rehearsed on fictional data:
-  1. Import again with the new code: `pnpm ingest:phl --snapshot-id <new ID>`. Then pack and check it.
+  1. Import again with the new code: `pnpm ingest:phl --snapshot-id <new ID>`. It downloads the hospitals' files again, and parses only those that changed, unless the normalizer version did. Then pack and check it.
   2. Publish it together with the deploy. Code that doesn't match the active release answers 503, so there is a short gap.
   3. Going back takes the older release and the older deploy, with the same gap.
 
