@@ -15,6 +15,7 @@ import {
   formatPayer,
   formatRelaxableField,
   formatReportingPeriod,
+  isPayerOffered,
   type Procedure,
   relaxableChoice,
   syncParamsForDrugBilling,
@@ -112,18 +113,20 @@ export function decodeComparison(hash: string): SharedComparison | "invalid" | n
 }
 
 /** Whether every free-form choice is one the snapshot offers, so the filters can show it as is. */
-export function isOffered(
+export const isOffered = (
   params: CompareParams,
   proc: Procedure,
   catalog: Pick<CatalogResult, "payers" | "measures">,
+) => isPayerOffered(params, catalog.payers) && isOfferedApartFromPayer(params, proc, catalog);
+
+/** The same, for choices whose insurance the page can still ask for. */
+export function isOfferedApartFromPayer(
+  params: CompareParams,
+  proc: Procedure,
+  catalog: Pick<CatalogResult, "measures">,
 ): boolean {
   const billing = drugBillingOptions(proc, params);
   return (
-    catalog.payers.some(
-      (p) =>
-        p.payer_canonical === params.payer_canonical &&
-        p.line_of_business === params.line_of_business,
-    ) &&
     catalog.measures.some(
       (m) => m.measure_id === params.measure_id && m.reporting_period === params.reporting_period,
     ) &&

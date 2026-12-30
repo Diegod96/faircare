@@ -43,6 +43,7 @@ import {
   hasHospitals,
   hasSupportedBasis,
   insuranceModeFor,
+  isPayerOffered,
   isReadyToCompare,
   type Procedure,
   pickInitialProcedure,
@@ -54,7 +55,13 @@ import {
   UNRANKED_REASON,
   unrankedPrices,
 } from "./format.js";
-import { decodeComparison, isOffered, readTab, writeTab } from "./saved.js";
+import {
+  decodeComparison,
+  isOffered,
+  isOfferedApartFromPayer,
+  readTab,
+  writeTab,
+} from "./saved.js";
 
 // ---- Theme (System / Light / Dark) ----
 
@@ -751,7 +758,11 @@ export function App() {
       const { params: wanted } = restoring;
       const procedure =
         listedProc ?? revalidation.data?.data.procedures.find((p) => sameProcedure(p, wanted));
-      if (procedure && hasSupportedBasis(procedure) && isOffered(wanted, procedure, catalog)) {
+      if (
+        procedure &&
+        hasSupportedBasis(procedure) &&
+        isOfferedApartFromPayer(wanted, procedure, catalog)
+      ) {
         setSelection(restoredSelection(catalog.snapshot_id, procedure, wanted));
       }
       setKept(null);
@@ -769,6 +780,7 @@ export function App() {
     sameProcedure(proc, params) &&
     hasSupportedBasis(proc) &&
     AMOUNT_BASES.includes(params.amount_basis) &&
+    isPayerOffered(params, catalog?.payers ?? []) &&
     isReadyToCompare(params)
       ? params
       : null;

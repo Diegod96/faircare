@@ -52,10 +52,12 @@ import {
   formatQualityScore,
   formatReportingPeriod,
   formatUsdAxis,
+  isPayerOffered,
   isReadyToCompare,
   priceRankText,
   publishedAmount,
   rankTied,
+  revalidateSearchParams,
   type SearchParams,
   syncParamsForAmountBasis,
   syncParamsForDrugBilling,
@@ -530,6 +532,55 @@ describe("deriveInitialParams", () => {
     });
     // Nobody has chosen yet on a first visit, so it opens on a price that exists.
     expect(deriveInitialParams({ ...catalog, procedures: [cashOnly] })).toMatchObject(cash);
+  });
+
+  it.each([
+    ["an insurance", "independence_blue_cross", "Independence Blue Cross (Commercial)"],
+    ["self-pay", "self_pay", "Self-Pay / Uninsured"],
+  ])("keeps %s that the updated data no longer has, and asks for another", (_, gone, name) => {
+    const before = phlCatalog();
+    const proc = before.procedures[2] as CatalogResult["procedures"][number];
+    const payer = before.payers.find((p) => p.payer_canonical === gone);
+    const chosen = {
+      ...syncParamsForPayer(deriveInitialParams(before) as CompareParams, payer as never, proc),
+      measure_id: "COMP_HIP_KNEE",
+    };
+    const after = phlCatalog({ payers: before.payers.filter((p) => p !== payer) });
+    expect(revalidateSearchParams(chosen, false, proc, after)?.params).toEqual(chosen);
+    expect(isPayerOffered(chosen, before.payers)).toBe(true);
+    expect(isPayerOffered(chosen, after.payers)).toBe(false);
+
+    // Other choices don't pick an insurance either.
+    const other = before.procedures[1] as CatalogResult["procedures"][number];
+    const insurance = {
+      payer_canonical: chosen.payer_canonical,
+      line_of_business: chosen.line_of_business,
+    };
+    expect(syncParamsForProcedure(chosen, other, after)).toMatchObject(insurance);
+    expect(syncParamsForAmountBasis(chosen, "v3_allowed_median", proc, after.payers)).toMatchObject(
+      insurance,
+    );
+
+    const controls = (catalog: CatalogResult) =>
+      html(
+        createElement(SearchControls, {
+          search: "",
+          onSearch: noop,
+          cms70Only: false,
+          onCms70Only: noop,
+          procedures: catalog.procedures,
+          searching: false,
+          catalog,
+          selectedProc: proc,
+          onSelectProc: noop,
+          params: chosen,
+          onChange: noop,
+        }),
+      );
+    const asked = `The updated data has no prices for ${name}. Choose another option to see prices.`;
+    expect(text(controls(after))).toContain(asked);
+    expect(controls(after)).toContain('<option value="" disabled="" selected="">Choose your');
+    expect(text(controls(before))).not.toMatch(/no prices for|Choose your insurance/);
   });
 });
 
