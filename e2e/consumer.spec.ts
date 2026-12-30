@@ -832,6 +832,7 @@ for (const { range, price, step, score = 0.0015 } of [
   { range: "a cent around $12", price: 12, step: 0.005 },
   { range: "$40,000", price: 20_000, step: 20_000 },
   { range: "a cent below $10", price: 9.99, step: 0.005 },
+  { range: "$140,500 above $108,466", price: 108_466, step: 70_250 },
   { range: "a cent around $12, with long scores", price: 12, step: 0.005, score: 0.000002 },
 ]) {
   test(`gives close values their own axis labels: prices within ${range}`, async ({
