@@ -11,6 +11,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createApp, loadFinancialAidConfig } from "../src/server/app.js";
 import { createDb } from "../src/server/db.js";
 import { loadManifest } from "../src/server/manifest.js";
+import { RELAXABLE_WORDS } from "../src/shared/brief-claims.js";
 import { computeParetoFrontier } from "../src/shared/pareto.js";
 import {
   CatalogQuerySchema,
@@ -732,6 +733,25 @@ describe("frozen consumer states", () => {
     expect(packaged).toContain("Reset search");
     expect(packaged).not.toContain(none);
     expect(packaged).not.toMatch(/widen the match|don't match exactly/);
+  });
+
+  it("State 1: offers to widen only when that can still help", () => {
+    const empty = comparison({ price_cohort_n: 0 });
+    expect(text(view(empty))).toContain("Try another option, or widen the match.");
+
+    // The match never widens to another price type.
+    const missing = text(view(empty, SELF_PAY, { missingPriceType: "Discounted cash price" }));
+    expect(missing).toContain(
+      "No hospital price file has this price type for this procedure: Discounted cash price. Change the insurance or price type to see the prices there are.",
+    );
+    expect(missing).not.toMatch(/widen the match|don't match exactly/);
+
+    const relaxed = (relaxed_dimensions: ComparisonResult["relaxed_dimensions"]) =>
+      text(view({ ...empty, policy_tier: "relaxed", relaxed_dimensions }));
+    expect(relaxed(["methodology"])).toContain("or let more things differ under Price matching.");
+    expect(relaxed(["methodology"])).not.toContain("widen the match");
+    const all = Object.keys(RELAXABLE_WORDS) as ComparisonResult["relaxed_dimensions"];
+    expect(relaxed(all)).toContain("Try another option.");
   });
 
   it.each([

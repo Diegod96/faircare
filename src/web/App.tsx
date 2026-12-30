@@ -6,6 +6,7 @@ import {
   useQueryClient,
 } from "@tanstack/react-query";
 import { type ReactNode, useEffect, useEffectEvent, useId, useRef, useState } from "react";
+import { RELAXABLE_WORDS } from "../shared/brief-claims.js";
 import { AMOUNT_BASES } from "../shared/policy.js";
 import type { ComparisonResult, HospitalResult, InsuranceMode } from "../shared/schemas.js";
 import {
@@ -35,6 +36,7 @@ import {
   deriveInitialParams,
   drugBillingKey,
   drugBillingOptions,
+  formatAmountBasis,
   formatPayer,
   formatRelaxableField,
   formatUsd,
@@ -203,6 +205,8 @@ export function SummaryChips({ comparison: c }: { comparison: ComparisonResult }
 /** States 1–3: nothing to show, a single price source, or a single rated hospital. */
 export function CohortStateNotice(props: {
   comparison: ComparisonResult;
+  /** The price type asked for, when no file has one for this procedure under any filter. */
+  missingPriceType?: string | null;
   onReset?: () => void;
   onTryRelaxed?: () => void;
 }) {
@@ -212,6 +216,16 @@ export function CohortStateNotice(props: {
   // Package prices are never comparable, so a wider match can't bring them in.
   const packageOnly =
     unmatched === 0 && excluded.length > 0 && excluded.every((e) => e.reason === "package_item");
+  const missing = unmatched === 0 && !packageOnly && props.missingPriceType;
+  const canWiden =
+    !packageOnly && !missing && c.relaxed_dimensions.length < Object.keys(RELAXABLE_WORDS).length;
+  const advice = `Try another option${
+    !canWiden
+      ? ""
+      : c.policy_tier === "strict"
+        ? ", or widen the match"
+        : ", or let more things differ under Price matching"
+  }.`;
   const box =
     "rounded-lg border border-slate-300 bg-white p-4 text-sm dark:border-slate-700 dark:bg-slate-900";
   if (!hasHospitals(c)) {
@@ -228,14 +242,16 @@ export function CohortStateNotice(props: {
           {unmatched
             ? `${unmatched} hospital price file${unmatched === 1 ? "" : "s"} matched, but ${
                 unmatched === 1 ? "it isn't" : "none is"
-              } linked to a hospital, so no prices can be shown. Try another option, or widen the match.`
+              } linked to a hospital, so no prices can be shown. ${advice}`
             : packageOnly
               ? "Hospitals publish this procedure only as part of a package, so it has no price of its own to compare. Try another procedure."
-              : `${
-                  excluded.length > 0
-                    ? "No published rates met the comparison rules"
-                    : "No hospital price file published a rate"
-                } for this exact combination of procedure, insurance, price type, setting, and billing class. Try another option, or widen the match.`}
+              : missing
+                ? `No hospital price file has this price type for this procedure: ${missing}. Change the insurance or price type to see the prices there are.`
+                : `${
+                    excluded.length > 0
+                      ? "No published rates met the comparison rules"
+                      : "No hospital price file published a rate"
+                  } for this exact combination of procedure, insurance, price type, setting, and billing class. ${advice}`}
         </p>
         <div className="flex flex-wrap gap-2">
           {props.onReset && (
@@ -243,7 +259,7 @@ export function CohortStateNotice(props: {
               Reset search
             </button>
           )}
-          {c.policy_tier === "strict" && !packageOnly && props.onTryRelaxed && (
+          {c.policy_tier === "strict" && canWiden && props.onTryRelaxed && (
             <button type="button" className="btn-secondary" onClick={props.onTryRelaxed}>
               Include prices that don't match exactly
             </button>
@@ -282,6 +298,7 @@ export function ComparisonView(props: {
   procedureName?: string | null;
   comparison: ComparisonResult;
   query: CompareParams;
+  missingPriceType?: string | null;
   selectedKey: string | null;
   onSelect: (key: string) => void;
   sourceFor?: HospitalResult | null;
@@ -356,7 +373,12 @@ export function ComparisonView(props: {
             </p>
           )}
       </div>
-      <CohortStateNotice comparison={c} onReset={props.onReset} onTryRelaxed={props.onTryRelaxed} />
+      <CohortStateNotice
+        comparison={c}
+        missingPriceType={props.missingPriceType}
+        onReset={props.onReset}
+        onTryRelaxed={props.onTryRelaxed}
+      />
       {hasHospitals(c) && (
         <>
           <section aria-labelledby="hospitals-heading" className="space-y-3">
@@ -1089,6 +1111,13 @@ export function App() {
               comparison={displayed.data}
               procedureName={procedureName}
               query={displayed.query}
+              missingPriceType={
+                proc &&
+                sameProcedure(proc, displayed.query) &&
+                !proc.available_amount_bases.includes(displayed.query.amount_basis)
+                  ? formatAmountBasis(displayed.query.amount_basis)
+                  : null
+              }
               actions={
                 <ComparisonActions
                   key={displayedKey}

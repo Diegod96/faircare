@@ -99,6 +99,25 @@ test("blocks source actions while switching drug units and restores them for the
   await expect(rated.getByRole("radio", { name: new RegExp(summit) })).toHaveCount(0);
 });
 
+test("keeps paying cash when the next procedure has no cash price, and says so", async ({
+  page,
+}) => {
+  const procedure = page.getByRole("combobox", { name: "Procedure", exact: true });
+  const insurance = page.getByRole("combobox", { name: "Insurance", exact: true });
+  await insurance.selectOption({ label: "Self-Pay / Uninsured" });
+  await expect(page.getByText("$700.00", { exact: true })).toBeVisible();
+  await procedure.selectOption("MS-DRG|001");
+  await expect(page.locator('[data-state="zero-results"]')).toContainText(
+    "No hospital price file has this price type for this procedure: Discounted cash price.",
+  );
+  await expect(insurance.locator("option:checked")).toHaveText("Self-Pay / Uninsured");
+  await expect(
+    page.getByRole("button", { name: "Include prices that don't match exactly" }),
+  ).toHaveCount(0);
+  await procedure.selectOption("CPT|00100");
+  await expect(page.getByText("$700.00", { exact: true })).toBeVisible();
+});
+
 test("blocks including inexact prices from changing searches while a new result is pending", async ({
   page,
   baseURL,
@@ -108,7 +127,9 @@ test("blocks including inexact prices from changing searches while a new result 
   const summary = page.getByRole("list", { name: "Comparison summary" });
   const action = "Include prices that don't match exactly";
   await expect(summary).toContainText("Median $1,100.00");
-  await procedure.selectOption(`NDC|${ndc}`);
+  await page.getByText("Billing and quality filters").click();
+  const fees = page.getByRole("combobox", { name: "Which fees are included" });
+  await fees.selectOption("professional");
   await insurance.selectOption({ label: "Self-Pay / Uninsured" });
   await expect(page.getByRole("button", { name: action })).toBeEnabled();
 
@@ -116,7 +137,8 @@ test("blocks including inexact prices from changing searches while a new result 
     page,
     baseURL,
     "/api/compare",
-    (params) => params.get("billing_code") === "00100",
+    (params) =>
+      params.get("payer_canonical") === "self_pay" && params.get("billing_class") === "facility",
   );
   const relaxedRequests: string[] = [];
   page.on("request", (request) => {
@@ -126,12 +148,13 @@ test("blocks including inexact prices from changing searches while a new result 
     }
   });
   try {
-    await procedure.selectOption("CPT|00100");
+    await fees.selectOption("facility");
     await delay.arrived;
     const stale = page.locator("[inert]");
     await expect(stale).toHaveAttribute("aria-busy", "true");
     await tryInactiveAction(page, stale.getByRole("button", { name: action, includeHidden: true }));
     await expect(procedure).toHaveValue("CPT|00100");
+    await expect(fees).toHaveValue("facility");
     await expect(
       page.getByRole("checkbox", { name: /Include prices that don't match exactly/ }),
     ).not.toBeChecked();
