@@ -4,6 +4,11 @@ export function isDrugHcpcs(code: { code_type: string; billing_code: string }) {
   return code.code_type === "HCPCS" && /^[JQC]\d{4}$/.test(code.billing_code);
 }
 
+/** A code that names a drug, whose amounts mean nothing without a unit. */
+export function isDrugCode(code: { code_type: string; billing_code: string }) {
+  return code.code_type === "NDC" || isDrugHcpcs(code);
+}
+
 /** A populated cohort without a median retains file evidence only. */
 export function unrankedPrices(c: { price_cohort_n: number; cohort_p50: number | null }) {
   return c.price_cohort_n > 0 && c.cohort_p50 === null;

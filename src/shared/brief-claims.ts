@@ -1,6 +1,11 @@
 import { compareText } from "./compare-text.js";
 import type { AmountBasis } from "./ingest-schemas.js";
-import { billingScopeNote, COMPARABILITY_POLICY_V1 as POLICY, unrankedPrices } from "./policy.js";
+import {
+  billingScopeNote,
+  isDrugCode,
+  COMPARABILITY_POLICY_V1 as POLICY,
+  unrankedPrices,
+} from "./policy.js";
 import type {
   ApprovedScriptPrompt,
   BriefClaim,
@@ -181,6 +186,9 @@ export function buildBriefClaims(
   // The cohort also counts price files matched to no hospital, which the comparison can't show.
   const matched = new Set(all.map((h) => h.mrf_id)).size;
   const unmatched = n - matched;
+  // With any code set accepted, a code that is no drug itself can cover several.
+  const mixesDrugs =
+    comparison.relaxed_dimensions.includes("code_set_signature") && !isDrugCode(query);
   const basis = BASIS_LABEL[query.amount_basis];
   const code = `${query.code_type} ${query.billing_code}`;
   type ClaimInput = Omit<BriefClaim, "source" | "ccn" | "mrf_id" | "requires"> &
@@ -227,7 +235,9 @@ export function buildBriefClaims(
       pinned(
         "claim:caveat:drug_units",
         "caveat",
-        "Drug quantities or unit types differ or are missing. No unit conversion was made. File ranges may cover different units and cannot be ranked.",
+        mixesDrugs
+          ? "Drugs, drug quantities or unit types differ or are missing. No unit conversion was made. File ranges may cover different drugs or units and cannot be ranked."
+          : "Drug quantities or unit types differ or are missing. No unit conversion was made. File ranges may cover different units and cannot be ranked.",
       ),
     );
   } else if (n === 2) {
@@ -470,7 +480,7 @@ export function buildBriefClaims(
           label,
           siblings,
           query.reporting_period,
-          unranked,
+          unranked ? (mixesDrugs ? "drugs or units" : "units") : null,
           comparison,
           all,
         ),
@@ -494,13 +504,14 @@ function describeHospital(
   measureLabel: string,
   siblings: readonly HospitalResult[],
   period: string,
-  unranked: boolean,
+  unconfirmed: string | null,
   comparison: ComparisonResult,
   all: readonly HospitalResult[],
 ): string {
+  const unranked = unconfirmed !== null;
   const parts = [
     (unranked
-      ? `${h.hospital_name}: published ${basis} amounts across unconfirmed units `
+      ? `${h.hospital_name}: published ${basis} amounts across unconfirmed ${unconfirmed} `
       : `${h.hospital_name}: median ${basis} ${usd(h.mrf_median_usd)} `) +
       `(range ${usd(h.mrf_min_usd)}–${usd(h.mrf_max_usd)} across ${h.eligible_row_count} eligible rate${h.eligible_row_count === 1 ? "" : "s"})`,
   ];

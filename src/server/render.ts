@@ -4,7 +4,7 @@
  */
 import { compareText } from "../shared/compare-text.js";
 import { computeParetoFrontier } from "../shared/pareto.js";
-import { isDrugHcpcs } from "../shared/policy.js";
+import { isDrugCode } from "../shared/policy.js";
 import {
   type CatalogResult,
   CatalogResultSchema,
@@ -123,6 +123,18 @@ export function rejectOtherSnapshot(snapshot: SnapshotIdentity, read: object) {
   }
 }
 
+/** The drug codes in each signature that names any. Only a relaxed signature has badges. */
+const matchedDrugs = (badges: ComparisonRows["badges"]) =>
+  badges
+    .filter((b) => b.dim === "code_set_signature")
+    .map((b) =>
+      (b.value ?? "").split("|").filter((part) => {
+        const [code_type = "", ...code] = part.split(":");
+        return isDrugCode({ code_type, billing_code: code.join(":") });
+      }),
+    )
+    .filter((codes) => codes.length > 0);
+
 /** Turns one release's rows into the response. Every reader shares this step. */
 export function renderComparison(
   snapshot: SnapshotIdentity,
@@ -143,11 +155,14 @@ export function renderComparison(
       : new Set([query[field]]);
   const units = values("drug_unit");
   const types = values("drug_type");
+  const drugs = isDrugCode(query) ? [] : matchedDrugs(badges);
   const comparable =
     units.size === 1 &&
     types.size === 1 &&
+    // One drug may go by an NDC and a HCPCS code, so all its items must share either.
+    (!drugs[0] || drugs[0].some((code) => drugs.every((codes) => codes.includes(code)))) &&
     ((!units.has(null) && !types.has(null)) ||
-      (query.code_type !== "NDC" && !isDrugHcpcs(query) && units.has(null) && types.has(null)));
+      (!isDrugCode(query) && !drugs.length && units.has(null) && types.has(null)));
 
   const badgesByMrf = new Map<string, string[]>();
   for (const b of badges) {

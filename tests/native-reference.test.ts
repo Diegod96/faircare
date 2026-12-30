@@ -606,6 +606,50 @@ describe("prices that a brief could describe wrongly", () => {
     },
     TIMEOUT,
   );
+
+  const ndc = (n: number) => ({ type: "NDC", code: `0000${n}-0800-01` });
+  const J = { type: "HCPCS", code: "J0002" };
+  const ml = { unit: "10", type: "ML" };
+  it.each([
+    ["three drugs without units", [[ndc(1)], [ndc(2)], [ndc(3)]], {}, false],
+    ["one drug without units", [[ndc(1)], [ndc(1)], [ndc(1)]], {}, false],
+    ["three drugs in the same unit", [[ndc(1)], [ndc(2)], [ndc(3)]], ml, false],
+    ["two HCPCS drugs in the same unit", [[J], [{ ...J, code: "J0003" }]], ml, false],
+    ["one drug in one unit", [[ndc(1)], [ndc(1)], [ndc(1)]], ml, true],
+    ["one drug under two code systems", [[J, ndc(1)], [J], [J, ndc(2)]], ml, true],
+    ["no drug", [[{ type: "CPT", code: "00701" }], [{ type: "CPT", code: "00702" }]], {}, true],
+  ] as const)(
+    "ranks revenue code 250 only for one drug and unit: %s",
+    async (_, sets, units, ranked) => {
+      const added = sets.map((codes, n) => ({
+        mrf: ["M1", "M3", "M4"][n] ?? "",
+        codes: [{ type: "RC", code: "250" }, ...codes],
+        amounts: [`${n + 1}0.00`],
+        ...units,
+      }));
+      const { unit: drug_unit = null, type: drug_type = null } = units as Partial<typeof ml>;
+      const query = { ...CPT_00200, code_type: "RC", billing_code: "250", drug_unit, drug_type };
+      const { comparison, claims, text } = await answers(
+        withItems(added),
+        relaxed(query, "code_set_signature"),
+      );
+      const { hospitals, unrated_hospitals, cohort_p25, cohort_p50, cohort_p75 } = comparison;
+      expect(comparison.price_cohort_n).toBe(sets.length);
+      const ranks = [...hospitals, ...unrated_hospitals].map((h) => h.price_percentile_rank);
+      for (const value of [...ranks, cohort_p25, cohort_p50, cohort_p75]) {
+        expect(value !== null).toBe(ranked);
+      }
+      expect(claims.some((c) => c.kind === "price_low" || c.kind === "price_high")).toBe(ranked);
+      expect(text("caveat:drug_units")).toBe(
+        ranked
+          ? undefined
+          : "Drugs, drug quantities or unit types differ or are missing. No unit conversion was made. File ranges may cover different drugs or units and cannot be ranked.",
+      );
+      const summaries = claims.filter((c) => c.kind === "hospital_summary");
+      expect(summaries.every((c) => c.text.includes("unconfirmed drugs or units"))).toBe(!ranked);
+    },
+    TIMEOUT,
+  );
 });
 
 describe("a cohort with repeated prices", () => {
