@@ -974,11 +974,11 @@ describe("buildBriefClaims", () => {
       "same Synthetic star rating",
     );
     expect(claims.find((c) => c.id === "claim:hospital:990201")?.text).toContain(
-      "another price file has a lower price for the same rating or a better rating at no higher price",
+      "another result has a lower price for the same rating or a better rating at no higher price",
     );
   });
 
-  it("says that a price file is beaten, not by whom, when it can be the hospital's own", () => {
+  it("says that a result is beaten, not by whose or which file", () => {
     const four = { ...qm("990101", 4, null), direction: "higher_is_better" as const };
     const claims = buildBriefClaims(
       comparisonOf(
@@ -992,8 +992,22 @@ describe("buildBriefClaims", () => {
       Q,
     );
     const text = claims.find((c) => c.id === "claim:hospital:990101:MB")?.text;
-    expect(text).toContain("another price file has a lower price for the same rating");
-    expect(text).not.toContain("another hospital");
+    expect(text).toContain("another result has a lower price for the same rating");
+    expect(text).not.toMatch(/another (hospital|price file)/);
+
+    // Two hospitals that share the only price file.
+    const shared = buildBriefClaims(
+      comparisonOf(
+        [
+          hr("990101", "MA", 1000, four),
+          hr("990201", "MA", 1000, { ...four, facility_id: "990201", score_numeric: 3 }),
+        ],
+        [],
+      ),
+      Q,
+    ).find((c) => c.id === "claim:hospital:990201")?.text;
+    expect(shared).toContain("a better rating at no higher price");
+    expect(shared).not.toMatch(/another (hospital|price file)/);
   });
 
   it("explains a better rating at the same price only when intervals separate", () => {
