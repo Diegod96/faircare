@@ -27,7 +27,7 @@ The [reader contract](release-parity.md#reader-contract) applies in full: one ge
 1. One statement reads the pointer and the manifest. The pointer's publication must be the one that published the pointer's release, and the manifest must match the digest that names it.
 2. A comparison, or provenance for a billing code, sends one more statement for the catalog rows that lead to that code. Nothing else needs a second one, and no request reads the whole catalog.
 3. Files are opened inside the release only, never through a link. Each block or file is hashed before it is used, and nothing is answered until all of them are. The small JSON files are read once per release and then [kept](#kept).
-4. Blocks are read in batches of at most 8 MiB as stored. Neighbours in the file are one read, and the reads of a batch run side by side. They are still hashed, inflated, parsed and used one by one, and other requests get a turn in between.
+4. Blocks are read in batches of at most 8 MiB as stored and 25 separate reads. Neighbours in the file are one read, and the reads of a batch run side by side. They are still hashed, inflated, parsed and used one by one, and other requests get a turn in between.
 
 **A missing code is proven missing.** The catalog is a tree of rows, 32 entries to each, in which every row carries the hashes of the rows below and the manifest carries the root's. The path to a code proves its entry, or proves that the neighbours have nothing between them. A deleted or edited row on that path is a 503 and never an empty answer. A damaged row elsewhere doesn't affect the request. A row that Postgres withholds because of its size is a 503 as well, since it proves nothing.
 
@@ -48,6 +48,7 @@ The [reader contract](release-parity.md#reader-contract) applies in full: one ge
 | One catalog statement | 15 seconds | |
 | Comparisons at once, per reader | 4, those for a brief included. The rest wait in order. | |
 | Stored blocks held at once, per request | 8 MiB | |
+| Separate reads of blocks at once, per request | 25, so that a search of the usual 25 results is one round trip | |
 | Small JSON file that is kept | 4 MiB. A larger one is read on every request. | |
 
 Postgres checks the sizes of the manifest and the catalog rows inside the statement, so text over the limit never leaves it. Packing, loading and publishing keep to the limits on single files, blocks, rows and types, so a release over those isn't admitted. The manifest can set lower limits for its blocks, but no higher ones. A block is as large as it is so that RC 250, with 9.5 million prices, can name all of its blocks in one catalog row.

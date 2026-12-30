@@ -42,6 +42,8 @@ export const MAX_CODES_BYTES = 256 * MiB;
  * row: 9.5 million rows in December 2026. Only a row that is larger by itself exceeds the bytes.
  */
 export const NATIVE_LIMITS = { block_rows: 16_384, block_bytes: 4 * MiB };
+/** Separate reads at once. The usual 25 results of a search are in up to 25 blocks: one round trip. */
+const MAX_BATCH_READS = 25;
 /** Everything one request may read from files and the catalog. Blocks count as inflated. */
 export const MAX_REQUEST_BYTES = 256 * MiB;
 /**
@@ -450,9 +452,10 @@ function inflate(data: Buffer, maxOutputLength: number) {
 
 /**
  * Reads the named blocks from one opened file, verifies each in full and hands it over, in order.
- * They are read in batches of at most `MAX_BLOCK_BYTES` as stored: neighbours in one read, and a
- * batch's reads side by side. `use` gets one block's rows and inflated size, and they are dropped
- * before the next is inflated. Nothing may be answered until this returns: a later block can fail.
+ * They are read in batches of at most `MAX_BLOCK_BYTES` as stored and `MAX_BATCH_READS` reads:
+ * neighbours in one read, and a batch's reads side by side. `use` gets one block's rows and
+ * inflated size, and they are dropped before the next is inflated. Nothing may be answered until
+ * this returns: a later block can fail.
  */
 export async function readBlocks(
   { location, manifest, open = readFrom }: Files,
@@ -475,10 +478,11 @@ export async function readBlocks(
           throw new ReleaseUnavailableError("A block exceeds the release limits");
         }
         if (size > 0 && size + bytes > MAX_BLOCK_BYTES) break;
-        size += bytes;
         const last = batch.at(-1);
         if (last && last.offset + last.bytes === offset) last.bytes += bytes;
-        else batch.push({ offset, bytes });
+        else if (batch.length < MAX_BATCH_READS) batch.push({ offset, bytes });
+        else break;
+        size += bytes;
       }
       const first = next;
       const parts = await all(batch.map(({ offset, bytes }) => read(offset, bytes)));

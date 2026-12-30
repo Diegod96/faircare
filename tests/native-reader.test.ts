@@ -1239,6 +1239,36 @@ describe("reads", () => {
     expect(seen.reads).toHaveLength(reads);
   });
 
+  it("reads at most 25 places of a file at once, whatever they add up to", async () => {
+    // Pairs of neighbours, each pair apart from the next: 30 reads for 60 blocks.
+    const stored = Array.from({ length: 90 }, (_, n) =>
+      deflateSync(`${JSON.stringify(["CPT", String(n), {}])}\n`),
+    );
+    let offset = 0;
+    const blocks = stored.map((data): [number, number, string, number] => {
+      offset += data.length;
+      return [offset - data.length, data.length, sha256Hex(data), 1];
+    });
+    writeFileSync(join(root, DIGEST, "lists.ndjson"), Buffer.concat(stored));
+    const manifest = {
+      limits: { block_rows: 8, block_bytes: MAX_BLOCK_BYTES },
+      files: { "lists.ndjson": { bytes: offset } },
+    } as NativeManifest;
+    const named = blocks.filter((_, n) => n % 3 < 2);
+    const { seen, open } = watchFiles();
+    const used: unknown[] = [];
+    const readsBefore: number[] = [];
+    const files = { location: { root, digest: DIGEST }, manifest, open };
+    await readBlocks(files, "lists", named, (rows, i) => {
+      used.push([i, rows[0]?.[1]]);
+      readsBefore.push(seen.reads.length);
+    });
+    expect(used).toEqual(named.map((block, i) => [i, String(blocks.indexOf(block))]));
+    expect(seen.together).toBe(25);
+    // The 25th read still takes its neighbour along.
+    expect(readsBefore).toEqual([...Array(50).fill(25), ...Array(10).fill(30)]);
+  });
+
   describe("of large blocks", () => {
     /** Blocks of 3 MiB as stored, side by side in a file of their own. */
     const BYTES = 3 * 1024 * 1024;
