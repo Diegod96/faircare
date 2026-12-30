@@ -65,6 +65,10 @@ vi.mock("node:fs", async (original) => {
       disk.paths.set(fd, String(args[0]));
       return fd;
     },
+    readFileSync: (...args: Parameters<typeof fs.readFileSync>) => {
+      disk.done.push(`read ${args[0]}`);
+      return fs.readFileSync(...args);
+    },
     fsyncSync: (fd: number) => {
       disk.beforeSync(disk.paths.get(fd));
       fs.fsyncSync(fd);
@@ -812,6 +816,22 @@ describe("verifyNative", () => {
   ])("rejects %s, although every hash is right", async (_, message, edit) => {
     const { root } = copy();
     await expect(verifyNative(root, deriveNative(root, DIGEST, edit))).rejects.toThrow(message);
+  });
+
+  it("reads the manifest only once, with the checks of every other file", async () => {
+    disk.done = [];
+    await verifyNative(packed, DIGEST);
+    expect(disk.done).toEqual([]);
+  });
+
+  it("refuses a manifest that is not in its exact form, and loads none of it", async () => {
+    const { root, dir } = copy();
+    const text = JSON.stringify(JSON.parse(readFileSync(join(dir, "manifest.json"), "utf8")));
+    writeFileSync(join(dir, "manifest.json"), text);
+    renameSync(dir, join(root, sha256Hex(text)));
+    const inexact = "the manifest is not in its exact form";
+    await expect(verifyNative(root, sha256Hex(text))).rejects.toThrow(inexact);
+    await expect(loadNative(memoryCatalog(), root, sha256Hex(text))).rejects.toThrow(inexact);
   });
 
   it("accepts codes without prices", async () => {

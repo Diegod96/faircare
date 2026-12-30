@@ -3,7 +3,7 @@
  * Publication works as in docs/release-parity.md#publication, on tables of its own.
  */
 import { createHash } from "node:crypto";
-import { lstatSync, readdirSync, readFileSync } from "node:fs";
+import { lstatSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import {
   BLOCK_FILES,
@@ -68,7 +68,10 @@ async function readManifest(location: Location) {
     (read, size) => read(0, size),
   );
   // Before decoding, which can repair invalid bytes.
-  return parseNativeManifest(verified(data, location.digest).toString("utf8"), location.digest);
+  const text = verified(data, location.digest).toString("utf8");
+  const manifest = parseNativeManifest(text, location.digest);
+  if (text !== nativeManifestText(manifest)) fail("the manifest is not in its exact form");
+  return manifest;
 }
 
 /** The catalog the release's code entries build, if it is the one its manifest names. */
@@ -169,9 +172,6 @@ export async function verifyNative(root: string, digest: string): Promise<Native
   const location = { root, digest };
   const manifest = await readManifest(location);
   const dir = join(root, digest);
-  if (readFileSync(join(dir, "manifest.json"), "utf8") !== nativeManifestText(manifest)) {
-    fail("the manifest is not in its exact form");
-  }
   const expected = ["manifest.json", ...NATIVE_FILES].sort().join();
   if (readdirSync(dir).sort().join() !== expected) fail("unexpected or missing files");
   for (const name of NATIVE_FILES) {
