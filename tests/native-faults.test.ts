@@ -286,6 +286,18 @@ describe("a file", () => {
     }
   });
 
+  it("of sources is read beside the rights of a code, which take three steps", async () => {
+    const path = `/api/provenance?snapshot_id=${PARITY_SNAPSHOT_ID}&code_type=CPT&billing_code=00100`;
+    const answer = await ask(app, path);
+    expect(answer.status).toBe(200);
+    const rights = deferred();
+    work.at = (name) => {
+      if (name === "open rights.ndjson") rights.resolve();
+      if (name === "open sources.json") return rights.promise;
+    };
+    expect(await ask(coldApp(), path)).toEqual(answer);
+  });
+
   it("of blocks is never opened for a code without any", async () => {
     expect(await send(app, "unlisted")).toEqual(expected.unlisted);
     const path = `/api/provenance?snapshot_id=${PARITY_SNAPSHOT_ID}&code_type=CPT&billing_code=99999`;
@@ -441,6 +453,8 @@ describe("a client that has gone", () => {
     ["catalog", "pickers.json"],
     ["compare", "sources.json"],
     ["compare", "quality.json"],
+    ["provenance", "sources.json"],
+    ["provenance", "first-codes.json"],
   ] as const)("while %s opens %s beside another file", (route, failing) => {
     it.each([
       ["a bug", "before", canary, BUG],
