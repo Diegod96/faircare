@@ -30,6 +30,7 @@ import {
   type Block,
   type CodeEntry,
   NATIVE_FILES,
+  type NativeJson,
   type NativeManifest,
   nativeManifestText,
 } from "../src/server/native-format.js";
@@ -436,7 +437,7 @@ describe("verifyNative", () => {
     ],
     [
       "a block that two codes describe differently",
-      "eligibility blocks disagree",
+      "eligibility blocks leave a gap or overlap",
       (entries) => {
         const [first, second] = entryOf(entries, "J0001")[3] as [Block, Block];
         second[0] = first[0];
@@ -460,7 +461,89 @@ describe("verifyNative", () => {
     await expect(verifyNative(root, withEntries(root, edit))).rejects.toThrow(message);
   });
 
+  it.each(["prices", "eligibility"])(
+    "rejects a code that names a block of %s twice",
+    async (kind) => {
+      const { root } = copy();
+      const [, , rates] = entryOf(readEntries(join(packed, DIGEST)), "00600");
+      // Both kinds twice and every total to match, so nothing else gives it away.
+      const digest = deriveNative(
+        root,
+        DIGEST,
+        (_, { counts }) => {
+          counts.memberships += rates;
+        },
+        deflateSync,
+        (entries) => {
+          const entry = entryOf(entries, "00600");
+          entry[2] *= 2;
+          entry[3].push(...entry[3]);
+          entry[5].push(...entry[5]);
+          // Each kind on its own, with the other as it was packed.
+          if (kind === "eligibility") entry[5].length /= 2;
+        },
+      );
+      await expect(verifyNative(root, digest)).rejects.toThrow(
+        `${kind} blocks leave a gap or overlap`,
+      );
+    },
+  );
+
   it.each<[string, string, (dir: string, manifest: NativeManifest) => void]>([
+    [
+      "a file of the rights that is no source",
+      "rights name a file without a source",
+      (dir) =>
+        editJson(dir, "sources.json", (value) => {
+          value.sources = value.sources.filter(({ mrf_id }) => mrf_id !== "M5");
+        }),
+    ],
+    [
+      "a repeated source",
+      "a source is repeated",
+      (dir) =>
+        editJson(dir, "sources.json", ({ sources }) => void sources.push(...sources.slice(-1))),
+    ],
+    ...(
+      [
+        ["no first codes", (files) => void files.splice(0)],
+        ["a source without first codes", (files) => void files.pop()],
+        ["first codes of an unknown file", (files) => void files.push(["M99", []])],
+        ["first codes twice for one source", (files) => void files.push(...files.slice(-1))],
+        ["a missing first code", (files) => void files[0]?.[1].pop()],
+        ["first codes in another order", (files) => void files[0]?.[1].reverse()],
+        [
+          "a first code of another file",
+          (files) => {
+            const [first, second] = files as [(typeof files)[0], (typeof files)[0]];
+            [first[1], second[1]] = [second[1], first[1]];
+          },
+        ],
+      ] as [string, (files: NativeJson["first-codes.json"]) => void][]
+    ).map(([name, edit]): [string, string, (dir: string) => void] => [
+      name,
+      "the first codes are not those of each source",
+      (dir) => editJson(dir, "first-codes.json", edit),
+    ]),
+    [
+      "a snapshot file that the manifest does not name",
+      "does not name exactly the snapshot files",
+      (_, { source }) => void delete source["rates.parquet"],
+    ],
+    [
+      "a snapshot file that no packer reads",
+      "does not name exactly the snapshot files",
+      (_, { source }) => {
+        source["other.parquet"] = { bytes: 1, sha256: "0".repeat(64) };
+      },
+    ],
+    [
+      "fewer rates than one of its codes has",
+      "a code has more rates than the snapshot",
+      (dir, { counts }) => {
+        counts.rates = Math.max(...readEntries(dir).map(([, , rates]) => rates)) - 1;
+      },
+    ],
     [
       "a wrong membership total",
       "the codes do not add up to the manifest's counts",

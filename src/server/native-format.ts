@@ -42,6 +42,8 @@ export const MAX_REQUEST_BYTES = 256 * MiB;
  */
 export const MAX_NODE_BYTES = MiB / 4;
 export const MAX_NODES_BYTES = MiB;
+/** Codes that provenance lists without a code filter, like the reference. */
+export const UNFILTERED_CODE_CAP = 100;
 /** A provenance request without a code type looks its code up once per type. */
 const MAX_CODE_TYPES = 64;
 
