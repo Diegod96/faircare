@@ -58,6 +58,8 @@ export type NativeCatalogClient = {
 
 export const QUERY_TIMEOUT_MS = 15_000;
 const UNFILTERED_CODE_CAP = 100;
+/** Of a small file that is kept between requests, as stored. */
+const MAX_KEPT_BYTES = 4 * 1024 * 1024;
 
 /**
  * Runs one read. The caller gets an answer when its client leaves or time runs out, even if the
@@ -148,6 +150,8 @@ export function nativeReader(
 ): ReleaseReader {
   // The active release's verified procedures, never an answer. Its digest names its exact content.
   let indexed: IndexBuild | undefined;
+  // Its small JSON files, once they are verified. Nothing that gets these values changes them.
+  let kept = { digest: "", files: new Map<string, unknown>() };
 
   return async (signal) => {
     const query = (sql: string, params?: unknown[]) =>
@@ -173,6 +177,9 @@ WHERE octet_length(r.manifest) <= ${MAX_MANIFEST_BYTES}
       throw new ReleaseUnavailableError("The catalog names another snapshot");
     }
     const files = { location: { root, digest, signal }, manifest, open };
+    if (kept.digest !== digest) kept = { digest, files: new Map() };
+    // This release's own, even if another becomes active before this request ends.
+    const small = kept.files;
 
     let spent = Buffer.byteLength(String(active.manifest));
     const spend = (bytes: number) => {
@@ -182,8 +189,13 @@ WHERE octet_length(r.manifest) <= ${MAX_MANIFEST_BYTES}
       }
     };
     const json = async <K extends keyof NativeJson>(name: K) => {
-      spend(manifest.files[name].bytes);
-      return readJson(files, name);
+      const { bytes } = manifest.files[name];
+      // Kept or not, so that a request's limit doesn't depend on the ones before it.
+      spend(bytes);
+      if (small.has(name)) return small.get(name) as NativeJson[K];
+      const value = await readJson(files, name);
+      if (bytes <= MAX_KEPT_BYTES) small.set(name, value);
+      return value;
     };
     const blocks = async (
       kind: BlockFile,

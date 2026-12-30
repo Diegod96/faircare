@@ -37,6 +37,7 @@ import {
   FIND_CODES_SQL,
   MAX_BLOCK_BYTES,
   MAX_NODE_BYTES,
+  MAX_REQUEST_BYTES,
   NATIVE_FILES,
   type NativeManifest,
   nativeManifestText,
@@ -1178,8 +1179,10 @@ describe("reads", () => {
     const { eligibility } = blocksOf("J0001");
     const path = join(root, DIGEST, "eligibility.ndjson");
     const data = readFileSync(path);
-    const at = (eligibility[1]?.[0] as number) + 2;
-    data[at] = ~Number(data[at]);
+    // Another valid zlib header: the block inflates to the same rows, and only its hash is wrong.
+    const at = (eligibility[1]?.[0] as number) + 1;
+    expect(data[at]).toBe(0x9c);
+    data[at] = 0x01;
     writeFileSync(path, data);
     const { seen, open } = watchFiles();
     const reader = nativeReader(catalog, root, { open });
@@ -1261,6 +1264,194 @@ describe("reads", () => {
         expect(Math.max(0, ...sizes)).toBeLessThanOrEqual(last[1]);
       } finally {
         reserved.mockRestore();
+      }
+    });
+  });
+
+  describe("of small files", () => {
+    const requests = [
+      worked,
+      search,
+      { name: "codes", path: `${pinned}&code_type=CPT` },
+      { name: "whole snapshot", path: pinned },
+    ];
+    const small = ["code-types", "first-codes", "pickers", "quality", "sources"];
+    const smallOf = (opened: string[]) => [
+      ...new Set(opened.flatMap((name) => small.filter((s) => name === `${s}.json`))),
+    ];
+    const answers = async (reader: ReleaseReader, snapshot_id = PARITY_SNAPSHOT_ID) => {
+      const all = [];
+      for (const { name, path } of requests) {
+        const at = path.replace(PARITY_SNAPSHOT_ID, snapshot_id);
+        all.push(await answerCase({ reader }, { name, path: at }));
+      }
+      expect(all.map(({ status }) => status)).toEqual(requests.map(() => 200));
+      return all;
+    };
+    /** Another release in which each of the small files says something else. */
+    const changed = () =>
+      deriveNative(root, DIGEST, (dir, manifest) => {
+        manifest.snapshot.snapshot_id = "synthetic-parity-v2";
+        editJson(dir, "sources.json", ({ campuses, sources }) => {
+          for (const campus of campuses) campus.health_system = "Synthetic Other System";
+          for (const source of sources) source.last_updated_on = "2020-01-02";
+        });
+        editJson(dir, "quality.json", (rows) => {
+          for (const row of rows) row.score_numeric = 0.125;
+        });
+        editJson(dir, "pickers.json", ({ payers }) => {
+          for (const payer of payers) payer.mrf_count = 77;
+        });
+        editJson(dir, "code-types.json", (types) => {
+          types.splice(0, types.length, ...types.filter(([type]) => type !== "CPT"));
+        });
+        editJson(dir, "first-codes.json", (files) => {
+          for (const [, codes] of files) codes.splice(1);
+        });
+      });
+
+    it("happen once, and later answers are the same", async () => {
+      const { seen, open, clear } = watchFiles();
+      const reader = nativeReader(catalog, root, { open });
+      const first = await answers(reader);
+      expect(smallOf(seen.opened).toSorted()).toEqual(small);
+      clear();
+      expect(await answers(reader)).toEqual(first);
+      // Prices, eligibility, rights and billing choices are still read and hashed every time.
+      expect(new Set(seen.opened)).toEqual(new Set(BLOCK_FILES.map((kind) => `${kind}.ndjson`)));
+    });
+
+    it("follow the pointer to another release and back", async () => {
+      const reader = nativeReader(catalog, root);
+      const first = await answers(reader);
+      const V2 = changed();
+      await loadNative(catalog, root, V2);
+      await activateNative(catalog, V2, DIGEST);
+      const second = await answers(reader, "synthetic-parity-v2");
+      const fresh = nativeReader(catalog, root);
+      expect(second).toEqual(await answers(fresh, "synthetic-parity-v2"));
+      for (const [i, { body }] of second.entries()) {
+        const old = { ...(first[i]?.body as object), snapshot_id: "synthetic-parity-v2" };
+        expect(body, requests[i]?.name).not.toEqual(old);
+      }
+      await activateNative(catalog, DIGEST, V2, "rollback");
+      expect(await answers(reader)).toEqual(first);
+    });
+
+    it("leave nothing for the next release when they end after it is published", async () => {
+      const { seen, open, clear } = watchFiles();
+      const reader = nativeReader(catalog, root, { open });
+      let letGo = () => {};
+      const held = new Promise<void>((resolve) => {
+        letGo = resolve;
+      });
+      seen.during = () => held;
+      const before = answerCase({ reader }, worked);
+      await vi.waitFor(() => expect(seen.reads).toHaveLength(2));
+      const V2 = changed();
+      await loadNative(catalog, root, V2);
+      await activateNative(catalog, V2, DIGEST);
+      seen.during = async () => {};
+      const after = await answerCase({ reader }, worked);
+      letGo();
+      expect(await before).toEqual(recorded("compare: worked example").response);
+      clear();
+      expect(await answerCase({ reader }, worked)).toEqual(after);
+      expect(after.body).toMatchObject({ snapshot_id: "synthetic-parity-v2" });
+      expect(smallOf(seen.opened)).toEqual([]);
+    });
+
+    it("are repeated for a file over the limit", async () => {
+      const large = deriveNative(root, DIGEST, (dir, manifest) => {
+        manifest.snapshot.snapshot_id = "synthetic-parity-large";
+        editJson(dir, "sources.json", ({ policies }) => {
+          policies.push("x".repeat(4 * 1024 * 1024));
+        });
+      });
+      await loadNative(catalog, root, large);
+      await activateNative(catalog, large, DIGEST);
+      const { seen, open, clear } = watchFiles();
+      const reader = nativeReader(catalog, root, { open });
+      expect((await answerCase({ reader }, worked)).status).toBe(200);
+      clear();
+      expect((await answerCase({ reader }, worked)).status).toBe(200);
+      expect(smallOf(seen.opened)).toEqual(["sources"]);
+    });
+
+    it("keep no damaged bytes, and nothing of a request that leaves halfway", async () => {
+      const { seen, open, clear } = watchFiles();
+      const reader = nativeReader(catalog, root, { open });
+      const path = join(root, DIGEST, "quality.json");
+      const intact = readFileSync(path);
+      writeFileSync(path, Buffer.from(intact.map((byte) => byte ^ 1)));
+      for (let n = 0; n < 2; n++) {
+        const { status, body } = await answerCase({ reader }, worked);
+        expect({ status, body }).toEqual(UNAVAILABLE);
+      }
+      writeFileSync(path, intact);
+
+      const other = nativeReader(catalog, root, { open });
+      const controller = new AbortController();
+      seen.during = async () => controller.abort();
+      const left = await answerCase({ reader: () => other(controller.signal) }, worked);
+      expect(left.status).toBe(503);
+      seen.during = async () => {};
+      for (const [again, files] of [
+        [reader, ["quality"]],
+        [other, ["quality", "sources"]],
+      ] as const) {
+        clear();
+        const { request, response } = recorded("compare: worked example");
+        expect(await answerCase({ reader: again }, request)).toEqual(response);
+        expect(smallOf(seen.opened).toSorted()).toEqual(files);
+      }
+    });
+
+    it("count towards a request's limit even if they are not repeated", async () => {
+      const dir = join(root, DIGEST);
+      const manifest = parseNativeManifest(
+        readFileSync(join(dir, "manifest.json"), "utf8"),
+        DIGEST,
+      );
+      const entries = readEntries(dir);
+      const entry = entries.find(([, code]) => code === "00100") as (typeof entries)[0];
+      const named = (last: number) => {
+        const sizes = [
+          ...Array(MAX_REQUEST_BYTES / MAX_BLOCK_BYTES - 1).fill(MAX_BLOCK_BYTES),
+          last,
+        ];
+        entry[3] = sizes.map((bytes) => [0, bytes, "0".repeat(64), 1]);
+        return buildTree(entries);
+      };
+      const files = manifest.files["sources.json"].bytes + manifest.files["quality.json"].bytes;
+      const sizeOf = ({ nodes }: ReturnType<typeof named>) =>
+        nodes.reduce(
+          (sum, { body }) => sum + Buffer.byteLength(body),
+          JSON.stringify(manifest).length,
+        );
+      // Fits without the two files, with half their size to spare, and not with them.
+      const { nodes, catalog } = named(
+        MAX_BLOCK_BYTES - sizeOf(named(MAX_BLOCK_BYTES)) - files / 2,
+      );
+      const text = JSON.stringify({ ...manifest, catalog });
+      const digest = sha256Hex(text);
+      renameSync(dir, join(root, digest));
+      const { snapshot_id } = manifest.snapshot;
+      const { seen, open, clear } = watchFiles();
+      const reader = nativeReader(
+        {
+          query: async (sql) => ({
+            rows: sql === FIND_CODES_SQL ? nodes : [{ digest, snapshot_id, manifest: text }],
+          }),
+        },
+        root,
+        { open },
+      );
+      const query = { ...J0001, code_type: "CPT", billing_code: "00100" };
+      for (const opened of [["quality", "sources"], []]) {
+        clear();
+        await expect((await reader()).comparison(query)).rejects.toThrow("needs too much");
+        expect(smallOf(seen.opened).toSorted()).toEqual(opened);
       }
     });
   });
