@@ -52,7 +52,7 @@ The [reader contract](release-parity.md#reader-contract) applies in full: one ge
 
 Postgres checks the sizes of the manifest and the catalog rows inside the statement, so text over the limit never leaves it. Packing, loading and publishing keep to the limits on single files, blocks, rows and types, so a release over those isn't admitted. The manifest can set lower limits for its blocks, but no higher ones. A block is as large as it is so that RC 250, with 9.5 million prices, can name all of its blocks in one catalog row.
 
-**Comparisons take places.** Four RC 250 requests at once peak at 0.74 GB, and a function has 2 GB, so a fifth comparison waits until one ends. It has read the pointer by then, and answers from that release. Until it has a place it reads nothing more, and if its client leaves, it ends at once. There is no limit on how many wait or for how long. No other route waits.
+**Comparisons take places.** Four RC 250 requests at once peak at 0.76 GB, and a function has 2 GB, so a fifth comparison waits until one ends. It has read the pointer by then, and answers from that release. Until it has a place it reads nothing more, and if its client leaves, it ends at once. There is no limit on how many wait or for how long. No other route waits.
 
 **Cancellation.** After the client leaves, no further statement or file read starts, and the answer is the usual 503. The signal is also passed to the catalog client, so a driver that can cancel a statement should. If it can't, the request still ends, but the statement may run on.
 
@@ -95,7 +95,7 @@ A release is `<root>/<digest>/`, where the digest is the SHA-256 of `manifest.js
 
 The packer refuses a snapshot it could not reproduce exactly: other column types, repeated IDs, rates or codes without an item, codes with a NUL character, values that a response cannot show, a missing lookups file, or a row larger than 8 MiB. It also refuses a snapshot that changes while it is packed. Nothing is left behind.
 
-DuckDB keeps to 768 MB while packing. Prices and the search list need more than that for all of Philadelphia, so they are read in passes of about 6 million rates over the codes, and a code is never split. The process itself is larger: Philadelphia took 9.6 minutes, 4.1 GB of memory and 12.5 GB of disk to make a release of 0.73 GB, and checking it took 2.3 minutes and 2.1 GB. A host that packs needs that much.
+DuckDB keeps to 768 MB while packing. Prices and the search list need more than that for all of Philadelphia, so they are read in passes of about 6 million rates over the codes, and a code is never split. The process itself is larger: Philadelphia took 7.7 minutes with the check at the end, 4.1 GB of memory and 12.5 GB of disk to make a release of 0.73 GB. Checking it alone takes 1.4 minutes and 1.9 GB. A host that packs needs that much.
 
 It refuses text that starts with a byte order mark (U+FEFF) in any column that an answer depends on. DuckDB compares such text with the mark, but its JavaScript driver drops the mark, so the release would match it where the reference doesn't. A mark elsewhere in the text is kept.
 
@@ -168,25 +168,25 @@ Pack beforehand in another process: `pnpm tsx src/cli/native-packer.ts <data dir
 
 ## Philadelphia, measured
 
-Commit `ce1ad5b` on the December 2026 snapshot (24,340,345 rates, 26 hospitals, 209,276 codes), locally on a Mac with Postgres 18.7 and the `pg` driver over TCP:
+Commit `2cc9ebd` on the December 2026 snapshot (24,340,345 rates, 26 hospitals, 209,276 codes), locally on a Mac with Postgres 18.7 and the `pg` driver over TCP:
 
-- **Same answers.** All 2,646 requests had the same status, headers and body from both readers: every one of the 546 cohorts that pass the policy, strict and with one field relaxed; RC 250 for all 114 pairs of payer and line of business, strict and fully relaxed; 300 other pairs of code and payer; catalog, sources, briefs and errors. Every code's counts, and each file's count, sum, lowest and highest price for it, were also compared in SQL.
+- **Same answers.** All 2,646 requests had the same status, headers and body from both readers: every one of the 546 cohorts that pass the policy, strict and with one field relaxed; RC 250 for all 114 pairs of payer and line of business, strict and fully relaxed; 300 other pairs of code and payer; catalog, sources, briefs and errors. So had 947 more comparisons, on codes of every kind, in which only the code set may differ. Every code's counts, and each file's count, sum, lowest and highest price for it, were also compared in SQL.
 - **Size.** 731 MB of files and 46 MB of Postgres, so three copies take 2.2 GB and about 0.14 GB.
-- **Memory.** At most 0.74 GB with four requests at once, RC 250 fully relaxed, and 0.81 GB while answering all 2,646.
-- **Speed.** Medians in ms, DuckDB with its default settings first. No answer is cached; "different" means that no request in a round repeats another.
+- **Memory.** At most 0.76 GB with four requests at once, RC 250 fully relaxed, and 0.82 GB while answering all 2,646.
+- **Speed.** Medians in ms, with the 95th percentile in brackets, over 5 to 160 requests. DuckDB has its default settings. The readers took turns, alone on the Mac. No answer is cached; "different" means that no request in a round repeats another.
 
-  | Request | One at a time | Four at once |
-  |---|---|---|
-  | Catalog | 29 and 4 | 30 and 9 |
-  | Search, same query | 36 and 6 | 39 and 19 |
-  | Search, different queries | 61 and 36 | **98 and 130** |
-  | One code, strict | 92 and 8 | 244 and 25 |
-  | RC 250 strict | 118 and 84 | **277 and 359** |
-  | RC 250 fully relaxed, same payer | 609 and 385 | 1,686 and 1,556 |
-  | RC 250 fully relaxed, different payers | 442 and 143 | 910 and 600 |
+  | Request | DuckDB, one at a time | New | DuckDB, four at once | New |
+  |---|---|---|---|---|
+  | Catalog | 29 (30) | 3 (4) | 29 (32) | 8 (9) |
+  | Search, same query | 35 (36) | 5 (6) | 39 (41) | 18 (19) |
+  | Search, different queries | 62 (98) | 38 (73) | 97 (135) | **129 (191)** |
+  | One code, strict | 91 (94) | 4 (6) | 220 (258) | 9 (11) |
+  | RC 250 strict | 117 (127) | 79 (105) | 281 (336) | **337 (360)** |
+  | RC 250 fully relaxed, same payer | 609 (689) | 368 (402) | 1,483 (2,006) | 1,463 (1,485) |
+  | RC 250 fully relaxed, different payers | 427 (570) | 140 (296) | 982 (1,445) | 486 (695) |
 
-  Bold is slower than DuckDB, and so is health (0.5 against 0.2 ms). DuckDB spreads one request over several cores and this reader uses one, so going further would take worker threads. RC 250 fully relaxed, four at once, is level: over five runs DuckDB took 1.4 to 1.9 s and this reader 1.5 to 1.6 s. The first catalog request of a new process takes 215 against 411 ms.
-- **Rollback.** About 2.2 minutes, of which 0.7 seconds to move the pointer and the rest to verify the files first.
+  Bold is slower than DuckDB, and so is health (0.5 against 0.2 ms). DuckDB spreads one request over several cores and this reader uses one, so going further would take worker threads. The first catalog request of a new process takes 130 against 369 ms.
+- **Rollback.** About 1.4 minutes, of which 0.7 seconds to move the pointer and the rest to verify the files first.
 
 ## Before hosting
 
