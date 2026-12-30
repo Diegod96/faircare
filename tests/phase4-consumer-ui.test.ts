@@ -535,6 +535,21 @@ describe("deriveInitialParams", () => {
     expect(deriveInitialParams({ ...catalog, procedures: [cashOnly] })).toMatchObject(cash);
   });
 
+  it("picks the price type again in new data only if the page had picked it", () => {
+    const catalog = phlCatalog();
+    const only = phlProcedure("99012", { available_amount_bases: ["v3_allowed_median"] });
+    const both = phlProcedure("99012", {
+      available_amount_bases: ["v3_allowed_median", "negotiated_dollar"],
+    });
+    const insured = deriveInitialParams(catalog) as SearchParams;
+    const params = syncParamsForProcedure(insured, only, catalog);
+    const basis = (picked: PagePick[]) =>
+      settleChoices({ snapshot_id: "before", params, picked }, both, catalog)?.params.amount_basis;
+    expect(params.amount_basis).toBe("v3_allowed_median");
+    expect(basis(["billing"])).toBe("v3_allowed_median");
+    expect(basis(["price", "billing"])).toBe("negotiated_dollar");
+  });
+
   it.each([
     ["an insurance", "independence_blue_cross", "Independence Blue Cross (Commercial)"],
     ["self-pay", "self_pay", "Self-Pay / Uninsured"],

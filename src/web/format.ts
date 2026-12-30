@@ -461,7 +461,7 @@ function contextForProcedure(
       ? own.amount_basis
       : pick(
           kept ?? bases,
-          own?.amount_basis,
+          picked.includes("price") ? null : own?.amount_basis,
           hasCommercialPayer ? "negotiated_dollar" : null,
           "discounted_cash",
         );
