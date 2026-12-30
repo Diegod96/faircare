@@ -1,6 +1,6 @@
 # Native reader
 
-A release reader with no DuckDB on its request path, in a format of its own next to [release format v1](release-parity.md).
+A release reader with no DuckDB on its request path. What every reader has to answer, and the frozen fixture, are in [Release parity](release-parity.md).
 
 **The design selected for Philadelphia.** Neon PostgreSQL holds a small index of each release and which one is active. Private Cloudflare R2 Standard holds the release's immutable files. TypeScript finds, checks and computes every answer, behind the same React/Vite app and Hono routes on protected Vercel. DuckDB has three offline jobs: building releases, being the reference that the tests compare with, and recovery. It answers no request in this design.
 
@@ -100,9 +100,9 @@ It refuses text that starts with a byte order mark (U+FEFF) in any column that a
 
 ## Publication
 
-`admitNative` verifies the files, loads the catalog and moves the pointer, in that order. Publication IDs, receipts, lost acknowledgements and rollback work [as in v1](release-parity.md#publication), and so do the checks to make by hand first. The statement that moves the pointer hashes the stored rows inside Postgres, so a release damaged in the database can't become active. It takes the previous release from the receipts and not from the pointer, so publishing the right release again repairs a pointer whose digest was changed. Its tables start with `native_`, so one database can hold both formats. Rolling back needs no DuckDB.
+`admitNative` verifies the files, loads the catalog and moves the pointer, in that order. Publication IDs, receipts, lost acknowledgements, rollback and the checks to make by hand first are described in [Release parity](release-parity.md#publication). The statement that moves the pointer hashes the stored rows inside Postgres, so a release damaged in the database can't become active. It takes the previous release from the receipts and not from the pointer, so publishing the right release again repairs a pointer whose digest was changed. Rolling back needs no DuckDB.
 
-`verifyNative` rechecks every hash, of whole files and of blocks, and that each code's prices are exactly the eligible rates counted for it. Search and billing choices must match one to one, in the block that search names, and include every code with a real amount. Search rows must be in strictly their ranked order. The values of descriptions, billing choices, quality and sources are covered by hashes and shape only, because they are copies.
+`verifyNative` rechecks every hash, of whole files and of blocks, and that each code's prices are exactly the eligible rates counted for it. Code provenance must be in its packed order, without repeats, and name the file of every price. Search and billing choices must match one to one, in the block that search names, and include every code with a real amount. Search rows must be in strictly their ranked order. The values of descriptions, billing choices, quality and sources are covered by hashes and shape only, because they are copies.
 
 ## Tests
 
@@ -112,22 +112,31 @@ It refuses text that starts with a byte order mark (U+FEFF) in any column that a
 | `tests/native-reference.test.ts` | The formulas, and whole answers on generated snapshots, against live DuckDB |
 | `tests/native-search.test.ts` | Long searches next to health requests over HTTP, clients that leave, and the shared index |
 | `tests/native-process.test.ts` | A fresh process that cannot load DuckDB serves all six routes over HTTP with AI off |
-| `tests/native-postgres.test.ts` | Index use, atomic loads, racing publications, killed backends, a role that can only read, sharing a database with v1 |
+| `tests/native-postgres.test.ts` | Index use, atomic loads, racing publications, killed backends, a role that can only read, rows changed around a publication |
+| `tests/native-packer.test.ts` | Snapshots that are refused or change, a packer that is killed or has little memory, and what `verifyNative` finds |
+| `tests/native-publication.test.ts` | Lost acknowledgements, refused publication IDs, writers that missed a change, and rollback from a lost release |
+| `tests/native-faults.test.ts` | Files that change while they are read, a client that leaves at each step, and bugs beside a cancellation |
 
 ```sh
 pnpm vitest run tests/native
 FAIRCARE_PARITY_PG=<container> pnpm vitest run tests/native --maxWorkers=1
 ```
 
-Start the container as described in [Release parity](release-parity.md#candidate-reader). Without it, the Postgres tests are skipped. With it, all 283 hand-worked cases run on both Postgres and the stand-in, including strict and all 127 relaxations.
+The container is disposable and local, never a hosted database. `tests/postgres.ts` runs its statements with `docker exec psql`, because the test setup blocks TCP, and gives each suite a database of its own:
+
+```sh
+docker run --rm -d --pull=never --network none --name <container> --tmpfs /var/lib/postgresql/data \
+  -e POSTGRES_HOST_AUTH_METHOD=trust postgres:16-alpine
+```
+
+Without it, the Postgres tests are skipped. With it, all 283 hand-worked cases run on both Postgres and the stand-in, including strict and all 127 relaxations.
 
 The process test first traces everything that `routes.ts`, the reader and the publisher can load, packages and lazy imports included, and finds no DuckDB. The same trace finds it from `app.ts`. The test then blocks every DuckDB module and lists the libraries that the process really loaded. Its positive controls show that the block stops each kind of import, that the list names DuckDB when the block is off and DuckDB is loaded, and that the server alone loads none.
 
-`FAIRCARE_PARITY_READER=native`, together with `FAIRCARE_PARITY_PG`, runs the [browser suite](browser-tests.md) on this reader. It is off by default, and only test code reads it.
+`FAIRCARE_PARITY_PG` also runs the [browser suite](browser-tests.md) on this reader. It is off by default, and only test code reads it.
 
 ```sh
-FAIRCARE_PARITY_READER=native FAIRCARE_PARITY_PG=<container> FAIRCARE_BROWSER_PORT=<free port> \
-  pnpm test:browser --workers=1
+FAIRCARE_PARITY_PG=<container> FAIRCARE_BROWSER_PORT=<free port> pnpm test:browser --workers=1
 ```
 
 `e2e/build-native.ts` packs the fixture and deletes the snapshot. `e2e/serve-native.ts` then serves the release in another process with DuckDB blocked, and prints how many DuckDB libraries it loaded when it stops. The separate apps that two specs open use the native reader as well, but inside the test process, which has DuckDB loaded because it builds their snapshots.

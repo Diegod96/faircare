@@ -7,6 +7,7 @@ import { createHash } from "node:crypto";
 import {
   closeSync,
   createReadStream,
+  fsyncSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -17,11 +18,11 @@ import {
   writeFileSync,
   writeSync,
 } from "node:fs";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { deflateSync } from "node:zlib";
 import type { DuckDBConnection } from "@duckdb/node-api";
-import { MEASURES_SQL } from "../server/catalog.js";
+import { AVAILABLE_RATE, MEASURES_SQL, SELECTABLE_PAYER } from "../server/catalog.js";
 import { CATALOG_LISTS_FILENAME, verifyCatalogLists } from "../server/catalog-lists.js";
 import { createSnapshotViews, HARD_EXCLUSIONS_SQL, rows } from "../server/compare.js";
 import { createDb, literalDir, sqlString, toSafeNumber, withConnection } from "../server/db.js";
@@ -51,7 +52,6 @@ import { sha256Hex } from "../server/release-format.js";
 import { PARQUET_TABLE_COLUMNS } from "../shared/ingest-schemas.js";
 import { COMPARABILITY_POLICY_V1 as POLICY } from "../shared/policy.js";
 import { verifyNative } from "./native-release.js";
-import { FAULTS, SETTINGS, SOURCES, snapshotDir, streamRows, sync } from "./release-packer.js";
 
 /**
  * Small enough to read, hash and parse at once. Large enough that the code with the most prices
@@ -63,8 +63,25 @@ const PASS_RATES = 6_000_000;
 /** A search needs single rows from all over this file, so its blocks are smaller. */
 const LISTS_BLOCK_ROWS = 64;
 
-const NATIVE_FAULTS = {
-  ...FAULTS,
+// ponytail: one fixed limit, past which DuckDB spills or the pack fails with nothing published.
+const SETTINGS = (tempDirectory: string) => [
+  "SET memory_limit = '768MB'",
+  "SET threads = 2",
+  `SET temp_directory = ${sqlString(tempDirectory)}`,
+  // DuckDB 2.0.1 can crash on DISTINCT queries over rates when this optimizer is on.
+  "SET disabled_optimizers = 'compressed_materialization'",
+];
+
+/** Rows that a join would silently drop or repeat, or that a release cannot hold. */
+const FAULTS = {
+  "rates without an item": "rates ANTI JOIN items USING (item_id)",
+  "item codes without an item": "item_codes ANTI JOIN items USING (item_id)",
+  "missing or repeated item IDs":
+    "(SELECT item_id FROM items GROUP BY item_id HAVING count(*) > 1 OR item_id IS NULL)",
+  "null codes": "item_codes WHERE code_type IS NULL OR billing_code IS NULL",
+  "repeated item codes":
+    "(SELECT item_id FROM item_codes GROUP BY item_id, code_type, billing_code HAVING count(*) > 1)",
+  "amounts with a fraction of a cent": "rates WHERE amount_usd <> round(amount_usd, 2)",
   "items without a file": "items WHERE mrf_id IS NULL",
   "missing or repeated file IDs":
     "(SELECT mrf_id FROM mrf_sources GROUP BY mrf_id HAVING count(*) > 1 OR mrf_id IS NULL)",
@@ -101,6 +118,44 @@ const MARKED = Object.entries(PARQUET_TABLE_COLUMNS).map(([table, columns]) => {
   return [`text after a byte order mark in ${table}`, from] as const;
 });
 
+/** Each kind's rows and their order. Text sorts by UTF-8 bytes, DuckDB's default. */
+const SOURCES = {
+  eligibility: {
+    from: `
+      SELECT c.code_type, c.billing_code, CASE${HARD_EXCLUSIONS_SQL} END AS hard_reason,
+        i.code_set_signature, i.setting, r.billing_class, r.amount_basis, r.methodology,
+        r.modifiers, i.drug_unit, i.drug_type, r.payer_canonical, r.line_of_business,
+        count(*) AS rate_count
+      FROM rates r JOIN items i USING (item_id) JOIN item_codes c USING (item_id)
+      GROUP BY ALL`,
+    order: "ALL NULLS FIRST",
+  },
+  rights: {
+    from: `
+      SELECT DISTINCT c.code_type, c.billing_code,
+        coalesce(c.code_system, c.code_type) AS code_system, c.source_release,
+        coalesce(c.license_rights, 'unknown') AS license_rights, i.mrf_id
+      FROM item_codes c JOIN items i USING (item_id)`,
+    order: "ALL NULLS FIRST",
+  },
+  search: {
+    from: `
+      SELECT c.code_type, c.billing_code, min(nullif(i.description, '')) AS description,
+        count(DISTINCT i.mrf_id)::INTEGER AS available_mrf_count
+      FROM item_codes c JOIN items i USING (item_id)
+      WHERE item_id IN (SELECT r.item_id FROM rates r WHERE ${AVAILABLE_RATE})
+      GROUP BY c.code_type, c.billing_code`,
+    order: "code_type, billing_code",
+  },
+  payers: {
+    from: `
+      SELECT r.payer_canonical, r.line_of_business, count(DISTINCT i.mrf_id)::INTEGER AS mrf_count
+      FROM rates r JOIN items i USING (item_id) WHERE ${AVAILABLE_RATE} AND ${SELECTABLE_PAYER}
+      GROUP BY ALL`,
+    order: "mrf_count DESC, payer_canonical, line_of_business",
+  },
+};
+
 const RATES = "rates r JOIN items i USING (item_id) JOIN item_codes c USING (item_id)";
 const LIST_COLUMNS = [
   "available_amount_bases := available_amount_bases",
@@ -126,6 +181,19 @@ async function describeFile(path: string) {
     bytes += chunk.length;
   }
   return { bytes, sha256: hash.digest("hex") };
+}
+
+/** Yields a query's rows one DuckDB chunk at a time, ready for JSON. */
+async function* streamRows(conn: DuckDBConnection, sql: string): AsyncGenerator<unknown[][]> {
+  const result = await conn.stream(sql);
+  try {
+    for await (const chunk of result.yieldRowsJs()) {
+      yield chunk.map((row) => row.map((v) => (typeof v === "bigint" ? toSafeNumber(v) : v)));
+    }
+  } finally {
+    // An unread stream blocks its connection.
+    result.closeSync();
+  }
 }
 
 /** Refuses columns whose type would make JavaScript and DuckDB compare their values differently. */
@@ -228,6 +296,27 @@ function* passes(codes: Iterable<CodeEntry>, size: number) {
   if (first && last) yield [first, last] as const;
 }
 
+function sync(path: string) {
+  const fd = openSync(path, "r");
+  try {
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** The directory that holds each of the snapshot's files under its table's name. */
+export function snapshotDir(snapshot: Snapshot) {
+  const dir = literalDir(dirname(snapshot.files.rates));
+  for (const [table, file] of Object.entries(snapshot.files)) {
+    // Files are copied by name, so a snapshot that points elsewhere would pack the wrong one.
+    if (file !== join(dir, `${table}.parquet`)) {
+      throw new Error(`The snapshot's ${table} file is not ${table}.parquet beside its rates`);
+    }
+  }
+  return dir;
+}
+
 /**
  * Writes `<root>/<digest>/` atomically and returns the digest. An existing release is verified and
  * left alone. A killed run leaves only a `.native-*` directory, which no reader opens.
@@ -257,8 +346,9 @@ export async function packNative(
     }
     return described;
   };
-  verifyCatalogLists(snapshot);
   const source = await describeSource();
+  // Only now, so that a change since then is noticed below.
+  verifyCatalogLists(snapshot);
 
   mkdirSync(root, { recursive: true });
   const work = mkdtempSync(join(root, ".native-"));
@@ -298,7 +388,7 @@ export async function packNative(
           const [row] = await rows<{ n: bigint }>(conn, `SELECT count(*) AS n FROM ${from}`);
           return toSafeNumber(row?.n ?? 0);
         };
-        for (const [fault, from] of [...Object.entries(NATIVE_FAULTS), ...MARKED]) {
+        for (const [fault, from] of [...Object.entries(FAULTS), ...MARKED]) {
           const n = await count(from);
           if (n > 0) throw new Error(`Snapshot "${snapshot.snapshot_id}" has ${fault}: ${n}`);
         }

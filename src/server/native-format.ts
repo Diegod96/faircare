@@ -1,7 +1,6 @@
 /**
  * Native release format 3 (`faircare-native-3`): what a reader without DuckDB needs, as one
- * immutable directory named by the SHA-256 of its manifest.json, plus a Postgres catalog. Separate
- * from release format v1 in release-format.ts, which it never reads or changes. Rules:
+ * immutable directory named by the SHA-256 of its manifest.json, plus a Postgres catalog. Rules:
  * docs/native-reader.md.
  */
 import { setImmediate } from "node:timers/promises";
@@ -19,18 +18,14 @@ import { PolicyLookupFailureSchema } from "./policy-lookups.js";
 import {
   all,
   checkAbort,
+  decode,
   type Location,
   parseLines,
   readFrom,
   readVerified,
   verified,
 } from "./release-files.js";
-import {
-  BLOCK_COLUMNS,
-  MAX_MANIFEST_BYTES,
-  ReleaseUnavailableError,
-  sha256Hex,
-} from "./release-format.js";
+import { MAX_MANIFEST_BYTES, ReleaseUnavailableError, sha256Hex } from "./release-format.js";
 
 export const NATIVE_FORMAT = "faircare-native-3";
 
@@ -70,9 +65,20 @@ export const NATIVE_COLUMNS = {
    * All rates of one code, across all payers, by hard exclusion and policy fields. A request can
    * only ask for the code's own signature, so any other is stored as null: neither can match.
    */
-  eligibility: Object.keys(BLOCK_COLUMNS.eligibility).slice(2),
+  eligibility: [
+    ...["hard_reason", "code_set_signature", "setting", "billing_class", "amount_basis"],
+    ...["methodology", "modifiers", "drug_unit", "drug_type", "payer_canonical"],
+    ...["line_of_business", "rate_count"],
+  ],
   /** Distinct code provenance per file, for one code type. */
-  rights: Object.keys(BLOCK_COLUMNS.rights),
+  rights: [
+    "code_type",
+    "billing_code",
+    "code_system",
+    "source_release",
+    "license_rights",
+    "mrf_id",
+  ],
   /** The billing choices of each searchable code. */
   lists: ["code_type", "billing_code", "lists"],
 } as const satisfies Record<string, readonly string[]>;
@@ -255,7 +261,7 @@ export function parseNativeManifest(text: string, digest: string): NativeManifes
   }
 }
 
-/** Disposable local catalog. Its tables are apart from v1's, so both can share a database. */
+/** Disposable local catalog. */
 export const NATIVE_CATALOG_DDL = `
 CREATE TABLE native_releases (
   digest text PRIMARY KEY CHECK (digest ~ '^[0-9a-f]{64}$'),
@@ -320,7 +326,7 @@ export function buildTree(entries: readonly CodeEntry[]) {
   }
 }
 
-/** Of rows in key order. `NODES_DIGEST_SQL` computes the same from what Postgres stores. */
+/** Of rows in key order. `NODES_DIGEST_SQL` computes the same from stored rows, named `n`. */
 export const nodesDigest = (nodes: readonly CatalogNode[]) =>
   sha256Hex(
     nodes
@@ -331,9 +337,9 @@ export const nodesDigest = (nodes: readonly CatalogNode[]) =>
       .join(""),
   );
 export const NODES_DIGEST_SQL = `encode(sha256(convert_to(string_agg(encode(sha256(convert_to(
-  level || '|' || octet_length(code_type) || '|' || octet_length(billing_code) || '|'
-    || code_type || billing_code || body, 'UTF8')), 'hex'), ''
-  ORDER BY level, code_type, billing_code), 'UTF8')), 'hex')`;
+  n.level || '|' || octet_length(n.code_type) || '|' || octet_length(n.billing_code) || '|'
+    || n.code_type || n.billing_code || n.body, 'UTF8')), 'hex'), ''
+  ORDER BY n.level, n.code_type, n.billing_code), 'UTF8')), 'hex')`;
 
 /**
  * The path of nodes to each code in $2, for release $1 with $3 levels. Rows that are too large, one
@@ -347,7 +353,7 @@ FROM (
   CROSS JOIN generate_series(0, $3::integer - 1) AS l(level)
   CROSS JOIN LATERAL (
     SELECT * FROM native_nodes
-    WHERE digest = $1::text AND native_nodes.level = l.level
+    WHERE native_nodes.digest = $1::text AND native_nodes.level = l.level
       AND (native_nodes.code_type, native_nodes.billing_code)
         <= (k.code_type COLLATE "C", k.billing_code COLLATE "C")
     ORDER BY native_nodes.code_type DESC, native_nodes.billing_code DESC LIMIT 1
@@ -405,7 +411,7 @@ export async function readJson<K extends keyof NativeJson>(
   name: K,
 ): Promise<NativeJson[K]> {
   const data = await readVerified(location, name, manifest.files[name], open);
-  const value = parseJson(data.toString("utf8"));
+  const value = parseJson(decode(data));
   if (!NATIVE_JSON[name].safeParse(value).success) {
     throw new ReleaseUnavailableError("A release file has the wrong shape");
   }

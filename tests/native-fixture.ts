@@ -69,13 +69,15 @@ function changeBlocks(dir: string, change: (data: Buffer) => Buffer) {
 /**
  * Copies a release, applies `edit` and names the result by its new manifest digest. Every hash is
  * made right again, so only the edit itself can give it away. `edit` sees blocks as plain text,
- * and must keep their sizes. `deflate` can store them in another way.
+ * and must keep their sizes. `deflate` can store them in another way. `editEntries` changes what
+ * names the finished blocks.
  */
 export function deriveNative(
   root: string,
   digest: string,
   edit: (dir: string, manifest: NativeManifest) => void,
   deflate: (data: Buffer) => Buffer = (data) => deflateSync(data),
+  editEntries: (entries: CodeEntry[]) => void = () => {},
 ) {
   const dir = mkdtempSync(join(root, "staging-"));
   cpSync(join(root, digest), dir, { recursive: true });
@@ -84,6 +86,8 @@ export function deriveNative(
   changeBlocks(dir, (data) => inflateSync(data));
   edit(dir, manifest);
   const entries = changeBlocks(dir, deflate);
+  editEntries(entries);
+  writeEntries(dir, entries);
   for (const name of NATIVE_FILES) {
     const bytes = readFileSync(join(dir, name));
     manifest.files[name] = { bytes: bytes.length, sha256: sha256Hex(bytes) };

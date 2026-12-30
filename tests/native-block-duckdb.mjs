@@ -5,7 +5,7 @@
 import { register } from "node:module";
 
 const hooks = `
-const own = /\\/(server\\/(db|compare|catalog|catalog-lists|provenance|app|bootstrap|release-candidate)|cli\\/(native-packer|release-packer|catalog-lists))\\.[jt]s$/;
+const own = /\\/(server\\/(db|compare|catalog|catalog-lists|provenance|app|bootstrap)|cli\\/(native-packer|catalog-lists))\\.[jt]s$/;
 export async function resolve(specifier, context, next) {
   if (/duckdb/i.test(specifier)) throw new Error("Blocked module: " + specifier);
   const found = await next(specifier, context);

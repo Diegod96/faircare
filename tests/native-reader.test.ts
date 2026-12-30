@@ -75,8 +75,8 @@ import {
   SNAPSHOT_DIR,
 } from "./parity/fixture.js";
 import { REFERENCE_CASES, RELAXATION_CASES } from "./parity/reference.js";
-import { CORPUS, captureOutput, recorded, UNAVAILABLE } from "./release-candidate-fixture.js";
-import { PG_CONTAINER } from "./release-candidate-pg.js";
+import { PG_CONTAINER } from "./postgres.js";
+import { CORPUS, captureOutput, recorded, UNAVAILABLE } from "./recorded.js";
 
 const TIMEOUT = 60_000;
 const worked = recorded("compare: worked example").request;
@@ -256,7 +256,7 @@ describe("verification", () => {
     [
       "rights filed under another code",
       "a code names the wrong rights",
-      (dir: string) => editFile(join(dir, "rights.ndjson"), '["CPT","10050"', '["CPT","1005x"'),
+      (dir: string) => editFile(join(dir, "rights.ndjson"), '["CPT","10050"', '["CPT","1004z"'),
     ],
     [
       "billing choices of another code",

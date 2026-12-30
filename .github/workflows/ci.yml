@@ -95,7 +95,7 @@ jobs:
           node-version: 26.15.1
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      # As in tests/release-candidate-pg.ts.
+      # As in tests/postgres.ts.
       - run: >-
           docker run --rm -d --network none --name faircare-pg --tmpfs /var/lib/postgresql/data
           -e POSTGRES_HOST_AUTH_METHOD=trust postgres:16.10-alpine3.22

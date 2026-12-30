@@ -15,9 +15,7 @@ import {
   PARITY_LOOKUP_FAILURES,
   PARITY_SNAPSHOT_ID,
   PARITY_TABLES,
-  RELEASE_LIMITS,
 } from "./fixture.js";
-import { packOracle } from "./pack-oracle.js";
 
 const BASE_COMMIT = "e750235a24216c76d21759805dcbdaaa84e84ec8";
 
@@ -49,6 +47,4 @@ try {
 } finally {
   db.closeSync();
 }
-const digest = await packOracle(snapshot, join(out, "releases"), RELEASE_LIMITS);
-console.log(`release ${digest}`);
 console.log(`parity fixture written to ${out}`);

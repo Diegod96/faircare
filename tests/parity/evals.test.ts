@@ -1,9 +1,10 @@
 /**
  * The real eval runners and scorers on both readers, with fictional sentences and scripted models.
- * The runners open DuckDB themselves, so for the candidate their two reads are redirected to it and
- * they get no database. The spies otherwise run the real code. Nothing here measures a real model.
+ * The runners open DuckDB themselves, so for the native reader their two reads are redirected to it
+ * and they get no database. The spies otherwise run the real code. Nothing here measures a real model.
  */
-import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DuckDBInstance } from "@duckdb/node-api";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -19,14 +20,15 @@ import {
   InterpretCaseSchema,
   type InterpretRow,
 } from "../../evals/types.js";
+import { admitNative } from "../../src/cli/native-release.js";
 import type { ChatModelFactory } from "../../src/server/ai-config.js";
 import { loadFinancialAidConfig, loadHospitalsConfig } from "../../src/server/app.js";
 import { generateBrief } from "../../src/server/brief-graph.js";
 import { renderComparison, runComparison } from "../../src/server/compare.js";
 import { createDb } from "../../src/server/db.js";
 import { loadManifest, type Snapshot } from "../../src/server/manifest.js";
+import { nativeReader } from "../../src/server/native-reader.js";
 import { interpretQuery } from "../../src/server/query-interpret.js";
-import { candidateReader } from "../../src/server/release-candidate.js";
 import { ReleaseUnavailableError } from "../../src/server/release-format.js";
 import { duckDbRelease, type Release } from "../../src/server/release-reader.js";
 import { hydrateClaimClosure } from "../../src/shared/brief-claims.js";
@@ -36,10 +38,11 @@ import {
   type QueryInterpretResponse,
   type QueryTerms,
 } from "../../src/shared/schemas.js";
-import { DIGEST, memoryCatalog, recorded, releaseRoot } from "../release-candidate-fixture.js";
-import { createTestDatabase, PG_CONTAINER } from "../release-candidate-pg.js";
+import { memoryCatalog, postgresCatalog } from "../native-catalog.js";
+import { packSmall } from "../native-fixture.js";
+import { PG_CONTAINER } from "../postgres.js";
+import { recorded } from "../recorded.js";
 import { PARITY_CMS70, SNAPSHOT_DIR } from "./fixture.js";
-import { admitRelease } from "./pipeline.js";
 
 vi.mock("../../src/server/app.js", { spy: true });
 vi.mock("../../src/server/brief-graph.js", { spy: true });
@@ -172,27 +175,29 @@ const scriptedModel = ((config: { model: string }) => ({
 })) as unknown as ChatModelFactory;
 
 let db: DuckDBInstance;
-let candidate: Release;
+let digest: string;
+let native: Release;
 let damaged: Release;
 const cleanup: (() => unknown)[] = [];
 
 beforeAll(async () => {
   db = await createDb();
   cleanup.push(() => db.closeSync());
-  const catalog = PG_CONTAINER ? await createTestDatabase(PG_CONTAINER) : memoryCatalog();
-  if ("drop" in catalog) cleanup.push(catalog.drop);
+  const catalog = PG_CONTAINER ? await postgresCatalog(PG_CONTAINER) : memoryCatalog();
+  cleanup.push(catalog.close);
+  const scratch = mkdtempSync(join(tmpdir(), "faircare-evals-"));
+  cleanup.push(() => rmSync(scratch, { recursive: true, force: true }));
   // Each root holds the release alone, with no snapshot beside it.
-  const [intact, broken] = [releaseRoot(), releaseRoot()];
-  for (const { scratch } of [intact, broken]) {
-    cleanup.push(() => rmSync(scratch, { recursive: true, force: true }));
-  }
-  await admitRelease(catalog, intact.root, DIGEST, null);
-  candidate = await candidateReader(catalog, intact.root)();
-  for (const file of ["search.ndjson", "prices.ndjson", "mrf_sources.parquet"]) {
-    const path = join(broken.root, DIGEST, file);
+  const [intact, broken] = [join(scratch, "intact"), join(scratch, "broken")];
+  digest = await packSmall(loadManifest(SNAPSHOT_DIR), intact);
+  cpSync(intact, broken, { recursive: true });
+  await admitNative(catalog, intact, digest, null);
+  native = await nativeReader(catalog, intact)();
+  for (const file of ["search.json", "prices.ndjson", "sources.json"]) {
+    const path = join(broken, digest, file);
     writeFileSync(path, readFileSync(path, "latin1").replaceAll("1", "2"), "latin1");
   }
-  damaged = await candidateReader(catalog, broken.root)();
+  damaged = await nativeReader(catalog, broken)();
 }, 60_000);
 afterAll(async () => {
   for (const undo of cleanup.reverse()) await undo();
@@ -282,9 +287,9 @@ function expectSame({ servedBy: _, ...actual }: Run, { servedBy: __, ...expected
 describe("evals on both readers", () => {
   it("finds the same codes, insurer, setting and cash choice, and scores them the same", async () => {
     const reference = await interpretEval();
-    const actual = await interpretEval(candidate);
+    const actual = await interpretEval(native);
     expect(reference.servedBy).toEqual([null]);
-    expect(actual.servedBy).toEqual([DIGEST]);
+    expect(actual.servedBy).toEqual([digest]);
     expectSame(actual, reference);
 
     // AI off gives the answers recorded before there was a second reader.
@@ -333,9 +338,9 @@ describe("evals on both readers", () => {
 
   it("keeps the same grounded claims, rejects unsupported ones and falls back the same", async () => {
     const reference = await briefEval();
-    const actual = await briefEval(candidate);
+    const actual = await briefEval(native);
     expect(reference.servedBy).toEqual([null]);
-    expect(actual.servedBy).toEqual([DIGEST]);
+    expect(actual.servedBy).toEqual([digest]);
     expectSame(actual, reference);
 
     const all = { count: 4, of: 4 };
@@ -376,16 +381,16 @@ describe("evals on both readers", () => {
     await expect(briefEval(damaged)).rejects.toThrow(ReleaseUnavailableError);
     expect(generateBrief).not.toHaveBeenCalled();
     // With only the source dates damaged, the first brief fails and no other is started.
-    const undated: Release = { ...candidate, sourceDates: damaged.sourceDates };
+    const undated: Release = { ...native, sourceDates: damaged.sourceDates };
     await expect(briefEval(undated)).rejects.toThrow(ReleaseUnavailableError);
     expect(generateBrief).toHaveBeenCalledTimes(1);
   }, 60_000);
 
   it("exposes a reader that loses results or changes a price", async () => {
     const lossy = await interpretEval({
-      ...candidate,
+      ...native,
       catalog: async (...args) => {
-        const read = await candidate.catalog(...args);
+        const read = await native.catalog(...args);
         return { ...read, procedures: read.procedures.slice(1), payers: [] };
       },
     });
@@ -395,9 +400,9 @@ describe("evals on both readers", () => {
     expect(oracle?.task_success?.value).toBe(0);
 
     const pricedWrong = (change: (prices: PriceRows) => PriceRows): Release => ({
-      ...candidate,
+      ...native,
       comparison: async (query) => {
-        const read = await candidate.comparison(query);
+        const read = await native.comparison(query);
         return { ...read, prices: change(read.prices) };
       },
     });

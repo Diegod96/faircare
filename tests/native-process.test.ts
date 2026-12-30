@@ -31,7 +31,7 @@ import {
   SNAPSHOT_DIR,
 } from "./parity/fixture.js";
 import { READER_HEADER } from "./parity/label.js";
-import { CORPUS } from "./release-candidate-fixture.js";
+import { CORPUS } from "./recorded.js";
 
 const TIMEOUT = 60_000;
 const BLOCK = [
