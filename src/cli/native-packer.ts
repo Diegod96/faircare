@@ -609,16 +609,17 @@ export async function packNative(
     // Never replace what already has the digest, and fail if it is damaged.
     if (lstatSync(target, { throwIfNoEntry: false })) {
       await verifyNative(root, digest);
-      return digest;
+    } else {
+      try {
+        renameSync(staged, target);
+      } catch (error) {
+        // Another run put it there since the look above.
+        const { code } = error as NodeJS.ErrnoException;
+        if (code !== "ENOTEMPTY" && code !== "EEXIST") throw error;
+        await verifyNative(root, digest);
+      }
     }
-    try {
-      renameSync(staged, target);
-    } catch (error) {
-      // Another run put it there since the look above.
-      const { code } = error as NodeJS.ErrnoException;
-      if (code !== "ENOTEMPTY" && code !== "EEXIST") throw error;
-      await verifyNative(root, digest);
-    }
+    // Also for a release that was there: the run that renamed it may have failed here.
     sync(root);
     return digest;
   } finally {

@@ -46,9 +46,13 @@ import { deriveNative, editFile, editJson, packSmall, readEntries } from "./nati
 import { answerCase, SNAPSHOT_DIR } from "./parity/fixture.js";
 import { CORPUS } from "./recorded.js";
 
-/** What a test does just before a rename, and the renames and syncs since it was last cleared. */
+/**
+ * What a test does just before a rename or a sync, and the renames, syncs and whole reads since it
+ * was last cleared.
+ */
 const disk = vi.hoisted(() => ({
   beforeRename: (_to: string) => {},
+  beforeSync: (_path: string | undefined) => {},
   done: [] as string[],
   paths: new Map<number, string>(),
 }));
@@ -62,6 +66,7 @@ vi.mock("node:fs", async (original) => {
       return fd;
     },
     fsyncSync: (fd: number) => {
+      disk.beforeSync(disk.paths.get(fd));
       fs.fsyncSync(fd);
       disk.done.push(`sync ${disk.paths.get(fd)}`);
     },
@@ -187,6 +192,22 @@ describe("packNative", () => {
     disk.done = [];
     await packSmall(loadManifest(SNAPSHOT_DIR), root);
     expect(disk.done.slice(-2)).toEqual([`rename ${join(root, DIGEST)}`, `sync ${root}`]);
+  });
+
+  it("syncs the release root on a retry after that sync failed", async () => {
+    const root = temp();
+    disk.beforeSync = (path) => {
+      if (path === root) throw new Error("the disk failed");
+    };
+    try {
+      await expect(packSmall(loadManifest(SNAPSHOT_DIR), root)).rejects.toThrow("the disk failed");
+    } finally {
+      disk.beforeSync = () => {};
+    }
+    expect(readdirSync(root)).toEqual([DIGEST]);
+    disk.done = [];
+    expect(await packSmall(loadManifest(SNAPSHOT_DIR), root)).toBe(DIGEST);
+    expect(disk.done.at(-1)).toBe(`sync ${root}`);
   });
 
   it("refuses codes.ndjson over its own limit", async () => {
