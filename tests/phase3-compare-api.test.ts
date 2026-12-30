@@ -1023,7 +1023,7 @@ describe("buildBriefClaims", () => {
         Q,
       ).find((c) => c.id === "claim:hospital:990201")?.text;
     expect(summary(1.1)).toContain("a better rating at no higher price");
-    expect(summary(0.9)).not.toContain("another hospital");
+    expect(summary(0.9)).not.toContain("a better rating at no higher price");
   });
 });
 
