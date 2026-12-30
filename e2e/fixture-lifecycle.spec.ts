@@ -7,8 +7,10 @@ import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { expect, test } from "@playwright/test";
 import { loadManifest } from "../src/server/manifest.js";
+import { POLICY_LOOKUPS_FILENAME } from "../src/server/policy-lookups.js";
 import { buildWorkedFixture } from "../tests/fixtures/worked-comparison/build-fixture.js";
 import { NATIVE } from "../tests/native-catalog.js";
+import { packSmall } from "../tests/native-fixture.js";
 import { PG_CONTAINER } from "../tests/release-candidate-pg.js";
 import { closeLoopback, listenOnLoopback } from "./fixtures/loopback";
 import { openReader } from "./fixtures/reader";
@@ -209,7 +211,11 @@ const preload = `
 `;
 
 const psql = (sql: string) =>
-  execFileSync("docker", ["exec", String(PG_CONTAINER), "psql", "-U", "postgres", "-Atc", sql])
+  execFileSync(
+    "docker",
+    ["exec", "-i", String(PG_CONTAINER), "psql", "-XAtq", "-U", "postgres", "-d", "postgres"],
+    { input: sql },
+  )
     .toString()
     .split("\n");
 
@@ -225,6 +231,11 @@ const serverTest = test.extend<{
       const data = join(scratch, "data");
       const temporary = join(scratch, "tmp");
       await buildWorkedFixture(data);
+      if (NATIVE) {
+        const snapshot = loadManifest(data);
+        await writeFile(join(dirname(snapshot.files.rates), POLICY_LOOKUPS_FILENAME), "{}\n");
+        await packSmall(snapshot, join(data, "releases"));
+      }
       await mkdir(temporary);
       await writeFile(join(scratch, "created"), "");
       await writeFile(join(scratch, "docker"), dockerShim, { mode: 0o755 });
@@ -233,7 +244,7 @@ const serverTest = test.extend<{
         [
           ...["--import", "tsx", "--import"],
           `data:text/javascript,${encodeURIComponent(preload)}`,
-          "e2e/serve-candidate.ts",
+          NATIVE ? "e2e/serve-native.ts" : "e2e/serve-candidate.ts",
         ],
         {
           detached: true,
@@ -312,9 +323,8 @@ const serverTest = test.extend<{
   },
 });
 
-serverTest.describe("the candidate server started directly", () => {
+serverTest.describe("the server of the reader under test, started directly", () => {
   serverTest.skip(!PG_CONTAINER, "Needs the disposable Postgres container");
-  serverTest.skip(NATIVE, "Tests format v1's server, which this run does not use");
   serverTest.skip(process.platform === "win32", "Uses POSIX signals and a shell script");
 
   serverTest(
@@ -358,6 +368,7 @@ serverTest.describe("the candidate server started directly", () => {
 
   for (const client of ["waits", "has gone"]) {
     serverTest(`finishes a read whose client ${client} before it stops`, async ({ start }) => {
+      serverTest.skip(NATIVE, "It cuts reads off after half a second, and they leave no files");
       const server = await start({}, "read");
       const connection = new AbortController();
       const answer = fetch(`${await server.url()}/api/catalog`, { signal: connection.signal });

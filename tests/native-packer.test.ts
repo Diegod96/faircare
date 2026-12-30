@@ -22,7 +22,7 @@ import { deflateSync, inflateSync } from "node:zlib";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { buildCatalogLists } from "../src/cli/catalog-lists.js";
 import { packNative } from "../src/cli/native-packer.js";
-import { loadNative, verifyNative } from "../src/cli/native-release.js";
+import { admitNative, loadNative, verifyNative } from "../src/cli/native-release.js";
 import { createSnapshotViews } from "../src/server/compare.js";
 import { createDb, sqlString, withConnection } from "../src/server/db.js";
 import { loadManifest, type Snapshot } from "../src/server/manifest.js";
@@ -33,10 +33,12 @@ import {
   type NativeManifest,
   nativeManifestText,
 } from "../src/server/native-format.js";
+import { nativeReader } from "../src/server/native-reader.js";
 import { MAX_MANIFEST_BYTES, sha256Hex } from "../src/server/release-format.js";
 import { memoryCatalog } from "./native-catalog.js";
 import { deriveNative, editFile, editJson, packSmall, readEntries } from "./native-fixture.js";
-import { SNAPSHOT_DIR } from "./parity/fixture.js";
+import { answerCase, SNAPSHOT_DIR } from "./parity/fixture.js";
+import { CORPUS } from "./release-candidate-fixture.js";
 
 const TIMEOUT = 60_000;
 let scratch: string;
@@ -50,7 +52,7 @@ beforeAll(async () => {
 }, TIMEOUT);
 afterAll(() => rmSync(scratch, { recursive: true, force: true }));
 
-type Edits = Partial<Record<"items" | "item_codes" | "rates", string>>;
+type Edits = Partial<Record<keyof Snapshot["files"], string>>;
 
 /** Rewrites tables of a snapshot copy. Each query can read every original table by name. */
 async function rewrite(snapshot: Snapshot, edits: Edits) {
@@ -80,7 +82,7 @@ async function snapshotWith(edits: Edits): Promise<Snapshot> {
   const snapshot = loadManifest(dir);
   await rewrite(snapshot, edits);
   await buildCatalogLists(snapshot);
-  return snapshot;
+  return loadManifest(dir); // The columns of a snapshot object are looked up only once.
 }
 
 describe("packNative", () => {
@@ -284,6 +286,62 @@ describe("packNative", () => {
     expect(counts).toEqual({ rates: 0, memberships: 0, codes: expect.any(Number) });
     expect(counts.codes).toBeGreaterThan(0);
     expect(files["prices.ndjson"]).toEqual({ bytes: 0, sha256: sha256Hex("") });
+  });
+});
+
+/** v1 read each copy with its own columns and types. */
+describe("a snapshot from before some columns", () => {
+  const lacks = (table: string, column: string) => `SELECT * EXCLUDE (${column}) FROM ${table}`;
+  it.each<[string, Edits]>([
+    [
+      "lacks columns",
+      {
+        mrf_sources: lacks("mrf_sources", "last_updated_on"),
+        hospitals: lacks("hospitals", "health_system"),
+        quality_measures: lacks("quality_measures", "footnote"),
+        financial_aid_policies: lacks("financial_aid_policies", "doc_type"),
+      },
+    ],
+    [
+      "names a column in other letter case",
+      { financial_aid_policies: "SELECT * RENAME (ccn AS CCN) FROM financial_aid_policies" },
+    ],
+  ])(
+    "answers as DuckDB does when it %s",
+    async (_, edits) => {
+      const root = temp();
+      const snapshot = await snapshotWith(edits);
+      const catalog = memoryCatalog();
+      await admitNative(catalog, root, await packSmall(snapshot, root), null);
+      const db = await createDb();
+      try {
+        let changed = 0;
+        for (const { request, response } of CORPUS) {
+          const wanted = await answerCase({ db, snapshot }, request);
+          expect(
+            await answerCase({ reader: nativeReader(catalog, root) }, request),
+            request.name,
+          ).toEqual(wanted);
+          if (JSON.stringify(wanted) !== JSON.stringify(response)) changed++;
+        }
+        // Otherwise this would pass without the changed columns mattering.
+        expect(changed).toBeGreaterThan(0);
+      } finally {
+        db.closeSync();
+      }
+    },
+    TIMEOUT,
+  );
+
+  it.each([
+    ["a hospital number is not text", "* REPLACE (ccn::INTEGER AS ccn)", "ccn is INTEGER"],
+    // A response names every campus.
+    ["it has no campus names", "* EXCLUDE (campus_name)", '"campus_name"'],
+  ])("is refused if %s", async (_, columns, fault) => {
+    const snapshot = await snapshotWith({ mrf_to_ccn: `SELECT ${columns} FROM mrf_to_ccn` });
+    const root = temp();
+    await expect(packSmall(snapshot, root)).rejects.toThrow(fault);
+    expect(readdirSync(root)).toEqual([]);
   });
 });
 
