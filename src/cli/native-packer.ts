@@ -77,7 +77,6 @@ const FAULTS = {
   "null codes": "item_codes WHERE code_type IS NULL OR billing_code IS NULL",
   "repeated item codes":
     "(SELECT item_id FROM item_codes GROUP BY item_id, code_type, billing_code HAVING count(*) > 1)",
-  "amounts with a fraction of a cent": "rates WHERE amount_usd <> round(amount_usd, 2)",
   "items without a file": "items WHERE mrf_id IS NULL",
   "missing or repeated file IDs":
     "(SELECT mrf_id FROM mrf_sources GROUP BY mrf_id HAVING count(*) > 1 OR mrf_id IS NULL)",

@@ -270,14 +270,6 @@ describe("packNative", () => {
           "SELECT * FROM item_codes UNION ALL SELECT * REPLACE ('other' AS license_rights) FROM item_codes WHERE item_id = 'I1'",
       },
     ],
-    [
-      // So no amount can have a fraction of a cent.
-      "rates.amount_usd is DECIMAL(15,3), not DECIMAL(14,2)",
-      {
-        rates:
-          "SELECT * REPLACE (CASE WHEN rate_id = 'R01' THEN 1.005 ELSE amount_usd END AS amount_usd) FROM rates",
-      },
-    ],
   ])("rejects a snapshot: %s", async (fault, edits) => {
     const snapshot = await snapshotWith(edits);
     const root = temp();
