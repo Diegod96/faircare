@@ -313,9 +313,248 @@ export function snapshotDir(snapshot: Snapshot) {
 }
 
 /**
+ * Builds the release in `<work>/<digest>/` and returns the digest. In a function of its own, so that
+ * what it holds is let go before the release is verified, which needs as much again.
+ * ponytail: holds one entry per code, its block references and every search row in memory.
+ */
+async function buildRelease(
+  snapshot: Snapshot,
+  sourceDir: string,
+  work: string,
+  limits: NativeManifest["limits"],
+  passRates: number,
+  source: NativeManifest["source"],
+  describeSource: () => Promise<NativeManifest["source"]>,
+) {
+  const dir = join(work, "release");
+  mkdirSync(dir);
+  const files = {} as NativeManifest["files"];
+  const write = (name: NativeFile, text: string) => {
+    const data = Buffer.from(text);
+    const limit = maxFileBytes(name);
+    if (data.length > limit) throw new Error(`${name} exceeds ${limit} bytes`);
+    writeFileSync(join(dir, name), data);
+    files[name] = { bytes: data.length, sha256: sha256Hex(data) };
+  };
+  /** Only what the reader will accept back. */
+  const writeJson = <K extends keyof NativeJson>(name: K, value: NativeJson[K]) => {
+    const text = JSON.stringify(value);
+    NATIVE_JSON[name].parse(JSON.parse(text));
+    write(name, text);
+  };
+
+  const entries = new Map<string, CodeEntry>();
+  const entry = (row: readonly unknown[]) => {
+    const found = entries.get(codeKey(row));
+    if (!found) throw new Error("A rate has a code without rights");
+    return found;
+  };
+  const counts = { rates: 0, memberships: 0, codes: 0 };
+  const db = await createDb();
+  try {
+    await withConnection(db, async (conn) => {
+      for (const setting of SETTINGS(join(work, "spill"))) await conn.run(setting);
+      await createSnapshotViews(conn, snapshot);
+      await checkColumns(conn);
+      const count = async (from: string) => {
+        const [row] = await rows<{ n: bigint }>(conn, `SELECT count(*) AS n FROM ${from}`);
+        return toSafeNumber(row?.n ?? 0);
+      };
+      for (const [fault, from] of [...Object.entries(FAULTS), ...MARKED]) {
+        const n = await count(from);
+        if (n > 0) throw new Error(`Snapshot "${snapshot.snapshot_id}" has ${fault}: ${n}`);
+      }
+      counts.rates = await count("rates");
+      counts.memberships = await count(RATES);
+
+      // First, because its rows come in code order and name every code.
+      const codeTypes = new Map<string, Block[]>();
+      const rights = streamRows(
+        conn,
+        `SELECT * FROM (${SOURCES.rights.from}) ORDER BY ${SOURCES.rights.order}`,
+      );
+      files["rights.ndjson"] = await writeBlocks(dir, "rights", limits, rights, {
+        group: ([type]) => String(type),
+        line: (row) => row,
+        onBlock: (block, held) => {
+          const type = String(held[0]?.[0]);
+          codeTypes.set(type, [...(codeTypes.get(type) ?? []), block]);
+          for (const row of held) {
+            const key = codeKey(row);
+            const known = entries.get(key) ?? [String(row[0]), String(row[1]), 0, [], [], []];
+            entries.set(key, known);
+            if (known[4].at(-1) !== block) known[4].push(block);
+          }
+        },
+      });
+      writeJson("code-types.json", [...codeTypes]);
+
+      const eligibility = streamRows(
+        conn,
+        `SELECT * EXCLUDE (rate_count) REPLACE (CASE
+            WHEN code_set_signature = code_type || ':' || billing_code THEN code_set_signature
+          END AS code_set_signature), sum(rate_count)::BIGINT AS rate_count
+        FROM (${SOURCES.eligibility.from}) GROUP BY ALL ORDER BY ${SOURCES.eligibility.order}`,
+      );
+      files["eligibility.ndjson"] = await writeBlocks(dir, "eligibility", limits, eligibility, {
+        group: codeKey,
+        line: (row) => row.slice(2),
+        onBlock: (block, held) => {
+          const code = entry(held[0] ?? []);
+          code[3].push(block);
+          for (const row of held) code[2] += Number(row.at(-1));
+        },
+      });
+
+      const [business, ...rest] = NATIVE_COLUMNS.prices.slice(1, -2);
+      /** A query's rows, in passes over the codes. It must sort by code first. */
+      async function* inPasses(sql: (isInPass: string) => string) {
+        for (const pass of passes(entries.values(), passRates)) {
+          const [first, last] = pass.map((c) => `(${sqlString(c[0])}, ${sqlString(c[1])})`);
+          const code = "(code_type, billing_code)";
+          yield* streamRows(conn, sql(`${code} >= ${first} AND ${code} <= ${last}`));
+        }
+      }
+      const prices = inPasses(
+        (isInPass) => `SELECT code_type, billing_code, payer_canonical,
+          ${[business, ...rest].join(", ")},
+          (r.amount_usd * 100)::BIGINT AS amount_cents, count(*) AS rate_count
+        FROM ${RATES}
+        WHERE CASE${HARD_EXCLUSIONS_SQL} END IS NULL
+          AND payer_canonical IS NOT NULL AND line_of_business IS NOT NULL AND ${isInPass}
+        GROUP BY ALL ORDER BY ALL NULLS FIRST`,
+      );
+      files["prices.ndjson"] = await writeBlocks(dir, "prices", limits, prices, {
+        group: codeKey,
+        line: (row) => row.slice(2),
+        onBlock: (block, held) => {
+          const [first = [], last = []] = [held[0], held.at(-1)];
+          const payers = [first[2], first[3], last[2], last[3]].map(String);
+          entry(first)[5].push([...block, ...(payers as [string, string, string, string])]);
+        },
+      });
+
+      const listBlocks: Block[] = [];
+      const listed = new Map<string, number>();
+      const lists = streamRows(
+        conn,
+        `SELECT code_type, billing_code, struct_pack(${LIST_COLUMNS.join(", ")})
+        FROM read_parquet(${sqlString(join(sourceDir, CATALOG_LISTS_FILENAME))})
+        ORDER BY code_type, billing_code`,
+      );
+      const small = { ...limits, block_rows: Math.min(limits.block_rows, LISTS_BLOCK_ROWS) };
+      files["lists.ndjson"] = await writeBlocks(dir, "lists", small, lists, {
+        group: () => "",
+        line: ([type, code, value]) => {
+          const { strict, relaxed, ...facets } = value as Record<string, unknown>;
+          // As the reference answers: none is an empty strict list and no relaxed one.
+          const strictList = { available_drug_billing: strict ?? [] };
+          const relaxedList = relaxed === null ? {} : { available_relaxed_drug_billing: relaxed };
+          return [type, code, { ...facets, ...strictList, ...relaxedList }];
+        },
+        onBlock: (block, held) => {
+          for (const row of held) listed.set(codeKey(row), listBlocks.length);
+          listBlocks.push(block);
+        },
+      });
+
+      const search: SearchRow[] = [];
+      const { from, order } = SOURCES.search;
+      const procedures = inPasses(
+        (isInPass) => `SELECT code_type, billing_code, description, available_mrf_count
+        FROM (${from}) WHERE ${isInPass} ORDER BY ${order}`,
+      );
+      for await (const chunk of procedures) {
+        for (const row of chunk) {
+          const block = listed.get(codeKey(row));
+          if (block === undefined) throw new Error("A searchable code has no billing choices");
+          search.push([...row, block] as SearchRow);
+        }
+      }
+      // Ranked, so that the reader can take the first procedures without sorting.
+      search.sort(compareRanked);
+      writeJson("search.json", { blocks: listBlocks, rows: search });
+
+      writeJson("pickers.json", {
+        payers: await rows(conn, `${SOURCES.payers.from} ORDER BY ${SOURCES.payers.order}`),
+        measures: await rows(conn, MEASURES_SQL),
+      });
+      writeJson(
+        "quality.json",
+        await rows(
+          conn,
+          `SELECT ${Object.keys(PARQUET_TABLE_COLUMNS.quality_measures).join(", ")}
+          FROM quality_measures`,
+        ),
+      );
+
+      // The reference's own unscoped answer. A request's scope only leaves rows out.
+      const everything = await readProvenanceRows(conn, snapshot, {
+        snapshot_id: snapshot.snapshot_id,
+      });
+      writeJson("sources.json", {
+        sources: everything.sources.map((s) => ({
+          ...s,
+          dropped_unmapped_code_rows: toSafeNumber(s.dropped_unmapped_code_rows),
+        })),
+        mappings: everything.mappings,
+        campuses: await rows(conn, CAMPUSES_SQL),
+        policies: everything.aidInputs.policies,
+        policyUrls: [...everything.aidInputs.mrfPolicyUrls],
+        lookupFailures: [...everything.aidInputs.lookupFailures],
+      });
+      const firstCodes: NativeJson["first-codes.json"] = [];
+      for (const { mrf_id } of everything.sources) {
+        const { snapshot_id } = snapshot;
+        const { sources, codes } = await readProvenanceRows(conn, snapshot, {
+          snapshot_id,
+          mrf_id,
+        });
+        if (sources.length !== 1) throw new Error("A file ID does not name one file");
+        firstCodes.push([
+          mrf_id,
+          (codes as Record<string, string | null>[]).map(
+            (c) =>
+              [
+                ...[c.code_type, c.billing_code, c.code_system, c.source_release],
+                c.license_rights,
+              ] as Right,
+          ),
+        ]);
+      }
+      writeJson("first-codes.json", firstCodes);
+    });
+  } finally {
+    db.closeSync();
+  }
+  if (!isDeepStrictEqual(await describeSource(), source)) {
+    throw new Error(`Snapshot "${snapshot.snapshot_id}" changed while it was packed`);
+  }
+
+  const codes = [...entries.values()];
+  counts.codes = codes.length;
+  write("codes.ndjson", codes.map((code) => `${JSON.stringify(code)}\n`).join(""));
+  const { snapshot_id, created_at, normalizer_version, is_synthetic_demo } = snapshot;
+  const text = nativeManifestText({
+    format: NATIVE_FORMAT,
+    snapshot: { snapshot_id, created_at, normalizer_version, is_synthetic_demo },
+    policy_version: POLICY.version,
+    limits,
+    source,
+    counts,
+    catalog: buildTree(codes).catalog,
+    files,
+  });
+  writeFileSync(join(dir, "manifest.json"), text);
+
+  const digest = sha256Hex(text);
+  renameSync(dir, join(work, digest));
+  return digest;
+}
+
+/**
  * Writes `<root>/<digest>/` atomically and returns the digest. An existing release is verified and
  * left alone. A killed run leaves only a `.native-*` directory, which no reader opens.
- * ponytail: holds one entry per code, its block references and every search row in memory.
  */
 export async function packNative(
   snapshot: Snapshot,
@@ -348,230 +587,16 @@ export async function packNative(
   mkdirSync(root, { recursive: true });
   const work = mkdtempSync(join(root, ".native-"));
   try {
-    const dir = join(work, "release");
-    mkdirSync(dir);
-    const files = {} as NativeManifest["files"];
-    const write = (name: NativeFile, text: string) => {
-      const data = Buffer.from(text);
-      const limit = maxFileBytes(name);
-      if (data.length > limit) throw new Error(`${name} exceeds ${limit} bytes`);
-      writeFileSync(join(dir, name), data);
-      files[name] = { bytes: data.length, sha256: sha256Hex(data) };
-    };
-    /** Only what the reader will accept back. */
-    const writeJson = <K extends keyof NativeJson>(name: K, value: NativeJson[K]) => {
-      const text = JSON.stringify(value);
-      NATIVE_JSON[name].parse(JSON.parse(text));
-      write(name, text);
-    };
-
-    const entries = new Map<string, CodeEntry>();
-    const entry = (row: readonly unknown[]) => {
-      const found = entries.get(codeKey(row));
-      if (!found) throw new Error("A rate has a code without rights");
-      return found;
-    };
-    const counts = { rates: 0, memberships: 0, codes: 0 };
-    const db = await createDb();
-    try {
-      await withConnection(db, async (conn) => {
-        for (const setting of SETTINGS(join(work, "spill"))) await conn.run(setting);
-        await createSnapshotViews(conn, snapshot);
-        await checkColumns(conn);
-        const count = async (from: string) => {
-          const [row] = await rows<{ n: bigint }>(conn, `SELECT count(*) AS n FROM ${from}`);
-          return toSafeNumber(row?.n ?? 0);
-        };
-        for (const [fault, from] of [...Object.entries(FAULTS), ...MARKED]) {
-          const n = await count(from);
-          if (n > 0) throw new Error(`Snapshot "${snapshot.snapshot_id}" has ${fault}: ${n}`);
-        }
-        counts.rates = await count("rates");
-        counts.memberships = await count(RATES);
-
-        // First, because its rows come in code order and name every code.
-        const codeTypes = new Map<string, Block[]>();
-        const rights = streamRows(
-          conn,
-          `SELECT * FROM (${SOURCES.rights.from}) ORDER BY ${SOURCES.rights.order}`,
-        );
-        files["rights.ndjson"] = await writeBlocks(dir, "rights", limits, rights, {
-          group: ([type]) => String(type),
-          line: (row) => row,
-          onBlock: (block, held) => {
-            const type = String(held[0]?.[0]);
-            codeTypes.set(type, [...(codeTypes.get(type) ?? []), block]);
-            for (const row of held) {
-              const key = codeKey(row);
-              const known = entries.get(key) ?? [String(row[0]), String(row[1]), 0, [], [], []];
-              entries.set(key, known);
-              if (known[4].at(-1) !== block) known[4].push(block);
-            }
-          },
-        });
-        writeJson("code-types.json", [...codeTypes]);
-
-        const eligibility = streamRows(
-          conn,
-          `SELECT * EXCLUDE (rate_count) REPLACE (CASE
-              WHEN code_set_signature = code_type || ':' || billing_code THEN code_set_signature
-            END AS code_set_signature), sum(rate_count)::BIGINT AS rate_count
-          FROM (${SOURCES.eligibility.from}) GROUP BY ALL ORDER BY ${SOURCES.eligibility.order}`,
-        );
-        files["eligibility.ndjson"] = await writeBlocks(dir, "eligibility", limits, eligibility, {
-          group: codeKey,
-          line: (row) => row.slice(2),
-          onBlock: (block, held) => {
-            const code = entry(held[0] ?? []);
-            code[3].push(block);
-            for (const row of held) code[2] += Number(row.at(-1));
-          },
-        });
-
-        const [business, ...rest] = NATIVE_COLUMNS.prices.slice(1, -2);
-        /** A query's rows, in passes over the codes. It must sort by code first. */
-        async function* inPasses(sql: (isInPass: string) => string) {
-          for (const pass of passes(entries.values(), passRates)) {
-            const [first, last] = pass.map((c) => `(${sqlString(c[0])}, ${sqlString(c[1])})`);
-            const code = "(code_type, billing_code)";
-            yield* streamRows(conn, sql(`${code} >= ${first} AND ${code} <= ${last}`));
-          }
-        }
-        const prices = inPasses(
-          (isInPass) => `SELECT code_type, billing_code, payer_canonical,
-            ${[business, ...rest].join(", ")},
-            (r.amount_usd * 100)::BIGINT AS amount_cents, count(*) AS rate_count
-          FROM ${RATES}
-          WHERE CASE${HARD_EXCLUSIONS_SQL} END IS NULL
-            AND payer_canonical IS NOT NULL AND line_of_business IS NOT NULL AND ${isInPass}
-          GROUP BY ALL ORDER BY ALL NULLS FIRST`,
-        );
-        files["prices.ndjson"] = await writeBlocks(dir, "prices", limits, prices, {
-          group: codeKey,
-          line: (row) => row.slice(2),
-          onBlock: (block, held) => {
-            const [first = [], last = []] = [held[0], held.at(-1)];
-            const payers = [first[2], first[3], last[2], last[3]].map(String);
-            entry(first)[5].push([...block, ...(payers as [string, string, string, string])]);
-          },
-        });
-
-        const listBlocks: Block[] = [];
-        const listed = new Map<string, number>();
-        const lists = streamRows(
-          conn,
-          `SELECT code_type, billing_code, struct_pack(${LIST_COLUMNS.join(", ")})
-          FROM read_parquet(${sqlString(join(sourceDir, CATALOG_LISTS_FILENAME))})
-          ORDER BY code_type, billing_code`,
-        );
-        const small = { ...limits, block_rows: Math.min(limits.block_rows, LISTS_BLOCK_ROWS) };
-        files["lists.ndjson"] = await writeBlocks(dir, "lists", small, lists, {
-          group: () => "",
-          line: ([type, code, value]) => {
-            const { strict, relaxed, ...facets } = value as Record<string, unknown>;
-            // As the reference answers: none is an empty strict list and no relaxed one.
-            const strictList = { available_drug_billing: strict ?? [] };
-            const relaxedList = relaxed === null ? {} : { available_relaxed_drug_billing: relaxed };
-            return [type, code, { ...facets, ...strictList, ...relaxedList }];
-          },
-          onBlock: (block, held) => {
-            for (const row of held) listed.set(codeKey(row), listBlocks.length);
-            listBlocks.push(block);
-          },
-        });
-
-        const search: SearchRow[] = [];
-        const { from, order } = SOURCES.search;
-        const procedures = inPasses(
-          (isInPass) => `SELECT code_type, billing_code, description, available_mrf_count
-          FROM (${from}) WHERE ${isInPass} ORDER BY ${order}`,
-        );
-        for await (const chunk of procedures) {
-          for (const row of chunk) {
-            const block = listed.get(codeKey(row));
-            if (block === undefined) throw new Error("A searchable code has no billing choices");
-            search.push([...row, block] as SearchRow);
-          }
-        }
-        // Ranked, so that the reader can take the first procedures without sorting.
-        search.sort(compareRanked);
-        writeJson("search.json", { blocks: listBlocks, rows: search });
-
-        writeJson("pickers.json", {
-          payers: await rows(conn, `${SOURCES.payers.from} ORDER BY ${SOURCES.payers.order}`),
-          measures: await rows(conn, MEASURES_SQL),
-        });
-        writeJson(
-          "quality.json",
-          await rows(
-            conn,
-            `SELECT ${Object.keys(PARQUET_TABLE_COLUMNS.quality_measures).join(", ")}
-            FROM quality_measures`,
-          ),
-        );
-
-        // The reference's own unscoped answer. A request's scope only leaves rows out.
-        const everything = await readProvenanceRows(conn, snapshot, {
-          snapshot_id: snapshot.snapshot_id,
-        });
-        writeJson("sources.json", {
-          sources: everything.sources.map((s) => ({
-            ...s,
-            dropped_unmapped_code_rows: toSafeNumber(s.dropped_unmapped_code_rows),
-          })),
-          mappings: everything.mappings,
-          campuses: await rows(conn, CAMPUSES_SQL),
-          policies: everything.aidInputs.policies,
-          policyUrls: [...everything.aidInputs.mrfPolicyUrls],
-          lookupFailures: [...everything.aidInputs.lookupFailures],
-        });
-        const firstCodes: NativeJson["first-codes.json"] = [];
-        for (const { mrf_id } of everything.sources) {
-          const { snapshot_id } = snapshot;
-          const { sources, codes } = await readProvenanceRows(conn, snapshot, {
-            snapshot_id,
-            mrf_id,
-          });
-          if (sources.length !== 1) throw new Error("A file ID does not name one file");
-          firstCodes.push([
-            mrf_id,
-            (codes as Record<string, string | null>[]).map(
-              (c) =>
-                [
-                  ...[c.code_type, c.billing_code, c.code_system, c.source_release],
-                  c.license_rights,
-                ] as Right,
-            ),
-          ]);
-        }
-        writeJson("first-codes.json", firstCodes);
-      });
-    } finally {
-      db.closeSync();
-    }
-    if (!isDeepStrictEqual(await describeSource(), source)) {
-      throw new Error(`Snapshot "${snapshot.snapshot_id}" changed while it was packed`);
-    }
-
-    const codes = [...entries.values()];
-    counts.codes = codes.length;
-    write("codes.ndjson", codes.map((code) => `${JSON.stringify(code)}\n`).join(""));
-    const { snapshot_id, created_at, normalizer_version, is_synthetic_demo } = snapshot;
-    const text = nativeManifestText({
-      format: NATIVE_FORMAT,
-      snapshot: { snapshot_id, created_at, normalizer_version, is_synthetic_demo },
-      policy_version: POLICY.version,
+    const digest = await buildRelease(
+      snapshot,
+      sourceDir,
+      work,
       limits,
+      passRates,
       source,
-      counts,
-      catalog: buildTree(codes).catalog,
-      files,
-    });
-    writeFileSync(join(dir, "manifest.json"), text);
-
-    const digest = sha256Hex(text);
+      describeSource,
+    );
     const staged = join(work, digest);
-    renameSync(dir, staged);
     await verifyNative(work, digest);
     for (const name of readdirSync(staged)) sync(join(staged, name));
     sync(staged);
