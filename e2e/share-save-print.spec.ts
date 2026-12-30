@@ -503,7 +503,8 @@ test("prints the comparison on screen with its sources, dates and caveats", asyn
     .getByText(/^\$[\d,.]+$/)
     .allInnerTexts();
   const amounts = medians.map((m) => Number(m.replace(/[$,]/g, "")));
-  expect(amounts).toEqual([...amounts].sort((a, b) => b - a));
+  // Every rated hospital of the fixture, highest first. Both Valley hospitals share one file.
+  expect(amounts).toEqual([1600, 1600, 1100, 900, 900]);
 
   const shownControls = page
     .locator("button:not([role=radio]), select, input, summary, canvas, .maplibregl-map, svg")
