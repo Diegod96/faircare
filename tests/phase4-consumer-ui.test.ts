@@ -11,7 +11,6 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createApp, loadFinancialAidConfig } from "../src/server/app.js";
 import { createDb } from "../src/server/db.js";
 import { loadManifest } from "../src/server/manifest.js";
-import { RELAXABLE_WORDS } from "../src/shared/brief-claims.js";
 import { computeParetoFrontier } from "../src/shared/pareto.js";
 import {
   CatalogQuerySchema,
@@ -753,7 +752,7 @@ const view = (c: ComparisonResult, query: CompareParams = IBX, extra = {}) =>
 
 describe("frozen consumer states", () => {
   it("State 1: zero results offers reset and relaxed exploration", () => {
-    const out = view(comparison({ price_cohort_n: 0 }));
+    const out = view(comparison({ excluded_counts: [{ reason: "setting_mismatch", count: 1 }] }));
     expect(out).toContain('data-state="zero-results"');
     expect(text(out)).toContain("No comparable prices found");
     expect(text(out)).toContain("Include prices that don't match exactly");
@@ -787,8 +786,14 @@ describe("frozen consumer states", () => {
   });
 
   it("State 1: offers to widen only when that can still help", () => {
-    const empty = comparison({ price_cohort_n: 0 });
+    const without = (...reasons: string[]) =>
+      comparison({ excluded_counts: reasons.map((reason) => ({ reason, count: 1 })) });
+    const empty = without("payer_canonical_mismatch", "methodology_mismatch", "setting_mismatch");
     expect(text(view(empty))).toContain("Try another option, or widen the match.");
+    for (const c of [without(), without("billing_code_mismatch", "sentinel_amount")]) {
+      expect(text(view(c))).toContain("Try another option.");
+      expect(text(view(c))).not.toMatch(/widen the match|don't match exactly/);
+    }
 
     // The match never widens to another price type.
     const missing = text(view(empty, SELF_PAY, { missingPriceType: "Discounted cash price" }));
@@ -801,8 +806,27 @@ describe("frozen consumer states", () => {
       text(view({ ...empty, policy_tier: "relaxed", relaxed_dimensions }));
     expect(relaxed(["methodology"])).toContain("or let more things differ under Price matching.");
     expect(relaxed(["methodology"])).not.toContain("widen the match");
-    const all = Object.keys(RELAXABLE_WORDS) as ComparisonResult["relaxed_dimensions"];
-    expect(relaxed(all)).toContain("Try another option.");
+    // Everything that left a rate out may already differ, though other things may not yet.
+    expect(relaxed(["methodology", "setting"])).toContain("Try another option.");
+  });
+
+  it("State 1: names the insurance when that alone left every rate out", () => {
+    const said = (...reasons: string[]) =>
+      text(view(comparison({ excluded_counts: reasons.map((reason) => ({ reason, count: 2 })) })));
+    const payer = "payer_canonical_mismatch";
+    const plan = "line_of_business_mismatch";
+    const none =
+      "No hospital price file has a price for this insurance and this procedure. Try another insurance.";
+    for (const out of [said(payer), said(plan), said(payer, plan)]) {
+      expect(out).toContain(none);
+      expect(out).not.toMatch(/widen the match|don't match exactly/);
+    }
+    // Rates of another price type can still be from this insurance.
+    expect(said(payer, "amount_basis_mismatch")).toContain(
+      "No hospital price file has a price of this type for this insurance and this procedure. Try another insurance or price type.",
+    );
+    for (const out of [said(payer, "setting_mismatch"), said("amount_basis_mismatch")])
+      expect(out).toContain("No published rates met the comparison rules");
   });
 
   it.each([
