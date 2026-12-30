@@ -259,25 +259,23 @@ describe("packNative", () => {
     await verifyNative(relative(process.cwd(), root), DIGEST);
   });
 
-  it.each([["once it is under way", (root: string) => readdirSync(root).length > 0]])(
-    "rejects a snapshot that changes %s",
-    async (_, isTime) => {
-      const snapshot = await snapshotWith({});
-      // The same rows in different bytes, so only a hash can notice.
-      const next = await snapshotWith({ items: "SELECT * FROM items ORDER BY item_id DESC" });
-      const root = temp();
-      const packing = packSmall(snapshot, root).then(
-        () => "packed",
-        (error: Error) => error.message,
-      );
-      while (!isTime(root)) await setImmediate();
-      renameSync(next.files.items, snapshot.files.items);
-      expect(await packing).toMatch(
-        /changed while it was packed|built from a different items file/,
-      );
-      expect(readdirSync(root)).toEqual([]);
-    },
-  );
+  it.each([
+    ["at the start", () => true],
+    ["once it is under way", (root: string) => readdirSync(root).length > 0],
+  ])("rejects a snapshot that changes %s", async (_, isTime) => {
+    const snapshot = await snapshotWith({});
+    // The same rows in different bytes, so only a hash can notice.
+    const next = await snapshotWith({ items: "SELECT * FROM items ORDER BY item_id DESC" });
+    const root = temp();
+    const packing = packSmall(snapshot, root).then(
+      () => "packed",
+      (error: Error) => error.message,
+    );
+    while (!isTime(root)) await setImmediate();
+    renameSync(next.files.items, snapshot.files.items);
+    expect(await packing).toMatch(/changed while it was packed|built from a different items file/);
+    expect(readdirSync(root)).toEqual([]);
+  });
 
   it("packs a snapshot without prices", async () => {
     const root = temp();

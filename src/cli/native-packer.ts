@@ -257,8 +257,9 @@ export async function packNative(
     }
     return described;
   };
-  verifyCatalogLists(snapshot);
   const source = await describeSource();
+  // Only now, so that a change since then is noticed below.
+  verifyCatalogLists(snapshot);
 
   mkdirSync(root, { recursive: true });
   const work = mkdtempSync(join(root, ".native-"));
