@@ -10,8 +10,9 @@ import type { CatalogResult, CompareQuery, ComparisonResult } from "../../src/sh
 import {
   drugBillingOptions,
   drugModifierOptions,
+  isBillingOffered,
   isReadyToCompare,
-  revalidateSearchParams,
+  settleChoices,
   syncParamsForDrugBilling,
 } from "../../src/web/format.js";
 import { buildWorkedFixture } from "../fixtures/worked-comparison/build-fixture.js";
@@ -136,8 +137,13 @@ describe("client billing choices for J0001", () => {
       },
     ],
   });
-  const revalidate = (query: CompareQuery, refreshed: CatalogResult) =>
-    revalidateSearchParams(query, true, procedure(refreshed), refreshed);
+  const settle = (params: CompareQuery, refreshed: CatalogResult) =>
+    settleChoices({ snapshot_id: "before", params }, procedure(refreshed), refreshed);
+  const settled = (params: object, picked: string[]) => ({
+    snapshot_id: catalog.snapshot_id,
+    params,
+    picked,
+  });
 
   it("waits for a choice between incompatible quantities, and can compare each one", () => {
     expect(syncParamsForDrugBilling(J0001, procedure())).toStrictEqual({ ...J0001, ...pending });
@@ -173,36 +179,27 @@ describe("client billing choices for J0001", () => {
 
   it("keeps a choice after a refresh only while it is still published", () => {
     const un = { ...J0001, drug_type: "UN" };
-    expect(revalidate(un, catalog)).toEqual({ params: un, explicitBilling: true });
-    const dropped = revalidate(
-      un,
-      without((o) => o.drug_type === "UN"),
-    );
-    expect(dropped).toStrictEqual({ params: { ...J0001, ...pending }, explicitBilling: false });
-    expect(dropped && isReadyToCompare(dropped.params)).toBe(false);
+    expect(settle(un, catalog)).toEqual(settled(un, []));
 
     // The modifier goes, and its quantity must not carry over to the unmodified prices.
     const jz = { ...J0001, modifiers: "JZ" };
-    expect(revalidate(jz, catalog)).toEqual({ params: jz, explicitBilling: true });
-    expect(
-      revalidate(
-        jz,
-        without((o) => o.modifiers === "JZ"),
-      ),
-    ).toStrictEqual({
-      params: { ...J0001, ...pending },
-      explicitBilling: false,
-    });
+    expect(settle(jz, catalog)).toEqual(settled(jz, []));
+    const dropped = settle(
+      jz,
+      without((o) => o.modifiers === "JZ"),
+    );
+    expect(dropped).toStrictEqual(settled({ ...J0001, ...pending }, ["billing"]));
+    expect(dropped && isReadyToCompare(dropped.params)).toBe(false);
 
-    // One quantity left is selected, but not as the user's own choice.
-    expect(
-      revalidate(
-        un,
-        without((o) => o.drug_unit !== "1"),
-      ),
-    ).toEqual({
-      params: { ...J0001, drug_unit: "1" },
-      explicitBilling: false,
-    });
+    // A quantity that is gone stays chosen, and can't be compared. Not even a single one that is
+    // left takes its place.
+    for (const gone of [
+      without((o) => o.drug_type === "UN"),
+      without((o) => o.drug_unit !== "1"),
+    ]) {
+      expect(settle(un, gone)).toEqual(settled(un, []));
+      expect(isBillingOffered(un, procedure(gone))).toBe(false);
+    }
+    expect(isBillingOffered(un, procedure())).toBe(true);
   });
 });

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { compareContextLabel, formatAmountBasis, formatPayer } from "../format.js";
 import {
+  comparisonKey,
   describeChoices,
   parseSaved,
   readSaved,
@@ -31,7 +32,9 @@ export function useSavedComparisons() {
     items,
     save: (entry: SavedEntry): SaveResult => {
       const current = readSaved();
-      if (current.some((item) => parseSaved(item)?.link === entry.link)) return "already";
+      const key = comparisonKey(entry.link);
+      if (current.some((item) => comparisonKey(parseSaved(item)?.link ?? "") === key))
+        return "already";
       return write([JSON.stringify(entry), ...current]) ? "saved" : "failed";
     },
     // Identical entries are interchangeable, so remove just one of them.

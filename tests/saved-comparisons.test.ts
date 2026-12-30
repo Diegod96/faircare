@@ -13,14 +13,15 @@ import {
   drugModifierOptions,
   isReadyToCompare,
   type Procedure,
-  revalidateSearchParams,
   type SearchParams,
+  settleChoices,
   syncParamsForAmountBasis,
   syncParamsForDrugBilling,
   syncParamsForPayer,
   syncParamsForProcedure,
 } from "../src/web/format.js";
 import {
+  comparisonKey,
   decodeComparison,
   describeChoices,
   encodeComparison,
@@ -61,6 +62,20 @@ describe("comparison links", () => {
     expect(decodeComparison(encodeComparison(state))).toEqual(state);
   });
 
+  it("says what the page picked, without making it another comparison", () => {
+    const picked = { ...shared, picked: ["insurance", "billing"] as const };
+    const said = encodeComparison(picked);
+    expect(decodeComparison(said)).toEqual(picked);
+    expect(comparisonKey(said)).toBe(link);
+    // A link from before says nothing, which means the person chose it all.
+    expect(link).not.toContain("picked");
+    expect(decodeComparison(link)).not.toHaveProperty("picked");
+    expect(encodeComparison({ ...shared, picked: [] })).toBe(link);
+    // Cutting it off must not turn a page pick into somebody's choice.
+    for (let end = said.indexOf("&picked"); end < said.lastIndexOf("="); end++)
+      expect(decodeComparison(said.slice(0, end))).toBe("invalid");
+  });
+
   it("ignores fragments that aren't comparisons", () => {
     expect(decodeComparison("")).toBeNull();
     expect(decodeComparison("#hospitals-heading")).toBeNull();
@@ -85,6 +100,8 @@ describe("comparison links", () => {
         p.set("relaxed_dimensions", "setting,payer_canonical");
       }),
     ],
+    ["an unknown page pick", edited((p) => p.set("picked", "billing,setting"))],
+    ["an empty list of page picks", edited((p) => p.set("picked", ""))],
     ["a cut-off link", link.slice(0, -40)],
     ["broken escapes", "#compare=%E0%A4%A"],
   ])("rejects %s", (_, hash) => {
@@ -318,7 +335,11 @@ describe("choices a link may contain", () => {
     const wronglyRejected: string[] = [];
     for (const state of states) {
       if (isReadyToCompare(state) && !accepted(state)) wronglyRejected.push(JSON.stringify(state));
-      const after = revalidateSearchParams(state, false, find(state, refreshed), refreshed);
+      const after = settleChoices(
+        { snapshot_id: "before", params: state, picked: ["billing"] },
+        find(state, refreshed),
+        refreshed,
+      );
       if (after && isReadyToCompare(after.params) && !accepted(after.params, refreshed))
         wronglyRejected.push(`after refresh ${JSON.stringify(after.params)}`);
     }
@@ -497,6 +518,21 @@ describe("this tab's choices", () => {
     const choices = { search: "stay", cms70Only: true, comparison: { ...comparison } };
     writeTab(choices as unknown as TabChoices);
     expect(readTab()).toEqual(choices);
+  });
+
+  it("keeps a drug that waits for its quantity apart from one without a quantity", () => {
+    entry();
+    const without = { ...comparison, params: { ...comparison.params } };
+    const waiting = {
+      ...comparison,
+      params: { ...comparison.params, drug_unit: undefined, drug_type: undefined },
+      picked: ["billing"],
+    };
+    for (const comparison of [without, waiting]) {
+      const choices = { search: "", cms70Only: false, comparison } as unknown as TabChoices;
+      writeTab(choices);
+      expect(readTab()).toStrictEqual(choices);
+    }
   });
 
   it.each([

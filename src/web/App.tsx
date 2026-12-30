@@ -36,10 +36,9 @@ import { ProvenancePanel } from "./components/ProvenancePanel.js";
 import { SavedComparisons, useSavedComparisons } from "./components/SavedComparisons.js";
 import { SearchControls } from "./components/SearchControls.js";
 import {
+  type Choices,
   contextFacts,
   deriveInitialParams,
-  drugBillingKey,
-  drugBillingOptions,
   formatAmountBasis,
   formatPayer,
   formatRelaxableField,
@@ -47,25 +46,23 @@ import {
   hasHospitals,
   hasSupportedBasis,
   insuranceModeFor,
+  isBillingOffered,
   isPayerOffered,
   isReadyToCompare,
+  PAGE_PICKS,
+  type PagePick,
   type Procedure,
   pickInitialProcedure,
+  picksAfter,
   qualityContext,
-  revalidateSearchParams,
   type SearchParams,
+  settleChoices,
   syncParamsForDrugBilling,
   syncParamsForProcedure,
   UNRANKED_REASON,
   unrankedPrices,
 } from "./format.js";
-import {
-  decodeComparison,
-  isOffered,
-  isOfferedApartFromPayer,
-  readTab,
-  writeTab,
-} from "./saved.js";
+import { decodeComparison, isOffered, readTab, writeTab } from "./saved.js";
 
 // ---- Theme (System / Light / Dark) ----
 
@@ -575,26 +572,7 @@ const isInvalidRequest = (error: unknown) => error instanceof ApiError && error.
 
 const BASE_CATALOG_KEY = ["catalog", "", false] as const;
 
-type SearchSelection = {
-  explicitBilling: boolean;
-  snapshotId: string;
-  params: SearchParams;
-  procedure: Procedure;
-};
-export function restoredSelection(
-  snapshotId: string,
-  procedure: Procedure,
-  params: CompareParams,
-): SearchSelection {
-  return {
-    snapshotId,
-    procedure,
-    params,
-    explicitBilling: drugBillingOptions(procedure, params).some(
-      (pair) => drugBillingKey(pair) === drugBillingKey(params),
-    ),
-  };
-}
+type SearchSelection = Choices & { procedure: Procedure };
 
 type ResultSelection = { key: string | null; hospital: string | null; source: string | null };
 
@@ -724,16 +702,15 @@ export function App() {
   const linked = link === "invalid" ? null : link;
   const linkServed = !!linked && linked.snapshot_id === snapshotId;
   const openingLink = linkServed && selection?.params !== linked.params ? linked : null;
-  const restoring = !link && kept && kept.snapshot_id === snapshotId ? kept : null;
-  const opening = openingLink ?? restoring;
   const linkBlocked = !!link && (!linkServed || !!openingLink);
   const previousSelection =
-    catalog && !link && selection?.snapshotId !== snapshotId ? selection : null;
-  const previousProc = opening?.params ?? previousSelection?.procedure;
-  const listedProc =
-    previousProc && catalog?.procedures.find((p) => sameProcedure(p, previousProc));
+    catalog && !link && selection?.snapshot_id !== snapshotId ? selection : null;
+  // Choices from elsewhere, to settle in the data on the page before it shows anything.
+  const incoming: Choices | null = openingLink ?? kept ?? previousSelection;
+  const wanted = incoming?.params;
+  const listedProc = wanted && catalog?.procedures.find((p) => sameProcedure(p, wanted));
   // The unfiltered catalog is limited, so a link or prior search selection may need an exact lookup.
-  const lookupProc = snapshotId && previousProc && !listedProc ? previousProc : null;
+  const lookupProc = snapshotId && wanted && !listedProc ? wanted : null;
   const revalidation = useQuery({
     queryKey: [
       "catalog",
@@ -756,51 +733,24 @@ export function App() {
             )
         : skipToken,
   });
-  if (catalog && previousSelection && (!lookupProc || revalidation.isSuccess)) {
-    const currentProc =
-      listedProc ??
-      revalidation.data?.data.procedures.find((p) => sameProcedure(p, previousSelection.procedure));
-    const currentParams =
-      currentProc &&
-      revalidateSearchParams(
-        previousSelection.params,
-        previousSelection.explicitBilling,
-        currentProc,
-        catalog,
-      );
-    setSelection(
-      currentProc && currentParams
-        ? { snapshotId: catalog.snapshot_id, procedure: currentProc, ...currentParams }
-        : null,
-    );
-  }
-  if (catalog && openingLink && (!lookupProc || revalidation.isSuccess)) {
-    const { params: linkParams } = openingLink;
+  if (catalog && incoming && (!lookupProc || revalidation.isSuccess)) {
     const procedure =
-      listedProc ?? revalidation.data?.data.procedures.find((p) => sameProcedure(p, linkParams));
-    if (procedure && hasSupportedBasis(procedure) && isOffered(linkParams, procedure, catalog)) {
-      setSelection(restoredSelection(catalog.snapshot_id, procedure, linkParams));
-    } else setLink("invalid");
+      listedProc ??
+      revalidation.data?.data.procedures.find((p) => sameProcedure(p, incoming.params));
+    const settled =
+      procedure &&
+      (!openingLink || isOffered(openingLink.params, procedure, catalog)) &&
+      settleChoices(incoming, procedure, catalog);
+    if (settled) setSelection({ ...settled, procedure });
+    else if (openingLink) setLink("invalid");
+    else setSelection(null);
+    if (kept) setKept(null);
   }
-  if (catalog && kept) {
-    if (!restoring) setKept(null);
-    else if (!lookupProc || revalidation.isSuccess) {
-      const { params: wanted } = restoring;
-      const procedure =
-        listedProc ?? revalidation.data?.data.procedures.find((p) => sameProcedure(p, wanted));
-      if (
-        procedure &&
-        hasSupportedBasis(procedure) &&
-        isOfferedApartFromPayer(wanted, procedure, catalog)
-      ) {
-        setSelection(restoredSelection(catalog.snapshot_id, procedure, wanted));
-      }
-      setKept(null);
-    }
-  }
-  const currentSelection = selection?.snapshotId === snapshotId ? selection : null;
+  const currentSelection = selection?.snapshot_id === snapshotId ? selection : null;
+  // Until somebody chooses something, the page has picked everything.
+  const picked = currentSelection ? (currentSelection.picked ?? []) : PAGE_PICKS;
   const params =
-    !catalog || previousSelection || linkBlocked || restoring
+    !catalog || incoming || linkBlocked
       ? null
       : (currentSelection?.params ?? deriveInitialParams(catalog));
   const proc = currentSelection?.procedure ?? (catalog ? pickInitialProcedure(catalog) : undefined);
@@ -811,7 +761,8 @@ export function App() {
     hasSupportedBasis(proc) &&
     AMOUNT_BASES.includes(params.amount_basis) &&
     isPayerOffered(params, catalog?.payers ?? []) &&
-    isReadyToCompare(params)
+    isReadyToCompare(params) &&
+    isBillingOffered(params, proc)
       ? params
       : null;
   const requestKey = readyParams ? compareQueryKey(readyParams, snapshotId) : null;
@@ -924,20 +875,11 @@ export function App() {
   }, []);
   // Keep the choices with this step in the tab's history, for a reload, Back and Forward.
   // Insurance stays out of the address.
-  const tabSnapshot = currentSelection?.snapshotId;
-  const tabParams = currentSelection?.params;
   useEffect(() => {
     // Until the data has loaded and any earlier choices are back, there is nothing newer to keep.
     if (!snapshotId || kept) return;
-    writeTab({
-      search,
-      cms70Only,
-      comparison:
-        !link && tabSnapshot && tabParams && isReadyToCompare(tabParams)
-          ? { snapshot_id: tabSnapshot, params: tabParams }
-          : null,
-    });
-  }, [snapshotId, kept, link, search, cms70Only, tabSnapshot, tabParams]);
+    writeTab({ search, cms70Only, comparison: link ? null : currentSelection });
+  }, [snapshotId, kept, link, search, cms70Only, currentSelection]);
   // After opening a comparison or starting over, move focus once its destination has rendered.
   useEffect(() => {
     if (!focusNext.current || (focusNext.current === "results-heading" && !linkNotice && !canAct))
@@ -954,10 +896,21 @@ export function App() {
   const selectedName = proc && (proc.consumer_label ?? proc.description);
   if (proc && selectedName) names.current.set(codeOf(proc), selectedName);
   const procedureName = displayed ? (names.current.get(codeOf(displayed.query)) ?? null) : null;
-  const update = (next: SearchParams, nextProc = proc, explicitBilling = false) => {
-    if (snapshotId && nextProc && sameProcedure(nextProc, next) && hasSupportedBasis(nextProc)) {
+  const update = (next: SearchParams, nextProc = proc, field?: PagePick | "measure") => {
+    if (
+      params &&
+      snapshotId &&
+      nextProc &&
+      sameProcedure(nextProc, next) &&
+      hasSupportedBasis(nextProc)
+    ) {
       leaveLink();
-      setSelection({ snapshotId, procedure: nextProc, params: next, explicitBilling });
+      setSelection({
+        snapshot_id: snapshotId,
+        procedure: nextProc,
+        params: next,
+        picked: picksAfter(picked, field, params, next),
+      });
     }
   };
 
@@ -1035,26 +988,20 @@ export function App() {
               if (hasSupportedBasis(p)) update(syncParamsForProcedure(params, p, catalog), p);
             }}
             params={params}
-            onChange={(next, field) =>
-              update(
-                next,
-                proc,
-                field === "billing" || (field === "measure" && !!currentSelection?.explicitBilling),
-              )
-            }
+            onChange={(next, field) => update(next, proc, field)}
             ai={ai}
-            onApplyInterpreted={(p, next) => {
+            onApplyInterpreted={(p, next, field) => {
               // An earlier search would keep listing procedures that have nothing to do with this one.
               setSearchInput("");
-              update(next, p);
+              update(next, p, field);
             }}
             onRefreshSnapshot={refresh}
           />
         )}
         <SavedComparisons items={saved.items} snapshotId={snapshotId} onRemove={saved.remove} />
-        {lookupProc && (revalidation.isPaused || (revalidation.isFetching && !restoring)) && (
+        {lookupProc && (revalidation.isPaused || (revalidation.isFetching && !kept)) && (
           <p role="status" className="text-sm">
-            {restoring
+            {kept
               ? "Restoring your comparison is paused until you’re back online."
               : openingLink
                 ? revalidation.isPaused
@@ -1068,7 +1015,7 @@ export function App() {
         {revalidationError && !linkNotice && (
           <ErrorCard
             message={
-              restoring
+              kept
                 ? loadError(
                     revalidation.error,
                     "Your earlier comparison didn't load. Your choices are still here.",
@@ -1081,7 +1028,7 @@ export function App() {
             }
           />
         )}
-        {catalog && !params && !previousSelection && !linkBlocked && !restoring && (
+        {catalog && !params && !incoming && !linkBlocked && (
           <p className="card text-sm">
             {catalog.procedures.length
               ? "No supported price type is available for these procedures."
@@ -1162,6 +1109,7 @@ export function App() {
                 <ComparisonActions
                   key={displayedKey}
                   current={canAct}
+                  picked={picked}
                   comparison={displayed.data}
                   query={displayed.query}
                   onSave={(savedLink) =>

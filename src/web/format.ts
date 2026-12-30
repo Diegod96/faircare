@@ -23,6 +23,16 @@ type CompareContext = Omit<CompareParams, keyof DrugBillingPair>;
 export type SearchParams = CompareContext &
   (DrugBillingPair | { drug_unit: undefined; drug_type: undefined });
 
+/** The choices the page makes for a person until they do. */
+export const PAGE_PICKS = ["insurance", "price", "billing"] as const;
+export type PagePick = (typeof PAGE_PICKS)[number];
+/** Choices, the data they were made in, and which of them the page picked. The rest are the person's own. */
+export type Choices = {
+  snapshot_id: string;
+  params: SearchParams;
+  picked?: readonly PagePick[];
+};
+
 const usdFormat = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
 export const formatUsd = (n: number | null | undefined) =>
   n === null || n === undefined ? "N/A" : usdFormat.format(n);
@@ -344,6 +354,14 @@ export function syncParamsForDrugBilling(params: CompareContext, proc?: Procedur
 export const isReadyToCompare = (params: SearchParams): params is CompareParams =>
   params.drug_unit !== undefined;
 
+/** Whether the data has prices for the chosen quantity and unit. An update can drop it. */
+export function isBillingOffered(params: CompareParams, proc: Procedure | undefined) {
+  const options = drugBillingOptions(proc, params);
+  return options.length > 0
+    ? options.some((pair) => drugBillingKey(pair) === drugBillingKey(params))
+    : params.drug_unit === null && params.drug_type === null;
+}
+
 /** Bases published by the hospital itself (not per payer), with their canonical payer. */
 const HOSPITAL_BASIS_PAYER: Partial<Record<AmountBasis, string>> = {
   discounted_cash: "self_pay",
@@ -423,6 +441,7 @@ function contextForProcedure(
   proc: Procedure,
   catalog: Pick<CatalogResult, "payers" | "measures">,
   prev: SearchParams | null,
+  picked: readonly PagePick[] = [],
 ): CompareContext | null {
   const settings = asEnum(proc.available_settings, SETTINGS);
   const classes = asEnum(proc.available_billing_classes, BILLING_CLASSES);
@@ -430,26 +449,28 @@ function contextForProcedure(
   const hasCommercialPayer = catalog.payers.some(
     (p) => isPlanPayer(p) && p.line_of_business === "commercial",
   );
-  const prevPayer = findPayer(catalog.payers, prev);
+  const ownPayer = picked.includes("insurance") ? null : prev;
+  const own = picked.includes("price") ? ownPayer : prev;
+  const prevPayer = findPayer(catalog.payers, ownPayer);
   if (bases.length === 0) return null;
   // Paying cash or through insurance is the person's choice. When a procedure has no such price,
   // say so instead of quietly showing someone else's.
-  const kept = prev && bases.filter((b) => payerKind(b) === payerKind(prev.amount_basis));
+  const kept = own && bases.filter((b) => payerKind(b) === payerKind(own.amount_basis));
   const basis =
-    prev && kept?.length === 0
-      ? prev.amount_basis
+    own && kept?.length === 0
+      ? own.amount_basis
       : pick(
           kept ?? bases,
-          prev?.amount_basis,
+          own?.amount_basis,
           hasCommercialPayer ? "negotiated_dollar" : null,
           "discounted_cash",
         );
   if (!basis) return null;
   // Insurance is the person's choice too: keep one the data no longer has, so the page can ask.
   const payer =
-    prev && !prevPayer
-      ? prev
-      : (payerForBasis(basis, catalog.payers, prevPayer) ?? prev ?? catalog.payers[0]);
+    ownPayer && !prevPayer
+      ? ownPayer
+      : (payerForBasis(basis, catalog.payers, prevPayer) ?? own ?? catalog.payers[0]);
   const measure =
     catalog.measures.find(
       (m) => m.measure_id === prev?.measure_id && m.reporting_period === prev?.reporting_period,
@@ -497,13 +518,49 @@ export function syncParamsForProcedure(
   return syncParamsForDrugBilling(context, proc);
 }
 
-export function revalidateSearchParams(
-  prev: SearchParams,
-  explicitBilling: boolean,
+/** Whether the data publishes the choices the page has no question for. */
+export const hasPublishedContext = (
+  params: SearchParams,
+  proc: Procedure,
+  catalog: Pick<CatalogResult, "measures">,
+) =>
+  catalog.measures.some(
+    (m) => m.measure_id === params.measure_id && m.reporting_period === params.reporting_period,
+  ) &&
+  (params.methodology === null || proc.available_methodologies.includes(params.methodology)) &&
+  syncParamsForDrugBilling(params, proc).modifiers === params.modifiers;
+
+/**
+ * The one rule for choices that come back: after new data, a reload, Back, or from a link.
+ * In the data they were made in, they stay as they are. In other data, the person's own choices
+ * stay even when it no longer has them, so the page can ask. What the page picked is picked again,
+ * as on a first visit.
+ */
+export function settleChoices(
+  before: Choices,
   proc: Procedure,
   catalog: CatalogResult,
-): { params: SearchParams; explicitBilling: boolean } | null {
-  const context = contextForProcedure(proc, catalog, prev);
+): Choices | null {
+  const { params: prev, picked = [] } = before;
+  const snapshot_id = catalog.snapshot_id;
+  const settled = (params: SearchParams, ownBilling: boolean): Choices => ({
+    snapshot_id,
+    params,
+    picked: PAGE_PICKS.filter((name) => (name === "billing" ? !ownBilling : picked.includes(name))),
+  });
+  // Older links don't say who chose. Without any options, nobody can have.
+  const ownBilling =
+    !picked.includes("billing") &&
+    isReadyToCompare(prev) &&
+    (drugBillingOptions(proc, prev).length > 0 || !isBillingOffered(prev, proc));
+  if (
+    before.snapshot_id === snapshot_id &&
+    hasSupportedBasis(proc) &&
+    hasPublishedContext(prev, proc, catalog)
+  )
+    return settled(prev, ownBilling);
+
+  const context = contextForProcedure(proc, catalog, prev, picked);
   if (!context) return null;
   const publishedMethods = drugBillingContexts(proc, context, false).map((r) => r.methodology);
   const methodology = pickMethodology(
@@ -514,8 +571,11 @@ export function revalidateSearchParams(
     context.amount_basis === prev.amount_basis ? prev.methodology : context.methodology,
   );
   const next = syncParamsForDrugBilling({ ...context, methodology }, proc);
-  // A sole option may have been selected explicitly on an earlier snapshot.
-  // Carry that intent only within the same billing context.
+  if (!ownBilling) return settled(next, false);
+  const { drug_unit, drug_type } = prev;
+  const kept = { ...next, drug_unit, drug_type };
+  // A quantity was chosen among the prices of one procedure, payer, method and so on. When the
+  // page had to change one of those, it asks again rather than carry the quantity over.
   const sameContext =
     prev.code_type === next.code_type &&
     prev.billing_code === next.billing_code &&
@@ -526,13 +586,29 @@ export function revalidateSearchParams(
     prev.billing_class === next.billing_class &&
     prev.methodology === next.methodology &&
     prev.modifiers === next.modifiers;
-  const selected =
-    explicitBilling && sameContext && isReadyToCompare(prev)
-      ? drugBillingOptions(proc, next).find((pair) => drugBillingKey(pair) === drugBillingKey(prev))
-      : undefined;
-  return selected
-    ? { params: { ...next, ...selected }, explicitBilling: true }
-    : { params: next, explicitBilling: false };
+  return isReadyToCompare(next) || sameContext || !isBillingOffered(kept, proc)
+    ? settled(kept, true)
+    : settled(next, false);
+}
+
+/** What the page has picked after the person changed one thing, by what came of it. */
+export function picksAfter(
+  picked: readonly PagePick[],
+  field: PagePick | "measure" | undefined,
+  before: InsuranceChoice,
+  { payer_canonical, line_of_business, amount_basis }: SearchParams,
+): PagePick[] {
+  const samePayer =
+    before.payer_canonical === payer_canonical && before.line_of_business === line_of_business;
+  return PAGE_PICKS.filter((name) => {
+    if (name === field) return false;
+    // The quantity is worked out again for everything but the quality measure.
+    if (name === "billing") return field !== "measure" || picked.includes(name);
+    // A price type can say who pays, such as cash. Otherwise the page finds the insurance for it.
+    if (name === "insurance" && field === "price")
+      return isPayerSpecificBasis(amount_basis) && (!samePayer || picked.includes(name));
+    return picked.includes(name);
+  });
 }
 
 /** Switch payer; Self-Pay forces discounted cash (methodology null), plans force a plan basis. */

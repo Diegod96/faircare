@@ -53,11 +53,13 @@ import {
   formatUsdAxis,
   isPayerOffered,
   isReadyToCompare,
+  type PagePick,
+  picksAfter,
   priceRankText,
   publishedAmount,
   rankTied,
-  revalidateSearchParams,
   type SearchParams,
+  settleChoices,
   syncParamsForAmountBasis,
   syncParamsForDrugBilling,
   syncParamsForPayer,
@@ -545,7 +547,18 @@ describe("deriveInitialParams", () => {
       measure_id: "COMP_HIP_KNEE",
     };
     const after = phlCatalog({ payers: before.payers.filter((p) => p !== payer) });
-    expect(revalidateSearchParams(chosen, false, proc, after)?.params).toEqual(chosen);
+    const settle = (picked: PagePick[]) =>
+      settleChoices({ snapshot_id: "before", params: chosen, picked }, proc, after);
+    expect(settle(["billing"])?.params).toEqual(chosen);
+    // One the page had picked is picked again, by the rule for a first visit.
+    const { payer_canonical, line_of_business, amount_basis } = deriveInitialParams(
+      after,
+    ) as CompareParams;
+    expect(settle(["insurance", "price", "billing"])).toMatchObject({
+      params: { payer_canonical, line_of_business, amount_basis },
+      picked: ["insurance", "price", "billing"],
+    });
+    expect(isPayerOffered({ payer_canonical, line_of_business }, after.payers)).toBe(true);
     expect(isPayerOffered(chosen, before.payers)).toBe(true);
     expect(isPayerOffered(chosen, after.payers)).toBe(false);
 
@@ -580,6 +593,31 @@ describe("deriveInitialParams", () => {
     expect(text(controls(after))).toContain(asked);
     expect(controls(after)).toContain('<option value="" disabled="" selected="">Choose your');
     expect(text(controls(before))).not.toMatch(/no prices for|Choose your insurance/);
+  });
+});
+
+describe("who chose", () => {
+  const plan = { payer_canonical: "a", line_of_business: "commercial" };
+  const cash = { payer_canonical: "self_pay", line_of_business: "self_pay" };
+  const all = ["insurance", "price", "billing"] as const;
+  const next = (payer: typeof plan, amount_basis: string) =>
+    ({ ...payer, amount_basis }) as SearchParams;
+  it.each([
+    ["an insurance", "insurance", next(cash, "discounted_cash"), ["price", "billing"]],
+    ["a price type that says who pays", "price", next(cash, "discounted_cash"), ["billing"]],
+    ["another price type", "price", next(plan, "v3_allowed_median"), ["insurance", "billing"]],
+    ["a drug quantity", "billing", next(plan, "negotiated_dollar"), ["insurance", "price"]],
+    ["a measure", "measure", next(plan, "negotiated_dollar"), [...all]],
+    ["anything else", undefined, next(plan, "negotiated_dollar"), [...all]],
+  ] as const)("takes %s as the person's own", (_, field, after, picked) => {
+    expect(picksAfter(all, field, plan, after)).toEqual(picked);
+  });
+
+  it("has the page pick the insurance when the person leaves cash by the price type", () => {
+    const back = next(plan, "negotiated_dollar");
+    expect(picksAfter([], "price", cash, back)).toEqual(["insurance", "billing"]);
+    expect(picksAfter([], "price", plan, back)).toEqual(["billing"]);
+    expect(picksAfter([], "measure", plan, back)).toEqual([]);
   });
 });
 

@@ -561,3 +561,193 @@ for (const changePayer of [false, true]) {
     },
   );
 }
+
+type TestApp = Awaited<ReturnType<typeof openTestApp>>;
+
+/** Answers every API request from the app that is current, and lists the comparisons asked for. */
+async function serveFrom(page: Page, baseURL: string | undefined, current: () => TestApp) {
+  const comparisons: URLSearchParams[] = [];
+  await page.route(apiAt(baseURL), async (route) => {
+    const request = route.request();
+    const url = new URL(request.url());
+    if (url.pathname === "/api/compare") comparisons.push(url.searchParams);
+    const response = await current().request(url.href, {
+      method: request.method(),
+      body: request.postData(),
+    });
+    await route.fulfill({
+      status: response.status,
+      headers: Object.fromEntries(response.headers),
+      body: await response.text(),
+    });
+  });
+  return comparisons;
+}
+
+const insurance = (page: Page) => page.getByRole("combobox", { name: "Insurance", exact: true });
+const withRates = (rows: (typeof fixtureRates)[number][]) => ({
+  tableOverrides: { rates: { ...TABLES.rates, rows } },
+});
+const cashRate: (typeof fixtureRates)[number] = [
+  "R-cash",
+  "I1",
+  "facility",
+  "discounted_cash",
+  null,
+  null,
+  "self_pay",
+  "self_pay",
+  "700.00",
+  null,
+  null,
+  false,
+];
+const soleRates = (gone: "I8" | "I9") => withRates(fixtureRates.filter((r) => r[1] !== gone));
+const gone = (name: string) =>
+  `The updated data has no prices for ${name}. Choose another option to see prices.`;
+const stored = (page: Page) => page.evaluate(() => JSON.stringify(history.state));
+
+/** New data reaches the page through its own refresh, or through a reload of the browser. */
+const arrivals = {
+  refresh: (page: Page, hospital: string) => refreshFromExpiredSource(page, hospital),
+  reload: async (page: Page) => {
+    await page.reload();
+  },
+};
+
+for (const how of ["refresh", "reload"] as const) {
+  apiTest(
+    `keeps the insurance the person chose when new data lacks it (${how})`,
+    async ({ page, baseURL, buildSnapshot }) => {
+      let app = await buildSnapshot("synthetic-with-cash", withRates([...fixtureRates, cashRate]));
+      const updated = await buildSnapshot("synthetic-without-cash", {});
+      const comparisons = await serveFrom(page, baseURL, () => app);
+      await page.goto("/");
+      await expect(summary(page)).toContainText("Median $1,100.00");
+      await insurance(page).selectOption({ label: "Self-Pay / Uninsured" });
+      await expect(summary(page)).toContainText("$700.00 at Synthetic Riverside Medical Center");
+      await expect.poll(() => stored(page)).toContain("self_pay");
+
+      app = updated;
+      const before = comparisons.length;
+      await arrivals[how](page, "Riverside");
+      const asked = page.getByRole("alert").filter({ hasText: "no prices for" });
+      for (let load = 0; load < 2; load++) {
+        await expect(asked).toHaveText(gone("Self-Pay / Uninsured"));
+        await expect(insurance(page)).toHaveValue("");
+        await expect(summary(page)).toHaveCount(0);
+        expect(comparisons.slice(before)).toEqual([]);
+        await expect.poll(() => stored(page)).toContain("synthetic-without-cash");
+        await page.reload();
+      }
+      await insurance(page).selectOption({ label: "Synthetic Payer A (Commercial)" });
+      await expect(asked).toHaveCount(0);
+      await expect(summary(page)).toContainText("Median $1,100.00");
+    },
+  );
+
+  apiTest(
+    `picks the insurance again when nobody chose it (${how})`,
+    async ({ page, baseURL, buildSnapshot }) => {
+      let app = await buildSnapshot("synthetic-insured", withRates([...fixtureRates, cashRate]));
+      const updated = await buildSnapshot("synthetic-cash-only", withRates([cashRate]));
+      await serveFrom(page, baseURL, () => app);
+      await page.goto("/");
+      await expect(summary(page)).toContainText("Median $1,100.00");
+      // Another choice puts this comparison in the tab's history, insurance and all.
+      await page.getByText("Billing and quality filters").click();
+      const fees = page.getByRole("combobox", { name: "Which fees are included" });
+      await fees.selectOption("professional");
+      await fees.selectOption("facility");
+      await expect(summary(page)).toContainText("Median $1,100.00");
+      await expect.poll(() => stored(page)).toContain("synthetic_payer_a");
+
+      app = updated;
+      await arrivals[how](page, "Riverside");
+      // As on a first visit to this data, which has a cash price only.
+      await expect(insurance(page)).toHaveValue("self_pay|self_pay");
+      await expect(summary(page)).toContainText("$700.00 at Synthetic Riverside Medical Center");
+      await expect(page.getByText("no prices for")).toHaveCount(0);
+    },
+  );
+
+  apiTest(
+    `keeps the drug quantity the person chose when new data lacks it (${how})`,
+    async ({ page, baseURL, buildSnapshot }) => {
+      let app = await buildSnapshot("synthetic-both-quantities", {});
+      const updated = await buildSnapshot("synthetic-other-quantity", soleRates("I8"));
+      const comparisons = await serveFrom(page, baseURL, () => app);
+      await page.goto("/");
+      await expect(summary(page)).toContainText("Median $1,100.00");
+      await procedure(page).selectOption(`NDC|${ndc}`);
+      await billing(page).selectOption({ label: "1 ML" });
+      await expect(rated(page).getByText("$50.00", { exact: true })).toBeVisible();
+      await expect.poll(() => stored(page)).toContain("drug_unit=1&");
+
+      app = updated;
+      const before = comparisons.length;
+      await arrivals[how](page, summit);
+      const asked = page.getByRole("alert").filter({ hasText: "no prices for" });
+      for (let load = 0; load < 2; load++) {
+        await expect(asked).toHaveText(gone("1 ML"));
+        await expect(billing(page)).toHaveValue("");
+        await expect(billing(page)).toHaveAttribute("aria-invalid", "true");
+        await expect(billing(page).getByRole("option")).toHaveText([
+          "Choose a billing unit and type",
+          "10 ML",
+        ]);
+        await expect(summary(page)).toHaveCount(0);
+        expect(comparisons.slice(before)).toEqual([]);
+        await expect.poll(() => stored(page)).toContain("synthetic-other-quantity");
+        await page.reload();
+      }
+      await billing(page).selectOption({ label: "10 ML" });
+      await expect(asked).toHaveCount(0);
+      await expect(rated(page).getByText("$45.00", { exact: true })).toBeVisible();
+    },
+  );
+}
+
+for (const between of ["a reload", "a saved comparison"] as const) {
+  apiTest(
+    `asks for the drug quantity the page had picked after ${between} and new data`,
+    async ({ page, baseURL, buildSnapshot }) => {
+      let app = await buildSnapshot("synthetic-one-quantity", soleRates("I9"));
+      const updated = await buildSnapshot("synthetic-two-quantities", {});
+      const comparisons = await serveFrom(page, baseURL, () => app);
+      const price = rated(page).getByText("$50.00", { exact: true });
+      await page.goto("/");
+      await expect(summary(page)).toContainText("Median $1,100.00");
+      await procedure(page).selectOption(`NDC|${ndc}`);
+      await expect(price).toBeVisible();
+      if (between === "a reload") {
+        await expect.poll(() => stored(page)).toContain("drug_unit=1&");
+        await page.reload();
+      } else {
+        await page.getByRole("button", { name: "Save", exact: true }).click();
+        await page.getByText("Saved comparisons (1)", { exact: true }).click();
+        await procedure(page).selectOption("CPT|00100");
+        await expect(summary(page)).toContainText("Median $1,100.00");
+        await page.getByRole("list", { name: "Saved comparisons" }).getByRole("link").click();
+        await expect(price).toBeVisible();
+        // Any other choice makes it the tab's own comparison again.
+        await page.getByText("Billing and quality filters").click();
+        await page
+          .getByRole("combobox", { name: "CMS quality measure" })
+          .selectOption({ index: 0 });
+        await expect.poll(() => page.evaluate(() => window.location.hash)).toBe("");
+      }
+      await expect(billing(page).locator("option:checked")).toHaveText("1 ML");
+      await expect(price).toBeVisible();
+
+      app = updated;
+      const before = comparisons.length;
+      await refreshFromExpiredSource(page, summit);
+      await expect(procedure(page)).toHaveValue(`NDC|${ndc}`);
+      await expect(billing(page)).toHaveValue("");
+      await expect(page.getByText("Choose the billing unit and type to compare")).toBeVisible();
+      await expect(summary(page)).toHaveCount(0);
+      expect(comparisons.slice(before)).toEqual([]);
+    },
+  );
+}
