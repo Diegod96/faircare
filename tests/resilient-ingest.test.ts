@@ -175,6 +175,28 @@ describe("resilient hospital ingest", () => {
     expect(log).toHaveBeenCalledWith(expect.stringContaining("reparsing cached MRF"));
   });
 
+  it("parses a file again if its cache is from before lowercase drug codes kept their unit", async () => {
+    const { dataDir, routes, run } = harness(1);
+    const drug = csv("5")
+      .replace("standard_charge|gross", "drug_unit_of_measurement,drug_type_of_measurement,$&")
+      .replace("00100,CPT,outpatient,facility,", "j0171,HCPCS,outpatient,facility,1,EA,");
+    routes.set(ccns[0], () => new Response(drug));
+    const now = await run("now");
+    const [mrf] = now.mrfs;
+    if (!mrf) throw new Error("Expected one cached MRF");
+    const cache = (version: string) => mrfCacheDir(dataDir, mrf.sha256, version);
+    // As the last version stored it: without the unit, under its own number.
+    const earlier = cache(now.mrf_cache_version.replace(/^[^-]+/, "2.1.0"));
+    renameSync(cache(now.mrf_cache_version), earlier);
+    await rewriteCachedParquet(
+      join(earlier, "items.parquet"),
+      "SELECT * REPLACE (NULL::VARCHAR AS drug_unit, NULL::VARCHAR AS drug_type) FROM cached WHERE drug_unit = '1'",
+    );
+    expect((await run("again")).mrfs).toEqual([
+      expect.objectContaining({ cache: "miss", items: 1, rates: 1 }),
+    ]);
+  });
+
   it.each([
     ["missing code", "SELECT * FROM cached WHERE billing_code <> '00200'"],
     [
