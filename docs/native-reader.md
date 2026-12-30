@@ -52,7 +52,7 @@ The [reader contract](release-parity.md#reader-contract) applies in full: one ge
 
 Postgres checks the sizes of the manifest and the catalog rows inside the statement, so text over the limit never leaves it. Packing, loading and publishing keep to the limits on single files, blocks, rows and types, so a release over those isn't admitted. The manifest can set lower limits for its blocks, but no higher ones. A block is as large as it is so that RC 250, with 9.5 million prices, can name all of its blocks in one catalog row.
 
-**The largest requests take places.** Those are comparisons, and code provenance for a code type without a billing code. Four RC 250 requests at once peak at 0.76 GB, four for the provenance of all CDM codes (14 MB each) at 1.22 GB, and those four sent together with four of RC 250 at 1.50 GB. A function has 2 GB, so a fifth waits until one ends. It has read the pointer by then, and answers from that release. Until it has a place it reads nothing more, and if its client leaves, it ends at once. There is no limit on how many wait or for how long. No other route waits.
+<a id="places"></a>**The largest requests take places.** Those are comparisons, and code provenance for a code type without a billing code. Four run at once, and a fifth waits until one ends. The number comes from the memory of a function: 2 GB, of which Node's heap gets about 1 GB. With that heap (`--max-old-space-size=1024`), four RC 250 requests, fully relaxed, peak at 0.57 GB of process memory, four for the provenance of all CDM codes (14 MB each) at 1.01 GB, and those eight sent together at 1.11 GB. All of them still pass with a heap of 768 MB. With Node's default heap on this Mac, 4 GB, garbage stays longer and the peaks are 0.88, 1.49 and 1.53 GB. One such provenance request takes about 0.3 s alone, and 1.1 s with four at once. The waiting request has read the pointer by then, and answers from that release. Until it has a place it reads nothing more, and if its client leaves, it ends at once. There is no limit on how many wait or for how long. No other route waits.
 
 **Cancellation.** After the client leaves, no further statement or file read starts, and the answer is the usual 503. The signal is also passed to the catalog client, so a driver that can cancel a statement should. If it can't, the request still ends, but the statement may run on.
 
@@ -166,7 +166,7 @@ await app.request("/api/health");
 
 - It gives up after a set time. A file read has no limit of its own, and one that never ends keeps its place for good.
 - It throws `ReleaseUnavailableError` for whatever goes wrong there. Any other error of a client library is a 500 instead of a 503.
-- It can take the size from the `Content-Range` of its first answer. Asking for the size first is one more request for each file.
+- It can take the size from the `Content-Range` of its first answer. Asking for the size first is one more request for each file. The type then changes: today `use` also gets the size before the first read, though no request uses it there.
 
 Pack beforehand in another process: `pnpm tsx src/cli/native-packer.ts <data directory> <release root>` prints the digest. The snapshot needs a `financial-aid-lookups.json`, which can be `{}`. For the next release pass the active publication ID instead of `null`. For a rollback also pass a new ID as the fifth argument.
 
@@ -176,7 +176,7 @@ Commit `2cc9ebd` on the December 2026 snapshot (24,340,345 rates, 26 hospitals, 
 
 - **Same answers.** All 2,646 requests had the same status, headers and body from both readers: every one of the 546 cohorts that pass the policy, strict and with one field relaxed; RC 250 for all 114 pairs of payer and line of business, strict and fully relaxed; 300 other pairs of code and payer; catalog, sources, briefs and errors. So had 947 more comparisons, on codes of every kind, in which only the code set may differ, and 972 under catch-all codes. Every code's counts, and each file's count, sum, lowest and highest price for it, were also compared in SQL.
 - **Size.** 731 MB of files and 46 MB of Postgres, so three copies take 2.2 GB and about 0.14 GB.
-- **Memory.** At most 0.76 GB with four requests at once, RC 250 fully relaxed, 1.50 GB with the largest provenance requests beside them (above), and 0.82 GB while answering all 2,646.
+- **Memory.** At most 1.11 GB for the heaviest requests with a heap of 1 GB, as in a function of 2 GB, and 1.53 GB with Node's default heap ([above](#places)). 0.78 GB while answering all 2,646, with the default heap.
 - **Speed.** Medians in ms, with the 95th percentile in brackets, over 5 to 160 requests. DuckDB has its default settings. The readers took turns, alone on the Mac. No answer is cached; "different" means that no request in a round repeats another.
 
   | Request | DuckDB, one at a time | New | DuckDB, four at once | New |
@@ -203,11 +203,14 @@ Commit `2cc9ebd` on the December 2026 snapshot (24,340,345 rates, 26 hospitals, 
 - **One Postgres version.** CI uses 16. Choose Neon's version and use it in CI too.
 - **The way back** is the previous native release. DuckDB is one only after a hosted build with the real snapshot has worked ([large functions](vercel-deployment.md)).
 - **Synthetic by default.** The publish command, which doesn't exist yet, must refuse a release that isn't synthetic unless an explicit flag allows it.
-- **A new policy or format version** needs a new release, published together with the deploy. Rolling back past it needs the older deploy too.
-- **Packing a loaded snapshot again** with another result needs a new snapshot ID. The catalog refuses other bytes under an ID it has.
+- **Before each deploy** pack the active snapshot with the new code, on the same Node version. Another digest means that the rules a release holds have changed, so it needs a new policy or format version. A test asks for one when the shared rules change, but it doesn't cover the packer's own queries.
+- **A new policy or format version** needs a new release under a new snapshot ID, because the catalog keeps one release per snapshot and refuses other bytes under an ID it has. Rehearsed on fictional data:
+  1. Import again with the new code: `pnpm ingest:phl --snapshot-id <new ID>`. Then pack and check it.
+  2. Publish it together with the deploy. Code that doesn't match the active release answers 503, so there is a short gap.
+  3. Going back takes the older release and the older deploy, with the same gap.
 
 ## Not shown yet
 
-- **Hosted services.** Neon, R2 and Vercel are untested. There is no Postgres driver or object store client. Files are read from a local directory by byte range, which an object store can also do. Statements were run through `psql`.
+- **Hosted services.** Neon, R2 and Vercel are untested. There is no Postgres driver or object store client. Files are read from a local directory by byte range, which an object store can also do. Statements were run through `psql`. To measure there: the heap Node really gets, the memory of the heaviest requests with it (above), the same while the release changes, a search with `limit=100`, and going back from a machine that doesn't have the older release yet.
 - **Work on the main thread.** Search takes turns, but parsing a block or `search.json`, and writing a large answer, each hold the thread until they are done.
 - **Memory.** The search index and the small files stay in memory for each reader.

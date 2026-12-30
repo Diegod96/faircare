@@ -23,6 +23,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { buildCatalogLists } from "../src/cli/catalog-lists.js";
 import { packNative } from "../src/cli/native-packer.js";
 import { admitNative, loadNative, verifyNative } from "../src/cli/native-release.js";
+import { AVAILABLE_RATE, MEASURES_SQL, SELECTABLE_PAYER } from "../src/server/catalog.js";
 import { createSnapshotViews, HARD_EXCLUSIONS_SQL } from "../src/server/compare.js";
 import { createDb, sqlString, withConnection } from "../src/server/db.js";
 import { loadManifest, type Snapshot } from "../src/server/manifest.js";
@@ -119,13 +120,14 @@ async function snapshotWith(edits: Edits): Promise<Snapshot> {
 }
 
 describe("packNative", () => {
-  it("needs a new policy or format version when it leaves out other rates", () => {
+  it("needs a new policy or format version when the rules it packs by change", () => {
     // A release holds the outcome of these rules, and only the two versions tell a reader so. If
     // the hash changes, raise one of them too.
-    expect([POLICY.version, NATIVE_FORMAT, sha256Hex(HARD_EXCLUSIONS_SQL)]).toEqual([
+    const rules = [HARD_EXCLUSIONS_SQL, AVAILABLE_RATE, SELECTABLE_PAYER, MEASURES_SQL];
+    expect([POLICY.version, NATIVE_FORMAT, sha256Hex(rules.join("\n"))]).toEqual([
       "v1",
       "faircare-native-3",
-      "1b1cb89bdb8047fd286acd90152b29715500bf425bde9fefdabbe0211a1301a1",
+      "cd38e3a9e789c9ebddd0de622cd8ee6d03266d3430db6fffba4da38a4d55ff1e",
     ]);
   });
 

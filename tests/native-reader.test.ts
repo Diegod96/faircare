@@ -1542,7 +1542,8 @@ describe("reads", () => {
       expect((await Promise.all(running)).map(({ status }) => status)).toEqual(Array(5).fill(200));
     };
 
-    it("starts four, and the others in order as places come free", async () => {
+    // `MAX_LARGE_READS` says how to measure the memory of more.
+    it("starts four, whose memory was measured, and the others in order as places come free", async () => {
       const running = await fill();
       const { request, response } = recorded("brief: insured");
       watched.clear();
